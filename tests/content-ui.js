@@ -1,9 +1,11 @@
 const { _electron } = require("playwright-core"),
-  { Library } = require("../library");
+  { pkg, exe, modules } = require("./package-bound"),
+  { Library } = require(pkg + "/library");
 const fs = require("node:fs/promises"),
   assert = require("node:assert/strict"),
   { resolve, join } = require("node:path");
 (async () => {
+  let phase = "initial";
   const root = await fs.mkdtemp(resolve(".test-pack-")),
     original = join(root, "资料库"),
     shots = resolve(process.env.SHIYE_SHOTS || "dist/content-check");
@@ -15,7 +17,8 @@ const fs = require("node:fs/promises"),
   assert.ok(real || names.length === 14);
   let base = original;
   const Source = process.env.SHIYE_SOURCE
-    ? require(resolve(process.env.SHIYE_SOURCE, "library.js")).Library
+    ? require(join(modules(process.env.SHIYE_SOURCE, false), "library.js"))
+        .Library
     : Library;
   const lib = await Source.create(base);
   await lib.save({
@@ -36,12 +39,30 @@ const fs = require("node:fs/promises"),
         .click(),
     esc = () => w.keyboard.press("Escape");
   async function launch(executablePath = process.env.SHIYE_EXECUTABLE) {
+    const started = Date.now();
     app = await _electron.launch({
       executablePath,
       args: ["--user-data-dir=" + root + "/profile"],
       env: { ...process.env, HOME: root },
     });
+    require("./metrics").monitor(app, join(root, "profile"), phase, started);
+    const actual = await app.evaluate(({ app }) => ({
+      profile: app.getPath("userData"),
+      home: process.env.HOME,
+      systemHomeMatches: process.env.HOME === app.getPath("home"),
+      exe: app.getPath("exe"),
+      path: app.getAppPath(),
+    }));
+    console.log(JSON.stringify({ phase, actual }));
+    assert.equal(actual.profile, join(root, "profile"));
+    assert.equal(actual.home, root);
+    assert.equal(actual.exe, executablePath);
+    assert.equal(
+      actual.path,
+      executablePath === exe ? pkg : process.env.SHIYE_SOURCE,
+    );
     w = await app.firstWindow();
+    await w.emulateMedia({ reducedMotion: "reduce" });
     w.on("pageerror", (e) => console.error(e.message));
     w.setDefaultTimeout(7000);
     await app.evaluate(({ dialog }, base) => {
@@ -51,11 +72,17 @@ const fs = require("node:fs/promises"),
     await w.waitForSelector("#head button");
   }
   async function shot(name) {
+    if (
+      phase.startsWith("cold-") ||
+      phase === "warm" ||
+      phase === "interrupted"
+    )
+      return;
     await w.evaluate(() =>
       Promise.allSettled(document.getAnimations().map((a) => a.finished)),
     );
     await w.screenshot({
-      path: join(shots, name + ".png"),
+      path: join(shots, phase + "-" + name + ".png"),
       scale: "css",
       mask: [w.locator(".origin,.sources[open]")],
     });
@@ -68,6 +95,44 @@ const fs = require("node:fs/promises"),
       { timeout: 120000 },
     );
     console.log("完成", Date.now() - start, await w.innerText("#indexState"));
+  }
+  async function status(source) {
+    const result = await w.evaluate(
+      async () => (await window.desktop.request("contentQuery", "")).data,
+    );
+    const db = await source.open(base);
+    const files = db.db.items.filter((r) => !r.deleted).flatMap((r) => r.files);
+    const issues = result.errors
+      .map((e) => [files.find((f) => f.key === e.key)?.name, e.error])
+      .sort();
+    const statuses = files
+      .map((f) => [
+        f.name,
+        issues.find(([name]) => name === f.name)?.[1] || "ok",
+        f.hash,
+      ])
+      .sort();
+    console.log(JSON.stringify({ phase, statuses }));
+    assert(!result.failed);
+    assert.deepEqual(
+      statuses.map((x) => x[0]),
+      names,
+    );
+    assert.equal(result.done, names.length);
+    assert.deepEqual(
+      issues.map((x) => x[0]),
+      names.slice(9, 14),
+    );
+    const patterns = [
+      /密码/,
+      /损坏/,
+      /未识别到文字/,
+      /超过解压/,
+      /结构不受支持/,
+    ];
+    for (const [i, [, reason]] of issues.entries())
+      assert.match(reason, patterns[i]);
+    for (const f of files) await db.verify(f);
   }
   async function check(q, n, loc = "", capture = true) {
     const start = Date.now();
@@ -119,7 +184,10 @@ const fs = require("node:fs/promises"),
   }
   try {
     const previous = process.env.SHIYE_PREVIOUS;
+    phase = previous ? "old" : "initial";
     await launch(previous);
+    await w.waitForSelector('[data-a="createLib"]');
+    console.log("独立配置启动，未自动开库");
     await click("open");
     await click("search");
     await check("云杉溪谷", 1);
@@ -137,6 +205,7 @@ const fs = require("node:fs/promises"),
     await click("close");
     await click("search");
     await waitIndex(start);
+    await status(Source);
     async function runQueries() {
       for (const [q, n, loc] of [
         ["落日灯塔", 2],
@@ -210,32 +279,39 @@ const fs = require("node:fs/promises"),
           n.endsWith(".sqlite"),
         ),
       );
-      await launch();
-      await app.evaluate(
-        ({ dialog }, paths) => {
-          dialog.showOpenDialog = async () => ({ filePaths: [paths.shift()] });
-        },
-        [backup, parent],
+      // 当前包拒绝无持续独占证明的升级。兼容测试只使用首包在隔离目录中已完成退役的合成库。
+      const legacy = modules(process.env.SHIYE_FIXTURE_MODULES);
+      assert.notEqual(legacy, pkg);
+      await assert.rejects(
+        require(join(pkg, "protection")).upgrade(
+          backup,
+          parent,
+          join(root, "profile"),
+        ),
+        /静态|独占/,
       );
-      await click("recover");
+      const prepared = await require(join(legacy, "protection")).upgrade(
+        backup,
+        parent,
+        join(root, "profile"),
+      );
+      base = prepared.root;
+      phase = "retired";
+      await launch();
       await click("search");
       await waitIndex(Date.now());
-      base = join(
-        parent,
-        (await fs.readdir(parent)).find((n) => n.startsWith("拾页-")),
-      );
-      console.log("升级后");
+      await status(Library);
+      console.log("首包已退役库兼容");
       await check("云杉溪谷", 1);
     }
     await runQueries();
-    await click("retryIndex");
-    await waitIndex(Date.now());
+    console.log("完整轮通过", phase, "38+2/4");
     await app.close();
     const profile = join(root, "profile");
-    const cache = new (require("../content").ContentIndex)(profile).paths(
-      await Library.open(base),
-    ).cache;
-    const before = await fs.stat(cache);
+    const cache = new (require(join(pkg, "content")).ContentIndex)(
+      profile,
+    ).paths(await Library.open(base)).cache;
+    console.log("缓存字节", (await fs.stat(cache)).size);
     const { DatabaseSync } = require("node:sqlite");
     const db = new DatabaseSync(cache, { readOnly: true });
     const rows = db.prepare("SELECT key,loc,meta FROM chunks").all();
@@ -255,24 +331,25 @@ const fs = require("node:fs/promises"),
       ["1:text", "2:ocr"],
     );
     db.close();
-    await launch();
-    await click("search");
-    await check("北京大学", 9, "OCR", false);
-    if (real) {
-      await check("YM-X-3011", 17, "OCR", false);
-      await check("土地整治", 15, "OCR", false);
+    for (phase of ["warm", "cold-1", "cold-2"]) {
+      if (phase.startsWith("cold-")) {
+        await fs.unlink(cache);
+        for (const suffix of ["", "-wal", "-shm", "-journal"])
+          await assert.rejects(fs.stat(cache + suffix), { code: "ENOENT" });
+      }
+      const t0 = Date.now();
+      await launch();
+      await click("search");
+      await waitIndex(t0);
+      await status(Library);
+      await check("云杉溪谷", 1);
+      await runQueries();
+      console.log("完整轮通过", phase, "38+2/4");
+      if (phase !== "cold-2") await app.close();
     }
-    console.log("缓存字节", before.size);
-    await app.close();
-    await fs.unlink(cache);
-    await launch();
+    await esc();
     await click("search");
-    await waitIndex(Date.now());
-    await check("山谷回声", 3, "", false);
-    const at = Date.now();
-    await click("rebuildIndex");
-    await waitIndex(at);
-    await check("蓝天白云", 8, "OCR", false);
+    phase = "interrupted";
     await click("rebuildIndex");
     await w.waitForFunction(() =>
       document.querySelector("#indexState").innerText.includes("处理中"),
@@ -284,12 +361,15 @@ const fs = require("node:fs/promises"),
     await launch();
     await click("search");
     await waitIndex(Date.now());
-    await check("Winter", 9, "OCR", false);
+    await status(Library);
+    await check("云杉溪谷", 1);
+    await runQueries();
+    console.log("完整轮通过", phase, "38+2/4");
     if (control) await check("海洋科学技术协会", 20, "OCR", false);
     for (const f of (await Library.open(base)).db.items.flatMap((r) => r.files))
       await data.verify(f);
   } catch (e) {
-    if (!w?.isClosed()) await shot("debug");
+    if (w && !w.isClosed()) await shot("debug");
     throw e;
   } finally {
     await app?.close();

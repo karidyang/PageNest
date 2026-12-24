@@ -2,13 +2,15 @@ const fs = require("node:fs/promises"),
   { join, resolve } = require("node:path"),
   assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
-const target = resolve(process.env.SHIYE_MODULES || ".");
+const { pkg: target, modules } = require("./package-bound");
+const fixture = modules(process.env.SHIYE_FIXTURE_MODULES);
+assert.notEqual(fixture, target);
 const { upgrade, registered, inspect } = require(join(target, "protection"));
 const { allFiles } = require(join(target, "library"));
 const digest = (v) =>
   createHash("sha256").update(JSON.stringify(v)).digest("hex");
 async function test(path) {
-  const { Library } = require(resolve(path, "library"));
+  const { Library } = require(resolve(modules(path, false), "library"));
   const root = await fs.mkdtemp(resolve(".test-migrate-"));
   try {
     const old = await Library.create(join(root, "old")),
@@ -66,7 +68,51 @@ async function test(path) {
       keySet = allFiles(old.db)
         .map((f) => f.key)
         .sort();
-    const lib = await upgrade(backup, root, profile);
+    // 校验和正确也不能让坏历史进入撤销路径。
+    const corrupt = join(root, "corrupt");
+    await old.backup(corrupt);
+    const manifest = join(corrupt, "backup.json"),
+      original = await fs.readFile(manifest);
+    const malformed = JSON.parse(original);
+    malformed.db.mergeHistory[0].digest = "broken";
+    malformed.checksum = digest(malformed.db);
+    await fs.writeFile(manifest, JSON.stringify(malformed));
+    await assert.rejects(inspect(corrupt), /历史/);
+    const dest = join(root, "empty");
+    await fs.mkdir(dest);
+    await assert.rejects(upgrade(backup, dest, profile), /静态|独占/);
+    assert.deepEqual(await fs.readdir(dest), []);
+    // 首包仅负责生成已退役夹具，后续所有访问均由受验包验证。
+    await require(join(fixture, "protection")).upgrade(backup, dest, profile);
+    const lib = await registered(profile);
+    const id = lib.db.migration.id,
+      retired = join(profile, id + ".retired"),
+      intent = join(profile, id + ".intent");
+    const raw = await fs.readFile(retired);
+    const doc = JSON.parse(raw);
+    for (const [stage, seq] of [
+      ["complete", 2],
+      ["complete", 4],
+      ["rollback", 3],
+    ]) {
+      doc.data.stage = stage;
+      doc.data.seq = seq;
+      doc.checksum = digest(doc.data);
+      await fs.writeFile(retired, JSON.stringify(doc));
+      await assert.rejects(registered(profile), /退役/);
+    }
+    await fs.writeFile(retired, raw);
+    await fs.writeFile(intent, JSON.stringify(doc));
+    await assert.rejects(registered(profile), /退役中断/);
+    await fs.unlink(intent);
+    console.log(
+      JSON.stringify({
+        badHistory: "拒绝",
+        sequenceConflict: "拒绝",
+        rollback: "拒绝",
+        active: "拒绝",
+      }),
+    );
     assert.equal(lib.db.rev, old.db.rev + 1);
     assert.deepEqual(Object.keys(lib.db.mapping).sort(), keySet);
     assert(!lib.db.mapping[oldKey]);
@@ -91,7 +137,7 @@ async function test(path) {
     for (const f of allFiles(restore.db)) await restore.verify(f);
     const f = old.db.items.find((r) => r.id === removed).removed[0];
     await fs.writeFile(join(backup, "files", f.key, f.name), "错内容");
-    await assert.rejects(upgrade(backup, root, profile));
+    await assert.rejects(inspect(backup));
     console.log(
       JSON.stringify({
         path,
@@ -108,5 +154,6 @@ async function test(path) {
   }
 }
 (async () => {
+  assert.equal(process.argv.length, 4);
   for (const p of process.argv.slice(2)) await test(p);
 })();

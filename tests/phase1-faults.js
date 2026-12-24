@@ -2,11 +2,13 @@ const fs = require("node:fs/promises"),
   path = require("node:path"),
   assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
-const pkg = path.resolve(process.env.SHIYE_MODULES || ".");
+const { pkg, modules } = require("./package-bound");
+const fixture = modules(process.env.SHIYE_FIXTURE_MODULES);
+assert.notEqual(fixture, pkg);
 const { upgrade, registered, inspect, budget } = require(
   path.join(pkg, "protection"),
 );
-const { read, allFiles } = require(path.join(pkg, "library"));
+const { read } = require(path.join(pkg, "library"));
 async function crash(root, point, kind) {
   const fail = () => {
     if (kind === "kill") process.kill(process.pid, "SIGKILL");
@@ -38,14 +40,18 @@ async function crash(root, point, kind) {
     return handle;
   };
   try {
-    await upgrade(path.join(root, "old"), root, path.join(root, "profile"));
+    await require(path.join(fixture, "protection")).upgrade(
+      path.join(root, "old"),
+      root,
+      path.join(root, "profile"),
+    );
   } catch (e) {
     if (e.code !== "ENOSPC") throw e;
     process.exitCode = 77;
   }
 }
 async function test(src) {
-  const { Library } = require(path.resolve(src, "library"));
+  const { Library } = require(path.resolve(modules(src, false), "library"));
   const home = await fs.mkdtemp(path.resolve(".test-fault-"));
   try {
     const lib = await Library.create(path.join(home, "lib"));
@@ -83,13 +89,19 @@ async function test(src) {
           n.startsWith("拾页-"),
         );
         assert.equal(!!target, ["published", "retire"].includes(point));
-        for (let i = 0; i < 2; i++) {
-          if (target) {
-            const opened = await registered(profile, path.join(root, target));
-            assert.equal(opened.db.rev, lib.db.rev + 1);
-            for (const f of allFiles(opened.db)) await opened.verify(f);
-          } else assert.equal(await registered(profile), null);
-        }
+        // 两个独立进程同时冷启，未退役新值不能凭目录存在获得写权。
+        await Promise.all(
+          [1, 2].map(() =>
+            require("node:util").promisify(
+              require("node:child_process").execFile,
+            )(process.execPath, [
+              __filename,
+              "probe",
+              profile,
+              ...(target ? [path.join(root, target)] : []),
+            ]),
+          ),
+        );
         assert.equal(before.evidence, (await inspect(backup)).evidence);
         console.log(
           JSON.stringify({
@@ -110,27 +122,34 @@ async function test(src) {
     await fs.mkdir(profile, { mode: 0o700 });
     await lib.backup(backup);
     const db = await read(backup, "backup.json");
-    const statfs = fs.statfs,
-      plan = budget(db, 4096);
+    const plan = budget(db, 4096);
     for (const delta of [-1, 0, 1]) {
-      fs.statfs = async (p) =>
-        p === parent
-          ? { bsize: 4096, bavail: plan.required / 4096 + delta }
-          : statfs(p);
-      try {
-        if (delta < 0)
-          await assert.rejects(upgrade(backup, parent, profile), /空间不足/);
-        else await upgrade(backup, parent, profile);
-        console.log(JSON.stringify({ src, delta, plan }));
-      } finally {
-        fs.statfs = statfs;
-      }
+      const check = () =>
+        require(path.join(pkg, "protection")).checkPools(
+          [{ a: plan.F, b: plan.F + plan.M }],
+          {
+            a: { free: plan.required, quota: plan.required, pool: "x" },
+            b: { free: plan.required, quota: plan.required, pool: "x" },
+          },
+          { x: plan.required + 4096 * delta },
+        );
+      if (delta < 0) assert.throws(check, /空间/);
+      else check();
+      console.log(JSON.stringify({ src, delta, plan, simulated: true }));
     }
+    await assert.rejects(upgrade(backup, parent, profile), /静态|独占/);
   } finally {
     await fs.rm(home, { recursive: true, force: true });
   }
 }
 (async () => {
   if (process.argv[2] === "child") return crash(...process.argv.slice(3));
+  if (process.argv[2] === "probe") {
+    const [, , , profile, target] = process.argv;
+    if (target) await assert.rejects(registered(profile, target), /退役|独占/);
+    else assert.equal(await registered(profile), null);
+    return;
+  }
+  assert.equal(process.argv.length, 4);
   for (const src of process.argv.slice(2)) await test(src);
 })();
