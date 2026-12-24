@@ -3,7 +3,7 @@ const fs = require("node:fs"),
 const assert = require("node:assert/strict"),
   { randomUUID, createHash } = require("node:crypto");
 const { _electron } = require("playwright-core");
-const { pkg, exe, modules } = require("./package-bound");
+const { pkg, modules } = require("./package-bound");
 const { inspect } = require(join(pkg, "protection"));
 const { allFiles } = require(join(pkg, "library"));
 const digest = (v) => createHash("sha256").update(v).digest("hex");
@@ -66,6 +66,18 @@ function observe({ app, dialog }, cfg) {
   dialog.showMessageBox = async (_w, options) => {
     if (options.message.includes("完整复制")) state.copy_authorization = true;
     emit("preflight", { prompt: options.message });
+    if (options.message.includes("新版写入已冻结")) {
+      emit("handoff", { detail: options.detail });
+      fs.writeFileSync(output + ".ready", options.detail, {
+        flag: "wx",
+        mode: 0o600,
+      });
+      const until = Date.now() + 180000;
+      while (!fs.existsSync(output + ".done")) {
+        if (Date.now() > until) throw Error("交接观察超时");
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
     return { response: 1 };
   };
   if (!old) {
@@ -94,7 +106,12 @@ function observe({ app, dialog }, cfg) {
         answer.verify = async (...a) => {
           try {
             const result = await verify(...a);
-            emit("preflight", { copied: a[0] || 0 });
+            emit("preflight", {
+              copied: a[0] || 0,
+              paid: result.paid,
+              remaining_peak: result.remaining,
+              floors: result.floors,
+            });
             return result;
           } catch (e) {
             emit("preflight", {
@@ -111,25 +128,7 @@ function observe({ app, dialog }, cfg) {
       }
     };
   }
-  const { writeFile, open, rename } = fsp;
-  fsp.writeFile = async (file, data, ...a) => {
-    const result = await writeFile(file, data, ...a);
-    if (typeof file === "string" && /\.(prepared|intent|retired)$/.test(file)) {
-      const r = JSON.parse(data).data;
-      Object.assign(state, {
-        migration_id: r.id,
-        log_sequence: r.seq,
-        O: r.O,
-        N: r.N,
-        snapshot_digest: r.S,
-      });
-      emit(r.seq === 2 ? "intent" : "log", {
-        file: path.basename(file),
-        operations: r.operations,
-      });
-    }
-    return result;
-  };
+  const { open } = fsp;
   fsp.open = async (file, ...a) => {
     const h = await open(file, ...a);
     if (
@@ -154,10 +153,6 @@ function observe({ app, dialog }, cfg) {
     };
     return h;
   };
-  fsp.rename = async (a, b) => {
-    if (b.endsWith("location-v2.json")) emit("before_retirement");
-    return rename(a, b);
-  };
   if (!old) {
     const cp = req("node:child_process"),
       spawn = cp.spawn;
@@ -165,15 +160,61 @@ function observe({ app, dialog }, cfg) {
       const child = spawn.call(this, tool, args, ...rest);
       if (args?.[0] === "hold") {
         const write = child.stdin.write.bind(child.stdin);
+        let event;
         child.stdin.write = (...a) => {
-          emit("before_publish");
+          const bytes = String(a[0]),
+            header = bytes.split("\n")[0],
+            [op, name] = header.split(" ");
+          event = { op, holder: child.pid };
+          if (op === "save") {
+            event.file = name;
+            if (name === "location-v2.json") emit("before_retirement", event);
+            else if (!name.endsWith(".source")) {
+              const r = JSON.parse(bytes.slice(header.length + 1)).data;
+              Object.assign(state, {
+                migration_id: r.id,
+                log_sequence: r.seq,
+                O: r.O || state.O,
+                N: r.N,
+                snapshot_digest: r.S || state.snapshot_digest,
+              });
+              event.operations = r.operations;
+            }
+          } else if (op === "publish")
+            emit("before_publish", {
+              ...event,
+              floors: header.split(" ").slice(-4).map(Number),
+            });
+          else if (op === "release")
+            emit("before_release", {
+              ...event,
+              relative: header.split(" ").slice(3).join(" "),
+            });
+          else if (op === "activate") emit("before_activation", event);
           return write(...a);
         };
         child.stdout.on("data", (data) => {
-          if (String(data).includes("published")) {
+          const value = String(data).trim();
+          if (value === "published") {
             state.published = true;
-            emit("after_publish");
+            emit("after_publish", event);
           }
+          if (value === "insufficient")
+            emit("preflight", {
+              decision: "reject",
+              errno: "insufficient",
+              ...event,
+            });
+          if (value === "saved")
+            emit(
+              event.file.endsWith(".intent")
+                ? "intent"
+                : event.file === "location-v2.json"
+                  ? "registered"
+                  : "log",
+              event,
+            );
+          if (value === "activated") emit("activated", event);
         });
       }
       return child;
@@ -268,7 +309,8 @@ async function launch(root, profile, appPath, fn) {
   console.log(
     JSON.stringify({ root, output, operation_id, signed_build_sha256 }),
   );
-  let next;
+  const deltaCase = process.argv.includes("--delta");
+  let next, added, now;
   await launch(root, profile, pkg, async (app, w, id) => {
     await w.waitForSelector('[data-a="createLib"]');
     await app.evaluate(observe, {
@@ -322,49 +364,180 @@ async function launch(root, profile, appPath, fn) {
       outcome: "published",
       clone_primitive: [...new Set(done.operations.map((o) => o.method))],
     });
-    const answer = await w.evaluate(() =>
-      window.desktop.request("rollbackCopy"),
-    );
-    assert(!answer.error, answer.error);
-    assert(fs.existsSync(join(delta, "changes.json")));
+    const call = async (cmd, arg) => {
+      const answer = await w.evaluate(
+        ([cmd, arg]) => {
+          if (cmd === "save")
+            arg[0].files[0].bytes = Uint8Array.from(arg[0].files[0].bytes);
+          return window.desktop.request(cmd, arg);
+        },
+        [cmd, arg],
+      );
+      assert(!answer.error, answer.error);
+      assert(!answer.data?.errors?.length, JSON.stringify(answer.data?.errors));
+      return answer.data;
+    };
+    if (deltaCase) {
+      assert(db.items.length >= 2);
+      await call("fav", { id: db.items[0].id });
+      await call("del", { id: db.items[1].id });
+      await call("project", { n: "新关系", k: 1 });
+      const result = await call("save", [
+        {
+          text: "交接增量",
+          note: "",
+          title: "新资料",
+          src: "",
+          p: -1,
+          dir: 0,
+          files: [{ name: "delta.txt", bytes: [65, 66, 67] }],
+          transfer: "copy",
+        },
+      ]);
+      added = result.result[0].id;
+      const first = join(root, "first"),
+        unused = join(root, "unused");
+      for (const d of [first, unused]) fs.mkdirSync(d, { mode: 0o700 });
+      await frozen(app, w, first, unused, async () => {});
+      await call("fav", { id: added });
+      assert.notEqual(
+        (await inspect(join(first, "v2-backup"))).db.rev,
+        (await inspect(next.root, "library.json")).db.rev,
+      );
+      fs.unlinkSync(output + ".ready");
+      fs.unlinkSync(output + ".done");
+    }
+    await frozen(app, w, delta, restore, restoreOld);
+    now = digest(JSON.stringify((await inspect(next.root, "library.json")).db));
+    if (!deltaCase) assert.equal(now, base.N);
   });
   for (let n = 1; n <= 2; n++)
     await launch(root, profile, pkg, async (app, w, id) => {
       await w.waitForSelector(".tiles", { timeout: 120000 });
       const result = await inspect(next.root, "library.json");
-      assert.equal(digest(JSON.stringify(result.db)), base.N);
+      assert.equal(digest(JSON.stringify(result.db)), now);
+      if (deltaCase) assert(result.db.items.find((x) => x.id === added).fav);
       fs.appendFileSync(
         output,
-        JSON.stringify({ ...base, stage: "restart" + n, launch_id: id }) + "\n",
+        JSON.stringify({
+          ...base,
+          current: now,
+          stage: "restart" + n,
+          launch_id: id,
+        }) + "\n",
       );
     });
-  const oldHome = join(root, "oldHOME"),
-    oldProfile = join(oldHome, "profile");
-  fs.mkdirSync(oldHome, { mode: 0o700 });
-  fs.mkdirSync(oldProfile, { mode: 0o700 });
-  await launch(oldHome, oldProfile, oldPkg, async (app, w, id) => {
-    await w.waitForSelector('[data-a="createLib"]');
-    assert(!fs.existsSync(join(oldProfile, "location.json")));
-    await app.evaluate(observe, {
-      choices: [next.retired.snapshot, restore],
-      base: { ...base, user_entry: "old.recover", launch_id: id },
-      output,
-      dest: restore,
-      old: true,
-    });
-    const answer = await w.evaluate(() => window.desktop.request("recover"));
-    assert(!answer.error, answer.error);
-    const after = await inspect(restore, "library.json");
-    assert.notEqual(after.db.id, db.id);
-    assert.deepEqual(after.db.items, db.items);
-    console.log(
-      JSON.stringify({
-        stage: "restore",
-        outcome: "success",
-        restore,
-        source: next.retired.snapshot,
-        operation_id,
-      }),
+  async function frozen(app, w, dir, restoreTo, body) {
+    await app.evaluate(
+      ({ dialog }, paths) => {
+        dialog.showOpenDialog = async () => ({ filePaths: [paths.shift()] });
+      },
+      [dir, restoreTo],
     );
-  });
+    const pending = w.evaluate(() => window.desktop.request("rollbackCopy"));
+    let answered;
+    pending.then(
+      (r) => (answered = r),
+      () => {},
+    );
+    const until = Date.now() + 180000;
+    while (!fs.existsSync(output + ".ready")) {
+      assert(!answered, JSON.stringify(answered));
+      assert(Date.now() < until, "交接未到达");
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    try {
+      const busy = await w.evaluate(() =>
+        window.desktop.request("project", { n: "冻结期编辑", k: 1 }),
+      );
+      assert.match(busy.error, /等待/);
+      const saved = await inspect(join(dir, "v2-backup")),
+        current = await inspect(next.root, "library.json");
+      assert.deepEqual(saved.db, current.db);
+      const { data, checksum } = JSON.parse(
+        fs.readFileSync(join(dir, "changes.json")),
+      );
+      assert.equal(digest(JSON.stringify(data)), checksum);
+      assert.equal(data.current, digest(JSON.stringify(saved.db)));
+      if (deltaCase) {
+        assert.deepEqual(data.added, [added]);
+        assert.deepEqual(data.changed, [db.items[0].id]);
+        assert.deepEqual(data.deleted, [db.items[1].id]);
+        assert(data.relations);
+        const row = saved.db.items.find((x) => x.id === added);
+        assert.equal(row.files[0].hash, digest("ABC"));
+        assert.equal(row.fav, dir === delta);
+      }
+      console.log(
+        JSON.stringify({
+          stage: "frozen",
+          dir,
+          rev: saved.db.rev,
+          data,
+          blocked: busy.error,
+        }),
+      );
+      await body();
+      assert.equal(
+        (await inspect(join(dir, "v2-backup"))).evidence,
+        saved.evidence,
+      );
+    } finally {
+      fs.writeFileSync(output + ".done", "", { flag: "wx", mode: 0o600 });
+    }
+    const answer = await pending;
+    assert(!answer.error, answer.error);
+  }
+  async function restoreOld() {
+    const oldHome = join(root, "oldHOME"),
+      oldProfile = join(oldHome, "profile");
+    fs.mkdirSync(oldHome, { mode: 0o700 });
+    fs.mkdirSync(oldProfile, { mode: 0o700 });
+    await launch(oldHome, oldProfile, oldPkg, async (app, w, id) => {
+      await w.waitForSelector('[data-a="createLib"]');
+      assert(!fs.existsSync(join(oldProfile, "location.json")));
+      await app.evaluate(observe, {
+        choices: [next.retired.snapshot, restore],
+        base: { ...base, user_entry: "old.recover", launch_id: id },
+        output,
+        dest: restore,
+        old: true,
+      });
+      if (deltaCase) {
+        const blocker = join(restore, "占用");
+        fs.writeFileSync(blocker, "不覆盖", { flag: "wx" });
+        const failed = await w.evaluate(() =>
+          window.desktop.request("recover"),
+        );
+        assert(failed.error);
+        assert.equal(fs.readFileSync(blocker, "utf8"), "不覆盖");
+        console.log(
+          JSON.stringify({ stage: "restore-rejected", error: failed.error }),
+        );
+        fs.unlinkSync(blocker);
+        await app.evaluate(
+          ({ dialog }, choices) => {
+            dialog.showOpenDialog = async () => ({
+              filePaths: [choices.shift()],
+            });
+          },
+          [next.retired.snapshot, restore],
+        );
+      }
+      const answer = await w.evaluate(() => window.desktop.request("recover"));
+      assert(!answer.error, answer.error);
+      const after = await inspect(restore, "library.json");
+      assert.notEqual(after.db.id, db.id);
+      assert.deepEqual(after.db.items, db.items);
+      console.log(
+        JSON.stringify({
+          stage: "restore",
+          outcome: "success",
+          restore,
+          source: next.retired.snapshot,
+          operation_id,
+        }),
+      );
+    });
+  }
 })();

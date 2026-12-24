@@ -70,6 +70,10 @@ const { capacity, plan } = require(join(pkg, "capacity"));
     transfer: "copy",
   });
   await old.backup(backup);
+  const { source, witness } = await require("./offline").offline(
+    old.root,
+    backup,
+  );
   const before = (await inspect(backup)).evidence;
   const { F, M } = plan(old.db, block);
   for (const delta of [-1, 0, 1]) {
@@ -80,7 +84,7 @@ const { capacity, plan } = require(join(pkg, "capacity"));
     if (delta < 0) {
       assert.throws(shared, /共享/);
       await assert.rejects(
-        upgrade(backup, target, profile, async () => true, old.root),
+        upgrade(source, target, profile, async () => true, witness),
         /配额/,
       );
     } else {
@@ -99,11 +103,19 @@ const { capacity, plan } = require(join(pkg, "capacity"));
     );
   }
   const session = await capacity(target, profile, old.db);
+  // 已刷盘且仍存活的元数据不应在下一阶段被再次预留。
+  const paid = join(root, "metadata");
+  await fs.writeFile(paid, Buffer.alloc(block));
+  await session.account("logs", paid);
+  quota = 2 * F + 2 * M + reserve - block;
+  await session.verify();
+  quota -= block;
+  await assert.rejects(session.verify(), /配额/);
   quota = block;
   await assert.rejects(session.verify(), /配额/);
   failure = "unknown";
   await assert.rejects(
-    upgrade(backup, target, profile, async () => true, old.root),
+    upgrade(source, target, profile, async () => true, witness),
     /空间池/,
   );
   assert.deepEqual(await fs.readdir(profile), []);

@@ -45,7 +45,8 @@ const fs = require("node:fs/promises"),
       args: ["--user-data-dir=" + root + "/profile"],
       env: { ...process.env, HOME: root },
     });
-    require("./metrics").monitor(app, join(root, "profile"), phase, started);
+    if (process.env.SHIYE_METRICS)
+      require("./metrics").monitor(app, join(root, "profile"), phase, started);
     const actual = await app.evaluate(({ app }) => ({
       profile: app.getPath("userData"),
       home: process.env.HOME,
@@ -273,6 +274,10 @@ const fs = require("node:fs/promises"),
         parent = join(root, "新目标");
       await fs.mkdir(parent, { mode: 0o700 });
       await old.backup(backup);
+      const { source, witness } = await require("./offline").offline(
+        original,
+        backup,
+      );
       console.log(
         "旧缓存",
         (await fs.readdir(join(root, "profile"))).filter((n) =>
@@ -303,7 +308,7 @@ const fs = require("node:fs/promises"),
         ({ dialog }, paths) => {
           dialog.showOpenDialog = async () => ({ filePaths: [paths.shift()] });
         },
-        [backup, parent, original],
+        [source, parent, witness],
       );
       const t = Date.now();
       await click("recover");

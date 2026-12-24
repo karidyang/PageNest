@@ -25,6 +25,16 @@ async function run(src) {
     transfer: "copy",
     files: [await lib.describe(file)],
   });
+  await lib.save({
+    title: "回收对照",
+    text: "保留删除前内容",
+    note: "",
+    src: "",
+    p: -1,
+    dir: 0,
+    files: [],
+    transfer: "copy",
+  });
   await lib.backup(backup);
   const before = (await inspect(backup)).evidence;
   await assert.rejects(
@@ -32,13 +42,23 @@ async function run(src) {
     /独占|静态|来源/,
   );
   assert.deepEqual(await fs.readdir(dest), []);
-  const result = await upgrade(backup, dest, profile, async () => true, origin);
+  const { source, witness } = await require("./offline").offline(
+    origin,
+    backup,
+  );
+  const result = await upgrade(
+    source,
+    dest,
+    profile,
+    async () => true,
+    witness,
+  );
   assert.notEqual(result.db.id, lib.db.id);
   assert.equal(result.db.rev, lib.db.rev + 1);
   for (let n = 0; n < 2; n++)
     assert.equal((await registered(profile)).db.id, result.db.id);
   assert.equal((await inspect(backup)).evidence, before);
-  console.log(JSON.stringify({ src, root, success: true }));
+  console.log(JSON.stringify({ src, root, source, witness, success: true }));
 }
 (async () => {
   for (const src of process.argv.slice(2)) await run(src);

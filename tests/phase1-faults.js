@@ -14,7 +14,39 @@ function paths(root) {
     dest: join(root, "dest"),
   };
 }
-async function crash(root, point, kind) {
+const sync = require("node:fs"),
+  cp = require("node:child_process"),
+  digest = (b) =>
+    require("node:crypto").createHash("sha256").update(b).digest("hex");
+function locked(dir) {
+  const out = spawnSync("python3", [
+    "-c",
+    "import fcntl,os,sys\nfd=os.open(sys.argv[1],os.O_RDONLY)\ntry: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept BlockingIOError: sys.exit(2)",
+    dir,
+  ]);
+  assert([0, 2].includes(out.status), String(out.stderr));
+  return out.status === 2;
+}
+function proof(profile, dest) {
+  const changes = [];
+  function walk(dir) {
+    for (const name of sync.readdirSync(dir).sort()) {
+      const f = join(dir, name),
+        st = sync.lstatSync(f, { bigint: true });
+      changes.push([
+        name,
+        String(st.ino),
+        String(st.ctimeNs),
+        st.isDirectory() ? null : digest(sync.readFileSync(f)),
+      ]);
+      if (st.isDirectory()) walk(f);
+    }
+  }
+  walk(profile);
+  walk(dest);
+  return digest(JSON.stringify(changes));
+}
+async function crash(root, point, kind, source, witness) {
   const { profile, old, backup, dest } = paths(root);
   const fail = () => {
     if (kind === "kill") process.kill(process.pid, "SIGKILL");
@@ -35,48 +67,114 @@ async function crash(root, point, kind) {
       h.sync = fail;
     return h;
   };
-  fs.writeFile = async (p, data, ...a) => {
-    if (p.endsWith(".intent") && point === "intent") fail();
-    await writeFile(p, data, ...a);
-    if (p.endsWith(".intent")) {
-      const r = JSON.parse(data).data;
-      if (point === "before") fail();
-      if (point === "race") await fs.mkdir(join(dest, "Shiye-" + r.id));
-      if (point === "replace") {
-        const f = allFiles((await inspect(backup)).db)[0],
-          file = join(backup, "files", f.key, f.name);
-        await fs.copyFile(file, file + ".swap");
-        await rename(file + ".swap", file);
+  let child,
+    atLoss,
+    seq = 0,
+    trace = [];
+  const spawn = cp.spawn;
+  cp.spawn = function (tool, args, ...rest) {
+    const h = spawn(tool, args, ...rest);
+    if (args[0] !== "hold") return h;
+    child = h;
+    const send = h.stdin.write.bind(h.stdin);
+    h.stdin.write = (bytes, ...opts) => {
+      const line = String(bytes).split("\n")[0],
+        op = line.split(" ")[0];
+      const step =
+        op === "save"
+          ? line.split(" ")[1].split(".").at(-1)
+          : op === "release"
+            ? "release" + ++seq
+            : op;
+      trace.push(step);
+      if (
+        kind === "holder" &&
+        (point === step || (point === "third" && step === "activate"))
+      ) {
+        assert(locked(dest) && locked(profile));
+        atLoss = proof(profile, dest);
+        assert(h.kill("SIGKILL"));
+        return true;
       }
-      if (point === "sealed") {
-        const f = allFiles((await inspect(backup)).db)[0];
-        for (const base of [
-          r.snapshot,
-          join(dest, ".stage-" + r.id, "library"),
-        ])
-          await assert.rejects(
-            writeFile(join(base, "files", f.key, f.name), "外部写入"),
-            { code: "EPERM" },
-          );
+      if (
+        (point === "intent" && step === "intent") ||
+        (point === "retire" && step === "json") ||
+        (point === "before" && step === "publish")
+      )
         fail();
+      if (step === "publish") {
+        const id = line.split(" ")[1],
+          r = JSON.parse(sync.readFileSync(join(profile, id + ".intent"))).data;
+        if (point === "race") sync.mkdirSync(join(dest, "Shiye-" + id));
+        if (point === "late") {
+          // 只提高测试报文要求的余量，迫使持锁进程实查失败，不消耗宿主空间。
+          const parts = line.split(" ");
+          parts[4] = String(Number.MAX_SAFE_INTEGER);
+          return send(Buffer.from(parts.join(" ") + "\n"), ...opts);
+        }
+        if (point === "sealed") {
+          const f = allFiles(
+            JSON.parse(sync.readFileSync(join(source, "backup.json"))).db,
+          )[0];
+          for (const base of [
+            r.snapshot,
+            join(dest, ".stage-" + id, "library"),
+          ])
+            assert.throws(
+              () =>
+                sync.writeFileSync(
+                  join(base, "files", f.key, f.name),
+                  "外部写入",
+                ),
+              { code: "EPERM" },
+            );
+          fail();
+        }
       }
-    }
-  };
-  fs.rename = async (a, b) => {
-    if (point === "retire" && b.endsWith("location-v2.json")) fail();
-    return rename(a, b);
+      if (step === "intent" && point === "replace") {
+        const f = allFiles(
+            JSON.parse(sync.readFileSync(join(source, "backup.json"))).db,
+          )[0],
+          dir = join(source, "files", f.key),
+          file = join(dir, f.name);
+        cp.execFileSync("/usr/bin/chflags", ["nouchg", dir, file]);
+        sync.copyFileSync(file, file + ".swap");
+        sync.renameSync(file + ".swap", file);
+        cp.execFileSync("/usr/bin/chflags", ["uchg", file, dir]);
+      }
+      return send(bytes, ...opts);
+    };
+    return h;
   };
   try {
-    await upgrade(backup, dest, profile, async () => true, old);
+    await upgrade(source, dest, profile, async () => true, witness);
     assert.fail("未触发故障");
   } catch (e) {
-    if (kind === "race") assert.match(e.message, /占用|发布失败/);
+    if (kind === "holder") {
+      assert.match(e.message, /失锁/);
+      assert.equal(child.signalCode, "SIGKILL");
+      assert(!locked(dest) && !locked(profile));
+      assert.equal(proof(profile, dest), atLoss);
+      console.log(
+        JSON.stringify({
+          caller: process.pid,
+          holder: child.pid,
+          signal: child.signalCode,
+          lockedBefore: true,
+          lockedAfter: false,
+          atLoss,
+          after: proof(profile, dest),
+          trace,
+        }),
+      );
+    } else if (point === "late") assert.match(e.message, /临发布/);
+    else if (kind === "race") assert.match(e.message, /占用|发布失败/);
     else if (kind === "replace") assert.match(e.message, /发生变化/);
     else assert.equal(e.code, "ENOSPC", String(e));
     process.exitCode = 77;
   }
 }
-async function cold(root, target, round, rev) {
+async function cold(root, target, round, rev, edit = false) {
   const { profile } = paths(root),
     launch_id = randomUUID();
   const { _electron } = require("playwright-core");
@@ -97,9 +195,11 @@ async function cold(root, target, round, rev) {
       { profile, exe, pkg, root },
     );
     const w = await app.firstWindow();
-    if (!target || round === 1) await w.waitForSelector('[data-a="createLib"]');
+    const automatic = sync.existsSync(join(profile, "location-v2.json"));
+    if (!target || (round === 1 && !automatic))
+      await w.waitForSelector('[data-a="createLib"]');
     if (target) {
-      if (round === 1) {
+      if (round === 1 && !automatic) {
         await app.evaluate(({ dialog }, target) => {
           dialog.showOpenDialog = async () => ({ filePaths: [target] });
         }, target);
@@ -112,7 +212,21 @@ async function cold(root, target, round, rev) {
       await w.waitForSelector(".tiles", { timeout: 30000 });
       const lib = await registered(profile);
       assert.equal(lib.root, target);
-      assert.equal(lib.db.rev, rev + 1);
+      assert.equal(lib.db.rev, rev + 1 + Number(edit && round === 2));
+      if (edit && round === 1) {
+        const answer = await w.evaluate(() =>
+          window.desktop.request("project", { n: "恢复后新项目", k: 1 }),
+        );
+        assert(!answer.error, answer.error);
+      }
+      if (edit && round === 2)
+        assert(lib.db.projects.some((x) => x.n === "恢复后新项目"));
+      assert.equal(
+        sync.readdirSync(profile).filter((n) => n.endsWith(".activated"))
+          .length,
+        1,
+      );
+      assert(!sync.readdirSync(profile).some((n) => n.endsWith(".intent")));
       for (const f of allFiles(lib.db)) await lib.verify(f);
     } else assert.equal(await registered(profile), null);
     console.log(
@@ -122,6 +236,10 @@ async function cold(root, target, round, rev) {
         root,
         disk: target ? "N" : "O",
         pid: app.process().pid,
+        edit,
+        manifest: target
+          ? digest(sync.readFileSync(join(target, "library.json")))
+          : null,
         actual: state,
       }),
     );
@@ -137,6 +255,14 @@ async function test(src, point, kind) {
   const lib = await Library.create(old);
   const file = join(root, "a.txt");
   await fs.writeFile(file, "模拟独立资料");
+  const files = [await lib.describe(file)];
+  if (point === "release4" || point === "release2") {
+    for (let i = 1; i < 5; i++) {
+      const f = join(root, i + ".txt");
+      await fs.writeFile(f, "多件" + i);
+      files.push(await lib.describe(f));
+    }
+  }
   await lib.save({
     title: "a",
     text: "",
@@ -145,14 +271,15 @@ async function test(src, point, kind) {
     transfer: "copy",
     p: -1,
     dir: 0,
-    files: [await lib.describe(file)],
+    files,
   });
   await lib.backup(backup);
+  const { source, witness } = await require("./offline").offline(old, backup);
   const oldProof = (await inspect(old, "library.json")).evidence,
     before = (await inspect(backup)).evidence;
   const result = spawnSync(
     process.execPath,
-    [__filename, "child", root, point, kind],
+    [__filename, "child", root, point, kind, source, witness],
     { encoding: "utf8" },
   );
   assert.equal(
@@ -160,16 +287,30 @@ async function test(src, point, kind) {
     kind === "kill" ? "SIGKILL" : 77,
     result.stderr,
   );
-  const published = ["published", "retire"].includes(point);
+  const published = [
+    "published",
+    "retire",
+    "retired",
+    "json",
+    "unseal",
+    "release1",
+    "release2",
+    "release4",
+    "activate",
+    "third",
+  ].includes(point);
+  if (kind === "holder") console.log(result.stdout.trim());
   const names = (await fs.readdir(dest)).filter((n) => n.startsWith("Shiye-"));
   assert.equal(names.length, published || point === "race" ? 1 : 0);
   if (point === "race")
     assert.deepEqual(await fs.readdir(join(dest, names[0])), []);
-  assert.equal(await registered(profile), null);
+  if (!sync.existsSync(join(profile, "location-v2.json")))
+    assert.equal(await registered(profile), null);
   const target = published ? join(dest, names[0], "library") : null;
   console.log(
     JSON.stringify({
       src,
+      keys: files.length,
       root,
       point,
       kind,
@@ -179,14 +320,62 @@ async function test(src, point, kind) {
       disk: target ? "N" : "O",
     }),
   );
-  if (["before", "published", "retire"].includes(point))
-    for (const round of [1, 2]) await cold(root, target, round, lib.db.rev);
+  if (point === "published" && kind === "space") {
+    const intent = join(
+      profile,
+      sync.readdirSync(profile).find((n) => n.endsWith(".intent")),
+    );
+    const saved = sync.readFileSync(intent),
+      record = JSON.parse(saved);
+    await fs.rename(intent, intent + ".isolated");
+    await assert.rejects(registered(profile, target), /退役/);
+    record.data.stage = "rollback";
+    record.checksum = digest(JSON.stringify(record.data));
+    await fs.writeFile(intent, JSON.stringify(record), {
+      flag: "wx",
+      mode: 0o600,
+    });
+    await assert.rejects(registered(profile, target), /回滚/);
+    assert(!sync.existsSync(join(profile, "location-v2.json")));
+    await fs.unlink(intent);
+    await fs.rename(intent + ".isolated", intent);
+    console.log(
+      JSON.stringify({
+        root,
+        missing: "拒绝",
+        rollback: "拒绝",
+        unchanged: digest(saved),
+      }),
+    );
+  }
+  if (point === "third") {
+    const path = join(target, "library.json"),
+      data = JSON.parse(await fs.readFile(path));
+    data.db.rev++;
+    data.db.prefill = !data.db.prefill;
+    data.checksum = digest(JSON.stringify(data.db));
+    await fs.writeFile(path, JSON.stringify(data));
+    const third = proof(profile, dest);
+    for (let i = 0; i < 2; i++)
+      await assert.rejects(registered(profile), /意图/);
+    assert.equal(proof(profile, dest), third);
+    console.log(JSON.stringify({ root, third, refused: 2 }));
+  } else if (
+    kind === "holder" ||
+    ["before", "published", "retire", "late"].includes(point)
+  )
+    for (const round of [1, 2])
+      await cold(
+        root,
+        target,
+        round,
+        lib.db.rev,
+        point === "published" && kind === "space",
+      );
   else
     for (let i = 0; i < 2; i++) assert.equal(await registered(profile), null);
   assert.equal((await inspect(old, "library.json")).evidence, oldProof);
-  if (point !== "replace")
-    assert.equal((await inspect(backup)).evidence, before);
-  else assert.notEqual((await inspect(backup)).evidence, before);
+  assert.equal((await inspect(backup)).evidence, before);
   if (!published)
     await assert.rejects(fs.stat(join(profile, "location-v2.json")), {
       code: "ENOENT",
@@ -195,7 +384,27 @@ async function test(src, point, kind) {
 (async () => {
   if (process.argv[2] === "child") return crash(...process.argv.slice(3));
   assert(process.argv.length >= 3);
-  for (const src of process.argv.slice(2)) {
+  const multi = process.argv.includes("--multi");
+  for (const src of process.argv.slice(2).filter((x) => x !== "--multi")) {
+    if (multi) {
+      for (const point of ["release2", "release4"])
+        await test(src, point, "holder");
+      continue;
+    }
+    for (const point of [
+      "intent",
+      "publish",
+      "retired",
+      "json",
+      "unseal",
+      "release1",
+      "release2",
+      "release4",
+      "activate",
+      "third",
+    ])
+      await test(src, point, "holder");
+    await test(src, "late", "late");
     for (const point of [
       "before",
       "published",

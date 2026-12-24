@@ -19,6 +19,13 @@ async function parse(name) {
       if (r.error) assert.match(r.error, /长边/);
     }
   }
+  const page = await parse("column.pdf");
+  assert(
+    page.parts.some(
+      (x) => x.page === 1 && x.text === "Verified heading" && x.box[2] < 0.5,
+    ),
+  );
+  assert(page.parts.some((x) => x.page === 1 && x.partial && !x.box));
   const r = await parse("missing.pdf");
   assert(r.parts.some((x) => x.page === 1 && x.text === "Verified heading"));
   assert(r.parts.some((x) => x.page === 2 && x.partial && !x.box));

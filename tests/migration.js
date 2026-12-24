@@ -80,13 +80,11 @@ async function test(path) {
     await fs.mkdir(dest, { mode: 0o700 });
     await assert.rejects(upgrade(backup, dest, profile), /静态|独占/);
     assert.deepEqual(await fs.readdir(dest), []);
-    const lib = await upgrade(
-      backup,
-      dest,
-      profile,
-      async () => true,
+    const { source, witness } = await require("./offline").offline(
       old.root,
+      backup,
     );
+    const lib = await upgrade(source, dest, profile, async () => true, witness);
     console.log(
       JSON.stringify({
         snapshot: (await fs.readdir(dest)).find((n) =>

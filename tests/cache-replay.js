@@ -53,7 +53,27 @@ async function main() {
   const fingerprints = [];
   try {
     for (let i = 0; i < 3; i++) {
-      await ready(i ? "rebuild" : undefined);
+      const { Worker } = require("node:worker_threads"),
+        send = Worker.prototype.postMessage;
+      // 不改主库，只打乱提交给真实索引工作线程的文件队列。
+      Worker.prototype.postMessage = function (message, ...rest) {
+        if (message.files) {
+          if (i === 1) message.files.reverse();
+          if (i === 2) message.files.push(message.files.shift());
+          console.log(
+            JSON.stringify({
+              round: i,
+              order: message.files.map((x) => x.key),
+            }),
+          );
+        }
+        return send.call(this, message, ...rest);
+      };
+      try {
+        await ready(i ? "rebuild" : undefined);
+      } finally {
+        Worker.prototype.postMessage = send;
+      }
       await index.close();
       const db = new DatabaseSync(cache, { readOnly: true });
       const rows = db
@@ -66,7 +86,22 @@ async function main() {
     }
     console.log(JSON.stringify({ fingerprints }));
     assert.equal(new Set(fingerprints).size, 1);
+    const altered = new DatabaseSync(cache);
+    const stamp = altered
+      .prepare("SELECT stamp FROM files WHERE key=?")
+      .get(file.key).stamp;
+    altered
+      .prepare("UPDATE files SET stamp=? WHERE key=?")
+      .run("失效指纹", file.key);
+    altered.close();
     await ready();
+    const again = new DatabaseSync(cache, { readOnly: true });
+    assert.equal(
+      again.prepare("SELECT stamp FROM files WHERE key=?").get(file.key).stamp,
+      stamp,
+    );
+    again.close();
+    console.log("旧指纹已失效并从原件重建");
     const item = {
       library: lib.db.id,
       rev: lib.db.rev,
