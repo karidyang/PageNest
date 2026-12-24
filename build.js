@@ -39,7 +39,7 @@ const options = {
   platform,
   arch,
   electronVersion: version,
-  out: "dist/phase1-r6-final/trial",
+  out: "dist/phase1-r7-final/trial",
   overwrite: false,
   appBundleId: "local.shiye.desktop",
   prune: false,
