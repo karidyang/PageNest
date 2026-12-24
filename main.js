@@ -77,7 +77,7 @@ async function confirm(message, detail) {
   );
 }
 async function activate(next) {
-  await protection.bind(config, next);
+  if (!next.bound) await protection.bind(config, next);
   accessToken = randomUUID();
   if (next.priorRoots?.length) {
     for (const root of next.priorRoots) {
@@ -176,7 +176,7 @@ async function dispatch(cmd, a) {
       const backup = await read(source, "backup.json");
       if (backup.version === 1) {
         const origin = await select(
-          "核对备份来源，选择对应的旧版原库（仅读取）",
+          "选择预先封存的离线见证目录（含 witness.json，勿选活动原库）",
         );
         if (!origin) return null;
         const next = await protection.upgrade(
@@ -209,17 +209,19 @@ async function dispatch(cmd, a) {
       if (!delta) return;
       const dest = await select("选择旧包将使用的另一个独立空目录");
       if (!dest) return;
-      const summary = await require("./migration").rollbackCopy(
+      await require("./migration").rollbackCopy(
         config,
         lib,
         await fs.realpath(delta),
         await fs.realpath(dest),
+        confirm,
+        (detail) =>
+          dialog.showMessageBox(win, {
+            message: "新版写入已冻结，请保持本窗口并用旧包独立配置恢复",
+            detail,
+            buttons: ["结束交接并解除冻结"],
+          }),
       );
-      await dialog.showMessageBox(win, {
-        message: "已核验新版备份及差异，请另用旧包和独立配置恢复",
-        detail: summary,
-        buttons: ["知道了"],
-      });
       return;
     }
     case "backup": {
@@ -635,9 +637,11 @@ ipcMain.handle("library", async (e, cmd, arg) => {
       models.cancel();
       content.suspend();
     }
-    const before = lib?.db;
+    const currentLib = lib,
+      before = lib?.db;
     const data = await dispatch(cmd, arg);
-    if (lib && before !== lib.db) await protection.bind(config, lib);
+    if (lib && lib === currentLib && before !== lib.db)
+      await protection.bind(config, lib);
     return { data };
   } catch (error) {
     return { error: message(error) };

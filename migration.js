@@ -4,6 +4,7 @@ const fs = require("node:fs/promises"),
 const { spawn, execFile } = require("node:child_process");
 const {
   Library,
+  fixedBytes,
   ensure,
   exists,
   allFiles,
@@ -61,16 +62,40 @@ async function hold(parent, p, fn) {
       "不能取得独占保护，请选择启用所有权的本地 APFS 或 HFS+ 私有目录",
     );
     await check();
-    return await fn(check, async (r) => {
+    // 指令只能由持锁助手执行，调用方在收到刷盘回执之前不能推进阶段。
+    check.command = async (line, expected, bytes) => {
       await check();
-      child.stdin.write(
-        [r.id, r.wrapper.split(":")[1], r.root.split(":")[1]].join(" ") + "\n",
-      );
-      ensure(
-        (await lines.next()).value === "published",
-        "目标已占用或发布失败，请保留现场",
-      );
+      const header = Buffer.from(line + "\n");
+      child.stdin.write(bytes ? Buffer.concat([header, bytes]) : header);
+      const result = (await lines.next()).value;
+      ensure(result !== "insufficient", "临发布卷或共享池空间不足，未发布");
+      ensure(result === expected, "失锁、目标已占用或持久化失败，请保留现场");
       await check();
+    };
+    check.save = async (file, data) => {
+      ensure(dirname(file) === p, "登记位置异常");
+      const bytes = Buffer.isBuffer(data)
+        ? data
+        : Buffer.from(JSON.stringify(data));
+      await check.command(
+        "save " + require("node:path").basename(file) + " " + bytes.length,
+        "saved",
+        bytes,
+      );
+    };
+    check.record = (file, data) =>
+      check.save(file, { data, checksum: hash(data) });
+    return await fn(check, async (r, floors) => {
+      await check.command(
+        [
+          "publish",
+          r.id,
+          r.wrapper.split(":")[1],
+          r.root.split(":")[1],
+          ...floors,
+        ].join(" "),
+        "published",
+      );
     });
   } finally {
     child.stdin.end();
@@ -89,14 +114,14 @@ async function readRecord(file) {
   const before = await identity(file),
     stat = await fs.lstat(file);
   ensure(!(stat.mode & 0o077) && stat.uid === process.getuid(), "日志权限异常");
-  const { data, checksum } = JSON.parse(await fs.readFile(file));
+  const { data, checksum } = JSON.parse(await fixedBytes(file, before));
   ensure(
     hash(data) === checksum && before === (await identity(file)),
     "迁移日志损坏",
   );
   return data;
 }
-async function guardTree(root, name, db, op, expected) {
+async function guardTree(root, name, db, op, expected, lock, transaction) {
   const files = allFiles(db);
   const names = [
     ...files.map((f) => join("files", f.key, f.name)),
@@ -106,20 +131,37 @@ async function guardTree(root, name, db, op, expected) {
     ".",
   ];
   const ids = [];
+  let protectedSeen = false;
+  const stamps = [];
   for (const [i, n] of names.entries()) {
     const path = join(root, n),
       s = await fs.lstat(path, { bigint: true });
     ensure(
       s.uid === BigInt(process.getuid()) &&
-        !(s.mode & 0o077n) &&
+        (op === "offline" || !(s.mode & 0o077n)) &&
         !s.isSymbolicLink(),
       "封存对象权限或归属不可信",
     );
     const id = [s.dev, s.ino, s.birthtimeNs].join(":");
     ensure(!expected || id === expected[i], "封存对象被替换");
     ids.push(id);
-    await native(op, path, String(s.ino));
+    if (op === "offline" || op === "partial" || op === "released") {
+      const { stdout } = await native("state", path, String(s.ino));
+      const [flag, stamp] = stdout.trim().split(" ");
+      if (op === "offline") {
+        ensure(flag === "1", "请提供预先封存的离线备份与独立见证副本");
+        stamps.push(stamp);
+      } else if (op === "released") ensure(flag === "0", "解封未完成");
+      else if (flag === "1") protectedSeen = true;
+      else ensure(!protectedSeen, "解封次序与日志不符");
+    } else if (op === "release")
+      await lock.command(
+        ["release", transaction, s.ino, n].join(" "),
+        "released",
+      );
+    else await native(op, path, String(s.ino));
   }
+  if (op === "offline") return { ids, stamps };
   return ids;
 }
 async function copy(root, name, db, src, space, progress, check) {
@@ -181,6 +223,7 @@ async function copy(root, name, db, src, space, progress, check) {
       await h.close();
     }
     await syncDir(dirname(to));
+    await space.account("target", dirname(to));
   }
   await space.verify(progress.copied);
   await syncDir(join(root, "files"));
@@ -189,6 +232,9 @@ async function copy(root, name, db, src, space, progress, check) {
     mode: 0o600,
     flush: true,
   });
+  await space.account("target", join(root, name));
+  await space.account("target", join(root, "files"));
+  await space.account("target", root);
   await syncDir(root);
   await syncDir(dirname(root));
   return guardTree(root, name, db, "seal");
@@ -235,60 +281,130 @@ async function finish(p, r, db, check) {
     old.rev + 1 === db.rev && hash(mapping(old)) === hash(db.mapping),
     "版本或映射冲突",
   );
-  const space = await capacity(parent, p, db, 0);
-  const verify = async () => {
+  const retired = join(p, id + ".retired"),
+    intent = join(p, id + ".intent"),
+    marker = join(p, id + ".unseal");
+  const done = { ...r, stage: "complete", seq: 3 };
+  const phase = {
+    id,
+    seq: 4,
+    stage: "unsealing",
+    previous: hash(done),
+    root: r.root,
+    N: r.N,
+  };
+  const resuming = await exists(marker);
+  ensure(!(await exists(join(p, id + ".activated"))), "激活凭据冲突");
+  if (resuming)
+    ensure(
+      (await exists(retired)) && hash(await readRecord(marker)) === hash(phase),
+      "解封记录冲突",
+    );
+  const logs = [join(p, id + ".source"), join(p, id + ".prepared"), intent];
+  if (await exists(retired)) logs.push(retired);
+  if (resuming) logs.push(marker);
+  ensure(
+    createHash("sha256")
+      .update(await fixedBytes(logs[0]))
+      .digest("hex") === r.raw,
+    "原始清单凭据损坏",
+  );
+  const paid = {
+    logs,
+    target: [join(r.snapshot, "backup.json"), join(target, "library.json")],
+    copied: r.copied,
+  };
+  const space = await capacity(parent, p, old, 2, paid);
+  const verify = async (state) => {
     await check();
+    const proof = await inspect(target, "library.json");
     ensure(
       (await rootId(parent)) === r.parentId &&
         (await rootId(dirname(target))) === r.wrapper &&
         (await rootId(target)) === r.root &&
-        (await inspect(target, "library.json")).evidence === r.T,
+        proof.stable === r.stable &&
+        hash(proof.db) === r.N &&
+        (state !== "check" || proof.evidence === r.T),
       "发布身份变化",
     );
-    await guardTree(target, "library.json", db, "check", r.ids);
+    await guardTree(target, "library.json", db, state, r.ids);
     ensure(
-      hash(await readRecord(join(p, id + ".intent"))) === hash(r),
-      "意图变化",
+      hash(await readRecord(intent)) === hash(r) &&
+        hash(await readRecord(join(p, id + ".prepared"))) === r.previous,
+      "意图或日志变化",
     );
+    await space.verify(r.copied);
   };
-  await verify();
-  await space.verify();
-  await syncDir(parent);
-  const retired = join(p, id + ".retired"),
-    done = { ...r, stage: "complete", seq: 3 };
+  await verify(resuming ? "partial" : "check");
   if (await exists(retired))
     ensure(hash(await readRecord(retired)) === hash(done), "退役冲突");
-  else await record(retired, done);
+  else {
+    await check.record(retired, done);
+    await space.account("logs", retired);
+  }
   const reg = await load(p),
     entry = reg.roots[db.id];
   ensure(
-    !entry ||
-      (entry.retired?.id === id &&
+    (!entry && !resuming) ||
+      (entry?.retired?.id === id &&
         entry.identity === r.root &&
-        entry.checksum === r.N),
+        entry.checksum === r.N &&
+        entry.root === target &&
+        entry.rev === db.rev &&
+        entry.secret),
     "登记冲突",
   );
-  await verify();
-  await space.verify();
+  await verify(resuming ? "partial" : "check");
   const lib = new Library(target, db, entry?.secret);
   if (!entry)
-    await bind(p, lib, {
-      id,
-      N: r.N,
-      rev: db.rev,
-      snapshot: r.snapshot,
-      time: r.time,
-    });
-  await check();
-  // 退役和登记均持久化后才解除私有副本保护，任何中断都不触碰来源。
-  await guardTree(target, "library.json", db, "release", r.ids);
-  await check();
+    await bind(
+      p,
+      lib,
+      {
+        id,
+        N: r.N,
+        rev: db.rev,
+        snapshot: r.snapshot,
+        time: r.time,
+        protocol: 4,
+      },
+      false,
+      check.save,
+    );
+  const registered = async () => {
+    const rec = (await load(p)).roots[db.id];
+    ensure(
+      rec?.secret === lib.secret &&
+        rec.retired?.id === id &&
+        rec.retired.protocol === 4 &&
+        rec.root === target &&
+        rec.identity === r.root &&
+        rec.checksum === r.N &&
+        hash(await readRecord(retired)) === hash(done),
+      "登记或退役凭据变化",
+    );
+  };
+  await registered();
+  // 解封会改变 ctime，持久化该阶段后以固定对象、mtime、逐件内容和保护位前缀重新核实。
+  if (!resuming) {
+    await space.verify(r.copied);
+    await check.record(marker, phase);
+    await space.account("logs", marker);
+  }
+  await verify("partial");
+  await guardTree(target, "library.json", db, "release", r.ids, check, id);
+  await verify("released");
+  await registered();
+  await verifySnapshot(r);
+  const token = await ino(intent);
   ensure(
-    hash((await inspect(target, "library.json")).db) === r.N,
-    "启用前清单冲突",
+    hash(await readRecord(intent)) === hash(r) &&
+      hash(await readRecord(marker)) === hash(phase),
+    "解封日志变化",
   );
-  await fs.unlink(join(p, id + ".intent"));
-  await syncDir(p);
+  await space.verify(r.copied);
+  await check.command("activate " + id + " " + token, "activated");
+  lib.bound = true;
   return lib;
 }
 async function resume(p, target, db) {
@@ -312,7 +428,27 @@ async function migrate(source, parent, p, authorize, witness, proof) {
     source !== witness && source !== p && parent !== p,
     "请使用独立来源、备份和目标",
   );
-  const original = await inspect(witness, "library.json");
+  ensure(
+    (await exists(join(witness, "witness.json"))) &&
+      !(await exists(join(witness, "library.json"))),
+    "需要独立离线见证，禁止使用活动旧库",
+  );
+  const original = await inspect(witness, "witness.json");
+  // 输入必须事先封存，两套独立对象均不能由旧库接口直接写入。时间取自系统保护位证据。
+  const offline = async () => ({
+    source: await guardTree(source, "backup.json", db, "offline"),
+    witness: await guardTree(witness, "witness.json", original.db, "offline"),
+  });
+  const seal = await offline();
+  const stamp = [...seal.source.stamps, ...seal.witness.stamps].reduce(
+    (last, x) => Math.max(last, Number(x)),
+    0,
+  );
+  ensure(
+    Number.isFinite(stamp) && stamp <= Date.now() / 1000 + 1,
+    "离线封存时点不可核实",
+  );
+  const time = new Date(stamp * 1000).toISOString();
   ensure(
     hash(original.db) === hash(db) && original.db.version === 1,
     "旧版原库与备份版本不符，请使用旧版重新完整备份",
@@ -344,8 +480,9 @@ async function migrate(source, parent, p, authorize, witness, proof) {
       await check();
       ensure(
         (await inspect(source)).evidence === evidence &&
-          (await inspect(witness, "library.json")).evidence ===
-            original.evidence,
+          (await inspect(witness, "witness.json")).evidence ===
+            original.evidence &&
+          hash(await offline()) === hash(seal),
         "原库或备份发生变化，已停止",
       );
     };
@@ -362,7 +499,7 @@ async function migrate(source, parent, p, authorize, witness, proof) {
     const sealed = await inspect(snapshot);
     ensure(hash(sealed.db) === hash(db), "封存清册不符");
     await unchanged();
-    const time = new Date().toISOString();
+
     const next = {
       ...sealed.db,
       id: randomUUID(),
@@ -375,6 +512,7 @@ async function migrate(source, parent, p, authorize, witness, proof) {
         rev: db.rev,
         checksum: hash(db),
         rule: 3,
+        protocol: 4,
       },
     };
     const r = {
@@ -384,6 +522,8 @@ async function migrate(source, parent, p, authorize, witness, proof) {
       source,
       witness,
       original: original.evidence,
+      seal,
+      raw: proof.manifestHash,
       evidence,
       time,
       sourceId: db.id,
@@ -415,13 +555,17 @@ async function migrate(source, parent, p, authorize, witness, proof) {
     );
     await unchanged();
     await space.verify(progress.copied);
-    await fs.writeFile(
-      join(p, id + ".source"),
-      await fs.readFile(join(source, "backup.json")),
-      { flag: "wx", mode: 0o600, flush: true },
+    const bytes = await fixedBytes(join(source, "backup.json"));
+    ensure(
+      createHash("sha256").update(bytes).digest("hex") === r.raw,
+      "原始清单身份变化",
     );
+    await check.save(join(p, id + ".source"), bytes);
+    await space.account("logs", join(p, id + ".source"));
     await unchanged();
-    await record(join(p, id + ".prepared"), r);
+    await space.verify(progress.copied);
+    await check.record(join(p, id + ".prepared"), r);
+    await space.account("logs", join(p, id + ".prepared"));
     await fs.mkdir(stage, { mode: 0o700 });
     const dest = join(stage, "library"),
       ids = await copy(
@@ -433,19 +577,23 @@ async function migrate(source, parent, p, authorize, witness, proof) {
         progress,
         check,
       );
+    const targetProof = await inspect(dest, "library.json");
     const intent = {
       ...r,
       seq: 2,
       stage: "intent",
       previous: hash(r),
       ids,
-      T: (await inspect(dest, "library.json")).evidence,
+      T: targetProof.evidence,
+      stable: targetProof.stable,
+      copied: progress.copied,
       root: await rootId(dest),
       wrapper: await rootId(stage),
       operations: progress.operations,
     };
     await space.verify(progress.copied);
-    await record(join(p, id + ".intent"), intent);
+    await check.record(join(p, id + ".intent"), intent);
+    await space.account("logs", join(p, id + ".intent"));
     await unchanged();
     await verifySnapshot(r);
     await guardTree(dest, "library.json", next, "check", ids);
@@ -454,16 +602,25 @@ async function migrate(source, parent, p, authorize, witness, proof) {
         hash(await readRecord(join(p, id + ".intent"))) === hash(intent),
       "发布前身份或日志变化",
     );
-    await space.verify(progress.copied);
     await unchanged();
-    await publish(intent);
+    const { floors } = await space.verify(progress.copied);
+    await publish(intent, floors);
     await syncDir(parent);
     return finish(p, intent, next, check);
   });
 }
 module.exports = { migrate, resume, verifySnapshot, readRecord };
 // 旧包不会合并增量。先在私有库外保留新版全量副本和变化清单，再独立核算恢复目标。
-async function rollbackCopy(p, lib, delta, dest) {
+async function rollbackCopy(p, lib, delta, dest, confirm, deliver) {
+  ensure(!lib.frozen && confirm && deliver, "需要本次冻结与交接确认");
+  lib.frozen = true;
+  try {
+    return await handoff(p, lib, delta, dest, confirm, deliver);
+  } finally {
+    lib.frozen = false;
+  }
+}
+async function handoff(p, lib, delta, dest, confirm, deliver) {
   const id = lib.db.migration?.id;
   ensure(
     lib.db.migration?.rule === 3 && /^[a-f0-9-]{36}$/.test(id),
@@ -487,11 +644,15 @@ async function rollbackCopy(p, lib, delta, dest) {
   ensure(delta !== dest, "两个目录必须独立");
   const old = await verifySnapshot(r);
   const saved = await capacity(delta, p, lib.db, 1);
-  const current = (await inspect(lib.root, "library.json")).db;
+  const dId = await privateDir(delta),
+    tId = await privateDir(dest);
+  const live = await inspect(lib.root, "library.json"),
+    current = live.db;
   ensure(hash(current) === hash(lib.db), "新版已变化，停止回退");
   const backup = join(delta, "v2-backup");
   await lib.backup(backup, false, saved);
-  ensure(hash((await inspect(backup)).db) === hash(current), "新版副本未核验");
+  const savedProof = await inspect(backup);
+  ensure(hash(savedProof.db) === hash(current), "新版副本未核验");
   const prior = new Map(old.items.map((i) => [i.id, i]));
   const diff = {
     time: r.time,
@@ -518,23 +679,65 @@ async function rollbackCopy(p, lib, delta, dest) {
   }
   diff.deleted.push(...prior.keys());
   await record(join(delta, "changes.json"), diff);
-  await capacity(dest, p, old, 1);
-  await lib.check();
-  return (
-    "快照 " +
+  const changes = join(delta, "changes.json"),
+    changeId = await identity(changes);
+  const summary =
+    "封存时点 " +
     r.time +
-    "\n" +
-    r.snapshot +
-    "\n恢复到 " +
-    dest +
-    "\n新增 " +
+    "，当前新版修订 " +
+    current.rev +
+    "。新增 " +
     diff.added.length +
     "，修改 " +
     diff.changed.length +
     "，删除 " +
     diff.deleted.length +
+    "，关系变化 " +
+    (diff.relations ? "有" : "无") +
     "。旧版不合并增量。请保留 " +
-    delta
+    delta;
+  const space = await capacity(dest, p, old, 1);
+  // 本次交接只在同一次冻结中有效，不能拿上轮的空间读数或历史差异清单重新授权。
+  const validate = async () => {
+    await lib.check();
+    ensure(
+      (await privateDir(delta)) === dId &&
+        (await privateDir(dest)) === tId &&
+        !(await fs.readdir(dest)).length,
+      "交接目标变化或已占用",
+    );
+    ensure(
+      hash(await readRecord(join(p, id + ".retired"))) === hash(r) &&
+        !(await exists(join(p, id + ".intent"))),
+      "退役或时点发生变化",
+    );
+    await verifySnapshot(r);
+    ensure(
+      (await inspect(backup)).evidence === savedProof.evidence &&
+        (await identity(changes)) === changeId &&
+        hash(await readRecord(changes)) === hash(diff),
+      "增量副本或清单已变化",
+    );
+    ensure(
+      (await inspect(lib.root, "library.json")).evidence === live.evidence &&
+        hash(lib.db) === diff.current,
+      "交接时新版已变化",
+    );
+    await space.verify();
+  };
+  await validate();
+  ensure(
+    await confirm("按此快照时点交接给旧版？", summary),
+    "交接已取消，新版和增量均保留",
+  );
+  await validate();
+  await deliver(
+    summary +
+      "\n旧版恢复来源 " +
+      r.snapshot +
+      "\n独立恢复目标 " +
+      dest +
+      "\n本窗口关闭、重启或继续编辑后，必须重新准备交接。",
   );
 }
 module.exports.rollbackCopy = rollbackCopy;

@@ -12,6 +12,8 @@ const fs = require("node:fs/promises"),
 const { createHash } = require("node:crypto");
 const {
   Library,
+  fixedBytes,
+  classify,
   read,
   ensure,
   atomic,
@@ -45,11 +47,11 @@ async function load(p) {
       !(stat.mode & 0o077),
     "登记权限异常",
   );
-  const { data, checksum } = JSON.parse(await fs.readFile(file));
+  const { data, checksum } = JSON.parse(await fixedBytes(file));
   ensure(data?.roots && digest(data) === checksum, "登记损坏，请独立恢复");
   return data;
 }
-async function bind(p, lib, receipt, relocate = false) {
+async function bind(p, lib, receipt, relocate = false, save = atomic) {
   const data = await load(p),
     { db, root, secret } = lib,
     old = data.roots[db.id],
@@ -74,7 +76,7 @@ async function bind(p, lib, receipt, relocate = false) {
     retired,
   };
   data.id = db.id;
-  await atomic(registry(p), { data, checksum: digest(data) });
+  await save(registry(p), { data, checksum: digest(data) });
 }
 async function verified(file, f) {
   const before = await identity(file),
@@ -157,24 +159,53 @@ function histories(db) {
       changed = true;
     }
   }
-  for (const g of groups)
-    ensure(
-      (g.ids || [g.id]).every(
-        (id) =>
-          rows.has(id) ||
-          db.items.some((r) => r.id === id) ||
-          (db.mergeHistory || []).some((m) =>
-            m.originals.some((r) => r.id === id),
-          ),
-      ),
-      "无法核实历史成员",
-    );
+  for (const g of groups) {
+    const members = (g.ids || [g.id]).map((id) => rows.get(id));
+    ensure(members.every(Boolean), "无法核实历史成员");
+    if (db.version !== 1) continue;
+    ensure(g.ids, "历史合并摘要不符，无法证明冲突来源");
+    // 未编辑的同组成员保留拆分时点，按旧版算法逐行重算，避免改名掩盖相邻成员的损坏。
+    const unchanged = members.find((r, i) => digest(r) === g.digests[i]);
+    ensure(unchanged, "拆分历史缺少可核实的拆分时点");
+    members.forEach((row, i) => {
+      const old = g.original,
+        f = old.files[i],
+        expected = {
+          ...old,
+          id: g.ids[i],
+          title: i ? f.name : old.title,
+          kind: classify([f], old.text, old.kind),
+          files: [f],
+          removed: i ? [] : old.removed,
+          updated: unchanged.updated,
+          moveRev: i ? 0 : (old.moveRev || 0) + 1,
+        };
+      ensure(digest(expected) === g.digests[i], "拆分历史成员摘要与原件不符");
+      if (digest(row) === g.digests[i]) return;
+      const current = allFiles({ items: [row] });
+      for (const original of allFiles({ items: [expected] })) {
+        const match = current.find((x) => x.key === original.key);
+        ensure(
+          match
+            ? digest(match) === digest(original)
+            : original === f &&
+                row.files.length === 1 &&
+                row.files[0].name !== f.name &&
+                row.files[0].original === f.original &&
+                row.files[0].hash === f.hash &&
+                row.files[0].size === f.size,
+          "拆分历史缺件或冲突无法证明",
+        );
+      }
+    });
+  }
 }
 async function inspect(root, name = "backup.json", clean = true) {
   const rid = await rootId(root),
     manifest = join(root, name),
     mid = await identity(manifest),
-    db = await read(root, name);
+    proof = { identity: mid },
+    db = await read(root, name, proof);
   const files = allFiles(db);
   if (clean)
     ensure(
@@ -204,12 +235,26 @@ async function inspect(root, name = "backup.json", clean = true) {
     entries.push([f.key, id, await verified(join(dir, f.name), f)]);
   }
   ensure(
-    (await identity(manifest)) === mid &&
+    createHash("sha256")
+      .update(await fixedBytes(manifest, mid))
+      .digest("hex") === proof.hash &&
       (await rootId(root)) === rid &&
       (await rootId(base)) === folder,
     "核验期间目录已变化",
   );
-  return { db, evidence: digest([rid, mid, folder, entries, db]) };
+  return {
+    db,
+    manifestHash: proof.hash,
+    evidence: digest([rid, mid, folder, entries, db]),
+    stable: digest([
+      rid,
+      folder,
+      entries.map(([k, id, x]) => [k, id, x.split(":").slice(0, 4)]),
+      mid.split(":").slice(0, 4),
+      proof.hash,
+      db,
+    ]),
+  };
 }
 async function registered(p, root, confirm) {
   const data = await load(p);
@@ -246,7 +291,7 @@ async function registered(p, root, confirm) {
       !(stat.mode & 0o077) && stat.uid === process.getuid(),
       "退役凭据归属异常",
     );
-    const { data: r, checksum } = JSON.parse(await fs.readFile(file));
+    const { data: r, checksum } = JSON.parse(await fixedBytes(file));
     ensure(
       checksum === digest(r) &&
         r.stage === "complete" &&
@@ -261,6 +306,23 @@ async function registered(p, root, confirm) {
         db.rev >= old.retired.rev,
       "退役凭据与迁移代次不符",
     );
+    if (db.migration.protocol === 4 || old.retired.protocol === 4) {
+      const { readRecord } = require("./migration");
+      const active = await readRecord(join(p, id + ".activated")),
+        phase = await readRecord(join(p, id + ".unseal"));
+      ensure(
+        old.retired.protocol === 4 &&
+          db.migration.protocol === 4 &&
+          active.stage === "intent" &&
+          active.seq === 2 &&
+          digest({ ...active, stage: "complete", seq: 3 }) === digest(r) &&
+          phase.stage === "unsealing" &&
+          phase.id === id &&
+          phase.seq === 4 &&
+          phase.previous === digest(r),
+        "激活凭据或解封阶段冲突",
+      );
+    }
     if (db.rev === old.retired.rev) ensure(digest(db) === r.N, "发布摘要不符");
   } else ensure(!old?.retired, "迁移证据缺失");
   const moving = old && old.root !== root;

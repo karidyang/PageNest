@@ -443,10 +443,38 @@ function envelope(db) {
   validate(db);
   return { db, checksum: hash(JSON.stringify(db)) };
 }
-async function read(root, name = "library.json") {
+// 清单和日志都以已打开对象为准，路径 A/B/A 换入不能借用 A 的身份读取 B。
+async function fixedBytes(p, expected) {
+  const before = expected ?? (await identity(p));
+  const h = await fs.open(p, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+  try {
+    const verify = async () => {
+      const s = await h.stat({ bigint: true });
+      ensure(
+        s.isFile() &&
+          s.nlink === 1n &&
+          [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":") === before &&
+          (await identity(p)) === before,
+        "清单身份或路径变化",
+      );
+    };
+    await verify();
+    const bytes = await h.readFile();
+    await verify();
+    ensure(
+      BigInt(bytes.length) === BigInt(before.split(":")[2]),
+      "清单长度变化",
+    );
+    return bytes;
+  } finally {
+    await h.close();
+  }
+}
+async function read(root, name = "library.json", proof) {
   const p = join(root, name);
-  ensure((await fs.lstat(p)).isFile(), "清单不可用");
-  const { db, checksum } = JSON.parse(await fs.readFile(p, "utf8"));
+  const bytes = await fixedBytes(p, proof?.identity);
+  if (proof) proof.hash = hash(bytes);
+  const { db, checksum } = JSON.parse(bytes);
   ensure(hash(JSON.stringify(db)) === checksum, "清单校验失败，请从备份恢复");
   validate(db);
   return db;
@@ -541,6 +569,7 @@ class Library {
     await fs.access(this.root, constants.W_OK);
   }
   async commit(edit) {
+    ensure(!this.frozen, "正在冻结增量，禁止写入");
     await this.check();
     const db = structuredClone(this.db);
     const result = edit(db);
@@ -551,6 +580,7 @@ class Library {
       pruneHistories(db);
     db.rev++;
     db.mapping = mapping(db);
+    ensure(!this.frozen, "正在冻结增量，禁止写入");
     await atomic(join(this.root, "library.json"), envelope(db));
     this.db = db;
     return result;
@@ -1378,6 +1408,7 @@ class Library {
   }
 }
 module.exports = {
+  fixedBytes,
   mapping,
   envelope,
   local,

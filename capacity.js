@@ -80,43 +80,88 @@ function plan(db, block, count = 2) {
   const S = Math.max(GiB, round(sum * 0.05));
   return { F, M, S, required: sum + S };
 }
-async function capacity(target, profile, db, count = 2) {
-  const [v, p] = await Promise.all([volume(target), volume(profile)]);
+async function capacity(target, profile, db, count = 2, settled = {}) {
+  const query = async () => {
+    const [t, l] = await Promise.all([fs.stat(target), fs.stat(profile)]);
+    if (t.dev !== l.dev) return Promise.all([volume(target), volume(profile)]);
+    // 同卷只取一次配额快照，避免把同一卷前后两个读数当成独立预算。
+    const v = await volume(target);
+    return [v, v];
+  };
+  const [v, p] = await query();
   const a = plan(db, v.block, count),
     b = plan(db, p.block, 0);
   const phases = [
     { target: a.M, logs: b.M },
     { target: count * a.F + a.M, logs: b.M },
   ];
+  const paid = { target: 0, logs: 0 },
+    seen = new Set();
+  // 仅扣本次已经刷盘且仍在的元数据分配量，克隆可能分离的块仍全额保留。
+  async function account(side, file) {
+    const stat = await fs.lstat(file, { bigint: true }),
+      key = [stat.dev, stat.ino].join(":");
+    ensure(
+      (stat.isFile() && stat.nlink === 1n) || stat.isDirectory(),
+      "预算对象不可信",
+    );
+    if (seen.has(key)) return;
+    seen.add(key);
+    const used = Number(stat.blocks) * 512;
+    ensure(Number.isSafeInteger(used) && used >= 0, "无法核对已分配元数据");
+    paid[side] += used;
+  }
+  for (const side of ["target", "logs"])
+    for (const file of settled[side] || []) await account(side, file);
   function check(vol, logs, copied) {
+    ensure(
+      Number.isSafeInteger(copied) && copied >= 0 && copied <= count * a.F,
+      "复制记账异常",
+    );
     const same = vol.id === logs.id;
     const volumes = { target: vol, logs },
       pools = { [vol.pool]: vol.available, [logs.pool]: logs.available };
     if (vol.pool === logs.pool)
       pools[vol.pool] = Math.min(vol.available, logs.available);
-    // 同卷的日志也消耗该卷配额，不能只在容器层合计。
-    const remaining = phases.map(({ target, logs }) => ({
-      target: Math.max(a.M, target - copied),
-      logs,
+    const remaining = phases.map((step) => ({
+      target:
+        Math.max(0, step.target - a.M - copied) +
+        Math.max(0, a.M - paid.target),
+      logs: Math.max(0, step.logs - paid.logs),
     }));
+    const floors = { target: 0, logs: 0 };
     for (const step of remaining) {
       for (const [key, need] of Object.entries(step)) {
         const x = volumes[key],
           n = same ? step.target + step.logs : need;
+        floors[key] = Math.max(
+          floors[key],
+          n + Math.max(GiB, Math.ceil((0.05 * n) / x.block) * x.block),
+        );
         ensure(
-          Math.min(x.free, x.quota) >=
-            n + Math.max(GiB, Math.ceil((0.05 * n) / x.block) * x.block),
+          Math.min(x.free, x.quota) >= floors[key],
           "可用空间不足或已达卷配额",
         );
       }
     }
     require("./protection").checkPools(remaining, volumes, pools);
+    const need = remaining.at(-1),
+      pool = (key) => {
+        const n = vol.pool === logs.pool ? need.target + need.logs : need[key];
+        return n + Math.max(GiB, Math.ceil(n * 0.05));
+      };
+    return {
+      remaining,
+      paid: { ...paid },
+      floors: [floors.target, floors.logs, pool("target"), pool("logs")],
+    };
   }
-  check(v, p, 0);
+  check(v, p, settled.copied || 0);
   return {
+    account,
     record: { target: v, profile: p, ...a, phases },
     async verify(copied = 0) {
-      const [vol, logs] = await Promise.all([volume(target), volume(profile)]);
+      const [vol, logs] = await query();
       ensure(
         v.id === vol.id &&
           v.pool === vol.pool &&
@@ -124,7 +169,7 @@ async function capacity(target, profile, db, count = 2) {
           p.pool === logs.pool,
         "卷已变化",
       );
-      check(vol, logs, copied);
+      return check(vol, logs, copied);
     },
   };
 }
