@@ -23,13 +23,19 @@ async function hfsQuota(path, free) {
     );
     const value = stdout.trim();
     // off 必须有状态查询证据；启用但无上限时保留独立状态，不能把失败或空串解释成零。
+    const gid = Number(s.gid);
     if (["off", "unlimited"].includes(value))
-      return { quota: free, quotaState: value };
-    ensure(/^([0-9]+)$/.test(value), "配额格式不符");
+      return { quota: free, groupQuota: free, gid, quotaState: value };
+    const m = /^(\d+)(?::(\d+):(\d+))?$/.exec(value);
+    ensure(
+      m && (m[3] === undefined || BigInt(m[3]) === s.gid),
+      "配额格式或组不符",
+    );
+    const clip = (n) => (BigInt(n) < BigInt(free) ? Number(n) : free);
     return {
-      quota: Number(
-        BigInt(value) < BigInt(free) ? BigInt(value) : BigInt(free),
-      ),
+      quota: clip(m[1]),
+      groupQuota: clip(m[2] ?? free),
+      gid,
       quotaState: "limited",
     };
   } catch {
@@ -156,15 +162,23 @@ async function capacity(target, profile, db, count = 2, settled = {}) {
         Math.max(0, a.M - paid.target),
       logs: Math.max(0, step.logs - paid.logs),
     }));
-    const floors = { target: 0, logs: 0 };
+    const floors = { target: 0, logs: 0 },
+      groups = { target: 0, logs: 0 };
     for (const step of remaining) {
       for (const [key, need] of Object.entries(step)) {
         const x = volumes[key],
           n = same ? step.target + step.logs : need;
-        floors[key] = Math.max(
-          floors[key],
-          n + Math.max(GiB, Math.ceil((0.05 * n) / x.block) * x.block),
-        );
+        const reserve = (bytes) =>
+          bytes + Math.max(GiB, Math.ceil((0.05 * bytes) / x.block) * x.block);
+        floors[key] = Math.max(floors[key], reserve(n));
+        // 同卷由同一用户写入，只有继承组也相同才共同消耗一份组配额。
+        if (!x.apfs) {
+          groups[key] = Math.max(
+            groups[key],
+            reserve(vol.gid === logs.gid ? n : need),
+          );
+          ensure(x.groupQuota >= groups[key], "可用空间不足或已达组配额");
+        }
         ensure(
           Math.min(x.free, x.quota) >= floors[key],
           "可用空间不足或已达卷配额",
@@ -174,6 +188,7 @@ async function capacity(target, profile, db, count = 2, settled = {}) {
     require("./protection").checkPools(remaining, volumes, pools);
     const need = remaining.at(-1),
       pool = (key) => {
+        if (!volumes[key].apfs) return groups[key];
         const n = vol.pool === logs.pool ? need.target + need.logs : need[key];
         return n + Math.max(GiB, Math.ceil(n * 0.05));
       };
@@ -193,7 +208,9 @@ async function capacity(target, profile, db, count = 2, settled = {}) {
         v.id === vol.id &&
           v.pool === vol.pool &&
           p.id === logs.id &&
-          p.pool === logs.pool,
+          p.pool === logs.pool &&
+          v.gid === vol.gid &&
+          p.gid === logs.gid,
         "卷已变化",
       );
       return check(vol, logs, copied);

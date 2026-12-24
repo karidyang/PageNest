@@ -18,7 +18,7 @@
 static int hfsQuota(int fd,const struct statfs *v,uint64_t *left) {
   struct stat dir,mount;
   if(fstat(fd,&dir)||stat(v->f_mntonname,&mount)||dir.st_dev!=mount.st_dev)return -1;
-  *left=UINT64_MAX;
+  left[USRQUOTA]=left[GRPQUOTA]=UINT64_MAX;
   int active=0;
   for(int type=USRQUOTA;type<=GRPQUOTA;type++){
     int enabled=-1;
@@ -35,7 +35,7 @@ static int hfsQuota(int fd,const struct statfs *v,uint64_t *left) {
     if(q.dqb_bsoftlimit&&(!cap||cap>q.dqb_bsoftlimit))cap=q.dqb_bsoftlimit;
     if(cap){
       uint64_t remaining=cap>q.dqb_curbytes?cap-q.dqb_curbytes:0;
-      if(remaining<*left)*left=remaining;
+      left[type]=remaining;
     }
   }
   if(!active&&(v->f_flags&MNT_QUOTA))return -1;
@@ -47,9 +47,10 @@ static int budget(int fd,unsigned long long need,unsigned long long pool) {
   struct statfs v;
   if(fstatfs(fd,&v))return 0;
   if(!strcmp(v.f_fstypename,"hfs")){
-    uint64_t left;
-    if(hfsQuota(fd,&v,&left)<0)return -1;
-    if(left<need)return 0;
+    uint64_t left[2];
+    if(hfsQuota(fd,&v,left)<0)return -1;
+    // HFS+ 没有共享容器，第三项传入本目录所属组的同期下限。
+    if(left[USRQUOTA]<need||left[GRPQUOTA]<pool)return 0;
   }else if(!strcmp(v.f_fstypename,"apfs")){
     @autoreleasepool {
       NSTask *task=[NSTask new];
@@ -110,9 +111,10 @@ static int samePath(int fd,const char *path){
   close(other);
   return match;
 }
+static gid_t parentGroup,profileGroup;
 static int roots(int parent,int profile){
   struct stat s;
-  return alive()&&samePath(profile,profilePath)&&samePath(parent,parentPath)&&!fstat(parent,&s)&&!(s.st_mode&077);
+  return !fstat(parent,&s)&&s.st_gid==parentGroup&&!fstat(profile,&s)&&s.st_gid==profileGroup&&alive()&&samePath(profile,profilePath)&&samePath(parent,parentPath)&&!fstat(parent,&s)&&!(s.st_mode&077);
 }
 static NSString *objectId(int fd){
   struct stat s;
@@ -205,6 +207,8 @@ static int publishTree(int parent,int profile,const char *from,const char *to,
      fstat(library,&inner)||inner.st_ino!=root||!(inner.st_flags&UF_IMMUTABLE))return 73;
   char object[128];
   snprintf(object,sizeof(object),"/.vol/%u/%llu",(unsigned)s.st_dev,s.st_ino);
+  // 组改变会使此前分摊失效，不能拿旧组下限批准新组写入。
+  if(!roots(parent,profile))return 86;
   int logs=budget(profile,l,lp),target=budget(parent,t,tp);
   if(logs<0||target<0){reply("unknown-hfs");return 85;}
   if(!logs||!target){reply("insufficient");return 85;}
@@ -300,6 +304,9 @@ static int save(int parent,int profile,const char *file,size_t size,const char *
 static int locked(int parent,int profile) {
   if(!trusted(parent)||!trusted(profile))return 71;
   if(flock(profile,LOCK_EX|LOCK_NB)||flock(parent,LOCK_EX|LOCK_NB))return 72;
+  struct stat a,b;
+  if(fstat(parent,&a)||fstat(profile,&b))return 71;
+  parentGroup=a.st_gid;profileGroup=b.st_gid;
   created=[NSMutableDictionary new];
   reply("locked");
   char line[PATH_MAX+200],id[37],from[64],to[64],file[80];
@@ -359,13 +366,14 @@ int main(int n,char **v) {
   if(fstat(fd,&s))return 75;
   if(!strcmp(v[1],"quota")){
     struct statfs vol;
-    uint64_t left;
+    uint64_t left[2];
     if(!S_ISDIR(s.st_mode)||!trusted(fd)||fstatfs(fd,&vol)||strcmp(vol.f_fstypename,"hfs"))return 104;
-    int active=hfsQuota(fd,&vol,&left);
+    int active=hfsQuota(fd,&vol,left);
     if(active<0)return 105;
     if(!active)puts("off");
-    else if(left==UINT64_MAX)puts("unlimited");
-    else printf("%llu\n",(unsigned long long)left);
+    else if(left[GRPQUOTA]!=UINT64_MAX)printf("%llu:%llu:%u\n",left[USRQUOTA],left[GRPQUOTA],s.st_gid);
+    else if(left[USRQUOTA]==UINT64_MAX)puts("unlimited");
+    else printf("%llu\n",(unsigned long long)left[USRQUOTA]);
     return 0;
   }
   if(!strcmp(v[1],"state")){
