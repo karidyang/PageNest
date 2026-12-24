@@ -33,20 +33,18 @@ func rotatedBox(_ box: [CGFloat]?, _ degrees: Int) -> [CGFloat]? {
 }
 // PDFKit 的行框含字体上下留白，Vision 的框靠近墨迹。只在白底且边缘没有截字时
 // 以同一张位图测量两者的实际字形范围，背景或边界不可靠就保留原框。
-func inkBox(_ box: [CGFloat]?, image: CGImage, rotation: Int, requireInk: Bool = false) -> [CGFloat]? {
-    let fallback = requireInk ? nil : box
-    guard let b = rotatedBox(box, -rotation) else { return fallback }
+func inkBox(_ box: [CGFloat]?, image: CGImage, rotation: Int) -> [CGFloat]? {
+    guard let b = rotatedBox(box, -rotation) else { return box }
     let w = CGFloat(image.width), h = CGFloat(image.height)
     let region = CGRect(x: b[0]*w, y: b[1]*h, width: (b[2]-b[0])*w, height: (b[3]-b[1])*h).integral
     let margin = min(20, max(3, (min(region.width, region.height) * 0.25).rounded()))
-    let padded = region.insetBy(dx: -margin, dy: -margin).intersection(CGRect(x: 0,y: 0,width: w,height: h))
-    guard !padded.isNull, !padded.isEmpty else { return fallback }
+    let padded = region.insetBy(dx: -margin, dy: -margin)
     guard padded.width * padded.height <= 1_500_000,
           CGRect(x: 0,y: 0,width: w,height: h).contains(padded),
           let piece = image.cropping(to: padded),
           let ctx = CGContext(data: nil, width: piece.width, height: piece.height,
             bitsPerComponent: 8, bytesPerRow: piece.width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
-          let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return fallback }
+          let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return box }
     defer { withExtendedLifetime(ctx) {} }
     ctx.draw(piece, in: CGRect(x: 0,y: 0,width: piece.width,height: piece.height))
     var x0 = piece.width, y0 = piece.height, x1 = 0, y1 = 0
@@ -54,14 +52,14 @@ func inkBox(_ box: [CGFloat]?, image: CGImage, rotation: Int, requireInk: Bool =
         for x in 0..<piece.width {
             let v = pixels[y*piece.width+x]
             if x == 0 || y == 0 || x == piece.width-1 || y == piece.height-1 {
-                if v < 240 { return fallback }
+                if v < 240 { return box }
             } else if v < 230 {
                 x0 = min(x0,x); x1 = max(x1,x+1)
                 y0 = min(y0,y); y1 = max(y1,y+1)
             }
         }
     }
-    guard CGFloat(x1-x0) >= region.width*0.45, CGFloat(y1-y0) >= region.height*0.45 else { return fallback }
+    guard CGFloat(x1-x0) >= region.width*0.45, CGFloat(y1-y0) >= region.height*0.45 else { return box }
     return rotatedBox([(padded.minX+CGFloat(x0))/w, (padded.minY+CGFloat(y0))/h,
                        (padded.minX+CGFloat(x1))/w, (padded.minY+CGFloat(y1))/h], rotation)
 }
@@ -198,11 +196,24 @@ func recognize(_ image: CGImage) -> [Line] {
         try handler.perform([english])
     } catch { fail(5) }
     let observations = request.results ?? []
+    // 行框可能包含页外留白，直接截断会伪造位置。仅在独立检测的字形范围完整且唯一时采用它。
+    lazy var glyphs: [CGRect] = {
+        let detector = VNDetectTextRectanglesRequest()
+        detector.reportCharacterBoxes = true
+        do { try VNImageRequestHandler(cgImage: image).perform([detector]) } catch { return [] }
+        return (detector.results ?? []).compactMap { row in
+            guard let boxes = row.characterBoxes, !boxes.isEmpty else { return nil }
+            let bounds = boxes.reduce(CGRect.null) { $0.union($1.boundingBox) }
+            return displayBox(bounds) == nil ? nil : bounds
+        }
+    }()
     func verifiedBox(_ r: CGRect) -> [CGFloat]? {
         if let box = displayBox(r) { return box }
-        // Vision 的行框可含页外留白。只用四边均为白底的实际墨迹重新测量，截字或无法测量仍报缺区。
-        guard r.width > 0, r.height > 0, r.intersects(CGRect(x:0,y:0,width:1,height:1)) else { return nil }
-        return inkBox([r.minX,1-r.maxY,r.maxX,1-r.minY], image:image, rotation:0, requireInk:true)
+        guard r.width > 0, r.height > 0 else { return nil }
+        let candidates = glyphs.filter {
+            r.contains($0) && $0.width >= r.width * 0.85 && $0.height >= r.height * 0.65
+        }
+        return candidates.count == 1 ? displayBox(candidates[0]) : nil
     }
     var lines = observations.compactMap {
         line -> Line? in
