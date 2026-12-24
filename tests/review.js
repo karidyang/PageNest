@@ -687,7 +687,16 @@ async function seed(root) {
       const f = process.getBuiltinModule("fs/promises"),
         unlink = f.unlink;
       f.unlink = async (file) => {
-        if (file === p) {
+        if (
+          file.includes(".shiye-") &&
+          file.endsWith("original") &&
+          file.startsWith(
+            p.slice(
+              0,
+              p.lastIndexOf(process.platform === "win32" ? "\\" : "/") + 1,
+            ),
+          )
+        ) {
           f.unlink = unlink;
           throw Error("测试占用");
         }
@@ -697,10 +706,11 @@ async function seed(root) {
     await click("save");
     await wait(".form-done");
     assert.match(await text(".form-done"), /未移除 1 个/);
-    await fs.access(local);
+    assert.equal(await exists(local), false);
     await shot("pending");
     await click("close");
     await click("detail:3");
+    assert.match(await w.textContent(".full"), /隔离位置/);
     await w.locator('[data-a^="retry:"]').click();
     await w.waitForSelector('[data-a^="retry:"]', { state: "detached" });
     await click("close");

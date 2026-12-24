@@ -333,10 +333,16 @@ async function extra(cmd, x) {
       await call(cmd, x);
       showDetail(working);
       break;
-    case "retry":
-      await change(cmd, x);
-      showDetail(working);
+    case "retry": {
+      const result = await call(cmd, x);
+      sync(result.db);
+      showDetail(
+        working,
+        get(working).files.findIndex((f) => f.key === x),
+      );
+      if (result.warning) msg(result.warning);
       break;
+    }
     case "reattach":
       await change(cmd, { id: working, key: x });
       showDetail(working);
@@ -380,8 +386,15 @@ function attachmentList(r) {
           (f.pending
             ? '<div class="movebox">已保存，原件待核对<br>' +
               esc(f.pending.source) +
+              (f.pending.hold
+                ? "<br>隔离位置（若存在，请先核对内容）<br>" +
+                  esc(f.pending.hold)
+                : "") +
               '<div class="row">' +
-              btn("source:" + f.key, "定位来源") +
+              btn(
+                "source:" + f.key,
+                f.pending.hold ? "定位待核对文件" : "定位来源",
+              ) +
               btn("retry:" + f.key, "核对并重试移除") +
               "</div></div>"
             : "") +

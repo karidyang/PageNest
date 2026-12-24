@@ -54,3 +54,77 @@ const {Library}=require('./library')
     }
   });
 }
+for (const phase of ["隔离原件", "隔离替换件", "恢复建链后", "隔离清理后"]) {
+  test("09 跨卷强杀后核对来源 · " + phase, async (t) => {
+    const root = await fs.mkdtemp(path.resolve(".test-kill-"));
+    const temp = await fs.mkdtemp(
+      path.join(require("node:os").tmpdir(), "shiye-kill-"),
+    );
+    t.after(async () => {
+      for (const p of [root, temp])
+        await fs.rm(p, { recursive: true, force: true });
+    });
+    if ((await fs.stat(root)).dev === (await fs.stat(temp)).dev)
+      return t.skip("缺少第二卷");
+    const lib = await Library.create(path.join(temp, "库"), "local");
+    const p = path.join(root, "来源.txt");
+    await fs.writeFile(p, "旧版本");
+    const child = spawn(
+      process.execPath,
+      [
+        "-e",
+        `
+const fs=require('node:fs/promises'),{Library}=require('./library');
+(async()=>{
+const [phase,p,root]=process.argv.slice(1);
+const lib=await Library.open(root,'local'), f=await lib.describe(p);
+const crash=()=>process.kill(process.pid,'SIGKILL');
+const {rename,link,unlink}=fs;
+fs.rename=async(from,to)=>{
+ if(from!==p)return rename(from,to);
+ if(phase==='隔离替换件'||phase==='恢复建链后'){
+  await rename(p,p+'.old');
+  await fs.writeFile(p,'新版本',{flag:'wx'});
+ }
+ await rename(p,to);
+ if(phase==='隔离原件'||phase==='隔离替换件')crash();
+};
+fs.link=async(from,to)=>{await link(from,to);if(to===p&&phase==='恢复建链后')crash()};
+fs.unlink=async file=>{await unlink(file);if(file.endsWith('original')&&phase==='隔离清理后')crash()};
+await lib.save({title:'测试',text:'',note:'',src:'',p:-1,dir:0,files:[f]});
+})()
+`,
+        phase,
+        p,
+        lib.root,
+      ],
+      { stdio: "inherit" },
+    );
+    const [code, signal] = await new Promise((resolve) =>
+      child.on("exit", (...a) => resolve(a)),
+    );
+    assert.ok(
+      signal === "SIGKILL" || (process.platform === "win32" && code !== 0),
+    );
+    if (phase === "隔离原件") await fs.writeFile(p, "第三版", { flag: "wx" });
+    let next = await Library.open(lib.root, "local");
+    const f = next.db.items[0].files[0];
+    if (phase === "隔离清理后") {
+      assert.ok(!f.pending);
+      assert.equal(await exists(p), false);
+    } else {
+      assert.ok(next.warnings.some((s) => s.includes(f.pending.hold)));
+      if (phase === "隔离原件") {
+        await next.clean(f.key);
+        assert.equal(await fs.readFile(p, "utf8"), "第三版");
+      } else {
+        await assert.rejects(next.clean(f.key), /恢复至/);
+        assert.equal(await fs.readFile(p, "utf8"), "新版本");
+      }
+      assert.equal(await exists(f.pending.hold), false);
+    }
+    next = await Library.open(lib.root, "local");
+    assert.equal(next.db.items.length, 1);
+    assert.equal(await fs.readFile(await next.verify(f), "utf8"), "旧版本");
+  });
+}

@@ -280,3 +280,124 @@ test("09 暂存后来源失联，保留未登记副本供人工核对", async (t
   assert.equal(restarted.db.items.length, 0);
   assert.match(restarted.warnings.join(" "), /可能不完整/);
 });
+
+// 在操作系统接收最后一次来源路径操作前换件，避免依赖计时碰运气。
+function replaceAtClaim(t, source, afterClaim = async () => {}) {
+  let hit = false;
+  for (const method of ["unlink", "rename"]) {
+    const run = fs[method];
+    t.mock.method(fs, method, async (p, ...args) => {
+      if (p !== source || hit) return run(p, ...args);
+      hit = true;
+      await fs.rename(source, source + ".old");
+      await fs.writeFile(source, "新版本", { flag: "wx" });
+      await run(p, ...args);
+      await afterClaim(args[0]);
+    });
+  }
+  return () => assert.ok(hit, "未进入来源操作");
+}
+for (const cross of [false, true]) {
+  for (const retry of [false, true]) {
+    test(
+      "08 最终核验后替换来源 · " +
+        (cross ? "跨卷" : "同卷") +
+        (retry ? "重启重试" : "直接移动"),
+      async (t) => {
+        const { root, lib, source, save, open } = await fixture(t, cross);
+        if (
+          cross &&
+          (await fs.stat(root)).dev === (await fs.stat(lib.root)).dev
+        )
+          return t.skip("缺少第二卷");
+        const a = await source("原件.txt", "旧版本");
+        if (retry) {
+          lib.clean = async () => {
+            throw Error("占用");
+          };
+          await save([a]);
+        }
+        const check = replaceAtClaim(t, a.source);
+        let errors;
+        if (retry) {
+          const next = await open();
+          errors = await next.clean(next.db.items[0].files[0].key).then(
+            () => [],
+            (e) => [e.message],
+          );
+        } else ({ errors } = await save([a]));
+        check();
+        const next = await open(),
+          f = next.db.items[0].files[0];
+        assert.equal(await fs.readFile(await next.verify(f), "utf8"), "旧版本");
+        assert.equal(await fs.readFile(a.source, "utf8"), "新版本");
+        assert.equal(errors.length, 1);
+        assert.equal(next.db.items.length, 1);
+        await assert.rejects(next.clean(f.key));
+        assert.equal(await fs.readFile(a.source, "utf8"), "新版本");
+      },
+    );
+  }
+}
+for (const blocked of ["原路径又有新文件", "不支持硬链接"]) {
+  test("08 恢复受阻保留可定位副本 · " + blocked, async (t) => {
+    const { source, save, open } = await fixture(t);
+    const a = await source("并发.txt", "旧版本");
+    if (blocked === "不支持硬链接")
+      failOnce(t, "link", (_, p) => p === a.source);
+    const hit = replaceAtClaim(t, a.source, async () => {
+      if (blocked === "原路径又有新文件")
+        await fs.writeFile(a.source, "第三版", { flag: "wx" });
+    });
+    const { errors } = await save([a]);
+    hit();
+    assert.match(errors[0], /隔离位置/);
+    let next = await open();
+    const f = next.db.items[0].files[0];
+    assert.ok(next.warnings.some((s) => s.includes(f.pending.hold)));
+    assert.equal(await fs.readFile(f.pending.hold, "utf8"), "新版本");
+    await assert.rejects(next.describe(f.pending.hold), /隔离文件/);
+    if (blocked === "原路径又有新文件") {
+      await assert.rejects(next.clean(f.key), /隔离位置/);
+      assert.equal(await fs.readFile(a.source, "utf8"), "第三版");
+      assert.equal(await fs.readFile(f.pending.hold, "utf8"), "新版本");
+      await fs.rename(a.source, a.source + ".third");
+    }
+    await assert.rejects(next.clean(f.key), /恢复至/);
+    assert.equal(await fs.readFile(a.source, "utf8"), "新版本");
+    assert.equal(await exists(f.pending.hold), false);
+    next = await open();
+    assert.equal(await fs.readFile(await next.verify(f), "utf8"), "旧版本");
+    await assert.rejects(next.clean(f.key), /变化/);
+  });
+}
+test("08 隔离后原路径再创建，完成时只清理已验证对象", async (t) => {
+  const { source, save, open } = await fixture(t);
+  const a = await source("并发.txt", "旧版本");
+  const unlink = fs.unlink;
+  t.mock.method(fs, "unlink", async (p) => {
+    if (p.endsWith("original"))
+      await fs.writeFile(a.source, "新版本", { flag: "wx" });
+    return unlink(p);
+  });
+  assert.deepEqual((await save([a])).errors, []);
+  const next = await open();
+  assert.equal(await fs.readFile(a.source, "utf8"), "新版本");
+  assert.equal(
+    await fs.readFile(await next.verify(next.db.items[0].files[0]), "utf8"),
+    "旧版本",
+  );
+});
+test("08 暂存清理失败后更改隔离内容，重试只能恢复变更版本", async (t) => {
+  const { source, save, open } = await fixture(t);
+  const a = await source("手稿.txt", "旧版本");
+  failOnce(t, "unlink", (file) => file.endsWith("original"));
+  const { errors } = await save([a]);
+  assert.match(errors[0], /待重试文件/);
+  const next = await open(),
+    f = next.db.items[0].files[0];
+  await fs.writeFile(f.pending.hold, "新版本");
+  await assert.rejects(next.clean(f.key), /恢复至/);
+  assert.equal(await fs.readFile(a.source, "utf8"), "新版本");
+  assert.equal(await fs.readFile(await next.verify(f), "utf8"), "旧版本");
+});

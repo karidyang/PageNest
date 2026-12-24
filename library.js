@@ -116,6 +116,51 @@ async function identity(p) {
   ensure(s.isFile() && s.nlink === 1n, "只支持普通本地文件，请先另存副本");
   return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":");
 }
+async function createPrivate(dir) {
+  if (process.platform !== "win32") return fs.mkdir(dir, { mode: 0o700 });
+  // Windows 的 mkdir 不执行 0700。创建时限制访问者，不能确认 ACL 时保留来源。
+  const script = `
+$ErrorActionPreference = 'Stop'
+$p = $env:SHIYE_PRIVATE_DIR
+if ([IO.Directory]::Exists($p)) {throw 'exists'}
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$acl.SetAccessRuleProtection($true,$false)
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($me,'FullControl','Allow'))
+$d = [IO.Directory]::CreateDirectory($p,$acl)
+$actual = $d.GetAccessControl()
+$rules = $actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])
+if (!$actual.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $me.Value) {throw 'acl'}
+`;
+  try {
+    await execFile(
+      join(
+        process.env.SystemRoot,
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+      ),
+      ["-NoProfile", "-NonInteractive", "-Command", script],
+      { windowsHide: true, env: { ...process.env, SHIYE_PRIVATE_DIR: dir } },
+    );
+  } catch {
+    throw Error("无法创建私有隔离目录，原件保留在原处，请手动核对");
+  }
+}
+async function checkPrivate(dir, expected) {
+  const s = await fs.lstat(dir, { bigint: true });
+  const owner = [s.dev, s.ino].join(":");
+  ensure(
+    s.isDirectory() &&
+      s.ino !== 0n &&
+      (!expected || owner === expected) &&
+      (process.platform === "win32" ||
+        (s.uid === BigInt(process.getuid()) && (s.mode & 0o077n) === 0n)),
+    "隔离目录不可用或已变化，请手动核对",
+  );
+  return owner;
+}
 async function free(p) {
   let s = await fs.statfs(p);
   return s.bavail * s.bsize;
@@ -353,6 +398,10 @@ class Library {
       return { owner: owner.id };
     }
     await local(p);
+    ensure(
+      !/^\.shiye-[a-f0-9-]{36}$/i.test(basename(dirname(real))),
+      "请先在原资料详情核对隔离文件",
+    );
     await outsideLibraries(dirname(real));
     ensure((await fs.stat(real)).mode & 0o222, "文件只读，请先另存到可写位置");
     await fs.access(real, constants.R_OK | constants.W_OK);
@@ -370,6 +419,18 @@ class Library {
       .update(JSON.stringify([this.db.id, f.key, f.hash, f.pending]))
       .digest("hex");
   }
+  async updateSource(key, pending) {
+    await this.commit((db) => {
+      const a = allFiles(db).find((a) => a.key === key);
+      if (pending) {
+        a.pending = pending;
+        a.signature = this.sign(a);
+      } else {
+        delete a.pending;
+        delete a.signature;
+      }
+    });
+  }
   async clean(key) {
     const f = allFiles(this.db).find((f) => f.key === key);
     ensure(
@@ -377,23 +438,98 @@ class Library {
       "来源无法验证，请手动核对",
     );
     const { source, id } = f.pending;
+    const parent = dirname(source);
     await this.check();
     await this.verify(f);
-    await local(source);
-    await outsideLibraries(dirname(source));
-    ensure(
-      (await identity(source)) === id && (await stream(source)) === f.hash,
-      "原件已变化，保留原件",
-    );
-    await this.verify(f);
-    await this.check();
-    ensure((await identity(source)) === id, "原件已变化，保留原件");
-    await fs.unlink(source);
-    await this.commit((db) => {
-      const a = allFiles(db).find((a) => a.key === key);
-      delete a.pending;
-      delete a.signature;
-    });
+    await local(parent);
+    await outsideLibraries(parent);
+    let { hold, owner } = f.pending;
+    // 隔离文件存在时只处理它。若上次在移动前退出，原路径仍须重新通过完整身份检查。
+    if (hold && !(await exists(hold))) {
+      if (await exists(dirname(hold))) {
+        await checkPrivate(dirname(hold), owner);
+        await fs.rmdir(dirname(hold));
+      }
+      await this.updateSource(key, { source, id });
+      return this.clean(key);
+    }
+    if (!hold) {
+      ensure(
+        (await identity(source)) === id && (await stream(source)) === f.hash,
+        "原件已变化，保留原件",
+      );
+      await this.verify(f);
+      await this.check();
+      const dir = join(parent, ".shiye-" + uuid());
+      await createPrivate(dir);
+      hold = join(dir, "original");
+      try {
+        owner = await checkPrivate(dir);
+        await syncDir(parent);
+        // 先持久化定位信息，移动后即使立即退出也能从附件详情找回。
+        await this.updateSource(key, { source, id, hold, owner });
+        await checkPrivate(dir, owner);
+        ensure(!(await exists(hold)), "隔离位置已占用，原件保留在原处");
+        ensure((await identity(source)) === id, "原件已变化，保留原件");
+        await fs.rename(source, hold);
+      } catch (e) {
+        if (!(await exists(hold))) {
+          await fs.rmdir(dir).catch(() => {});
+          if (
+            allFiles(this.db).find((a) => a.key === key)?.pending?.hold === hold
+          )
+            await this.updateSource(key, { source, id });
+        }
+        throw e;
+      }
+    }
+    const dir = dirname(hold);
+    let verified = false;
+    try {
+      await checkPrivate(dir, owner);
+      await syncDir(dir);
+      await syncDir(parent);
+      // 重命名会改变 ctime，跨重命名比对设备、文件号、大小、mtime 和内容。
+      const before = await identity(hold);
+      ensure(
+        before.split(":").slice(0, 4).join(":") ===
+          id.split(":").slice(0, 4).join(":") &&
+          (await stream(hold)) === f.hash,
+        "原件已变化",
+      );
+      verified = true;
+      await this.verify(f);
+      await this.check();
+      await checkPrivate(dir, owner);
+      ensure((await identity(hold)) === before, "隔离文件已变化");
+      await fs.unlink(hold);
+    } catch (e) {
+      if (verified) throw Error(e.message + "，已保留待重试文件 " + hold);
+      // 硬链接只在原名空闲时成功。不能用覆盖式重命名回滚，否则会抹掉并发写入。
+      try {
+        await checkPrivate(dir, owner);
+        const stat = await fs.lstat(hold, { bigint: true });
+        ensure(stat.isFile(), "请人工核对");
+        // 上一次可能在建链成功后退出。只有两个名字仍指向同一对象才可解除隔离。
+        if (!(await exists(source))) await fs.link(hold, source);
+        await syncDir(parent);
+        const restored = await fs.lstat(source, { bigint: true });
+        ensure(
+          stat.dev === restored.dev && stat.ino === restored.ino,
+          "来源再次变化",
+        );
+        await fs.unlink(hold);
+      } catch {
+        throw Error(e.message + "，请核对隔离位置（未覆盖原路径） " + hold);
+      }
+      await fs.rmdir(dir).catch(() => {});
+      await this.updateSource(key, { source, id });
+      throw Error(e.message + "，已无覆盖恢复至 " + source);
+    }
+    await syncDir(dir);
+    await fs.rmdir(dir);
+    await syncDir(parent);
+    await this.updateSource(key, null);
   }
   async recover() {
     // 中断后只自动核对，不根据磁盘清单主动删除库外文件。
@@ -407,10 +543,19 @@ class Library {
         continue;
       }
       if (f.pending) {
-        if (
-          this.sign(f) === f.signature &&
-          !(await exists(f.pending.source).catch(() => true))
+        const { source, hold } = f.pending;
+        if (this.sign(f) !== f.signature) {
+          this.warnings.push(f.name + " 来源无法验证，请手动核对");
+        } else if (hold && (await exists(hold).catch(() => true))) {
+          this.warnings.push(f.name + " 已入库，请核对隔离位置 " + hold);
+        } else if (
+          (await exists(dirname(source)).catch(() => false)) &&
+          !(await exists(source).catch(() => true))
         ) {
+          if (hold)
+            await checkPrivate(dirname(hold), f.pending.owner)
+              .then(() => fs.rmdir(dirname(hold)))
+              .catch(() => {});
           await this.commit((db) => {
             const a = allFiles(db).find((a) => a.key === f.key);
             delete a.pending;

@@ -227,13 +227,23 @@ async function dispatch(cmd, a) {
     case "revealLib":
       shell.showItemInFolder(lib.root);
       return;
-    case "retry":
-      await lib.clean(a);
-      return lib.db;
+    case "retry": {
+      try {
+        await lib.clean(a);
+        return { db: lib.db };
+      } catch (e) {
+        // 失败也可能已产生新的隔离位置，详情应立即反映最新清单。
+        return { db: lib.db, warning: message(e) };
+      }
+    }
     case "source": {
       const f = findFile(a);
       ensure(f.pending && lib.sign(f) === f.signature, "原件来源无法核对");
-      shell.showItemInFolder(f.pending.source);
+      shell.showItemInFolder(
+        f.pending.hold && (await exists(f.pending.hold))
+          ? f.pending.hold
+          : f.pending.source,
+      );
       return;
     }
     case "preview":
@@ -307,6 +317,18 @@ async function dispatch(cmd, a) {
     }
     case "purge": {
       if (lib.db.garbage) await lib.sweep();
+      for (const f of allFiles({
+        items: lib.db.items.filter((r) => a.includes(r.id) && r.deleted),
+      })) {
+        if (f.pending?.hold) {
+          ensure(
+            lib.sign(f) === f.signature &&
+              (await exists(dirname(f.pending.source))) &&
+              !(await exists(f.pending.hold)),
+            "请先还原资料并核对隔离文件，避免丢失定位信息",
+          );
+        }
+      }
       await lib.commit((db) => {
         const targets = db.items.filter((r) => a.includes(r.id) && r.deleted);
         ensure(targets.length === a.length, "回收站内容已变化");
