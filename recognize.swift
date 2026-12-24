@@ -33,18 +33,20 @@ func rotatedBox(_ box: [CGFloat]?, _ degrees: Int) -> [CGFloat]? {
 }
 // PDFKit 的行框含字体上下留白，Vision 的框靠近墨迹。只在白底且边缘没有截字时
 // 以同一张位图测量两者的实际字形范围，背景或边界不可靠就保留原框。
-func inkBox(_ box: [CGFloat]?, image: CGImage, rotation: Int) -> [CGFloat]? {
-    guard let b = rotatedBox(box, -rotation) else { return box }
+func inkBox(_ box: [CGFloat]?, image: CGImage, rotation: Int, requireInk: Bool = false) -> [CGFloat]? {
+    let fallback = requireInk ? nil : box
+    guard let b = rotatedBox(box, -rotation) else { return fallback }
     let w = CGFloat(image.width), h = CGFloat(image.height)
     let region = CGRect(x: b[0]*w, y: b[1]*h, width: (b[2]-b[0])*w, height: (b[3]-b[1])*h).integral
     let margin = min(20, max(3, (min(region.width, region.height) * 0.25).rounded()))
-    let padded = region.insetBy(dx: -margin, dy: -margin)
+    let padded = region.insetBy(dx: -margin, dy: -margin).intersection(CGRect(x: 0,y: 0,width: w,height: h))
+    guard !padded.isNull, !padded.isEmpty else { return fallback }
     guard padded.width * padded.height <= 1_500_000,
           CGRect(x: 0,y: 0,width: w,height: h).contains(padded),
           let piece = image.cropping(to: padded),
           let ctx = CGContext(data: nil, width: piece.width, height: piece.height,
             bitsPerComponent: 8, bytesPerRow: piece.width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
-          let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return box }
+          let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return fallback }
     defer { withExtendedLifetime(ctx) {} }
     ctx.draw(piece, in: CGRect(x: 0,y: 0,width: piece.width,height: piece.height))
     var x0 = piece.width, y0 = piece.height, x1 = 0, y1 = 0
@@ -52,14 +54,14 @@ func inkBox(_ box: [CGFloat]?, image: CGImage, rotation: Int) -> [CGFloat]? {
         for x in 0..<piece.width {
             let v = pixels[y*piece.width+x]
             if x == 0 || y == 0 || x == piece.width-1 || y == piece.height-1 {
-                if v < 240 { return box }
+                if v < 240 { return fallback }
             } else if v < 230 {
                 x0 = min(x0,x); x1 = max(x1,x+1)
                 y0 = min(y0,y); y1 = max(y1,y+1)
             }
         }
     }
-    guard CGFloat(x1-x0) >= region.width*0.45, CGFloat(y1-y0) >= region.height*0.45 else { return box }
+    guard CGFloat(x1-x0) >= region.width*0.45, CGFloat(y1-y0) >= region.height*0.45 else { return fallback }
     return rotatedBox([(padded.minX+CGFloat(x0))/w, (padded.minY+CGFloat(y0))/h,
                        (padded.minX+CGFloat(x1))/w, (padded.minY+CGFloat(y1))/h], rotation)
 }
@@ -196,6 +198,12 @@ func recognize(_ image: CGImage) -> [Line] {
         try handler.perform([english])
     } catch { fail(5) }
     let observations = request.results ?? []
+    func verifiedBox(_ r: CGRect) -> [CGFloat]? {
+        if let box = displayBox(r) { return box }
+        // Vision 的行框可含页外留白。只用四边均为白底的实际墨迹重新测量，截字或无法测量仍报缺区。
+        guard r.width > 0, r.height > 0, r.intersects(CGRect(x:0,y:0,width:1,height:1)) else { return nil }
+        return inkBox([r.minX,1-r.maxY,r.maxX,1-r.minY], image:image, rotation:0, requireInk:true)
+    }
     var lines = observations.compactMap {
         line -> Line? in
         guard let value = line.topCandidates(1).first?.string else { return nil }
@@ -204,9 +212,9 @@ func recognize(_ image: CGImage) -> [Line] {
                let overlap = line.boundingBox.intersection($0.boundingBox)
                return !overlap.isNull && overlap.width * overlap.height > 0.7 * line.boundingBox.width * line.boundingBox.height
            }) {
-            return Line(text: match.topCandidates(1).first?.string ?? value, box: displayBox(line.boundingBox))
+            return Line(text: match.topCandidates(1).first?.string ?? value, box: verifiedBox(line.boundingBox))
         }
-        return Line(text: value, box: displayBox(line.boundingBox))
+        return Line(text: value, box: verifiedBox(line.boundingBox))
     }
     // 仅在无文字或所有已有行都呈竖排时补识别，横排不增加请求，也不替换已有结果。
     if observations.allSatisfy({
