@@ -1,4 +1,5 @@
 const { cli, ModelError, check } = require("./model-cli");
+const { cliNetwork, proxyConfig } = require("./cli-proxy");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { atomic } = require("./library");
@@ -56,7 +57,14 @@ function validate(mode, c) {
       ),
     "请选择可信的模型程序，不能选择命令解释器",
   );
-  if (builtin) return { adapter: c.adapter, file: c.file, model, args: [] };
+  if (builtin)
+    return {
+      adapter: c.adapter,
+      file: c.file,
+      model,
+      args: [],
+      proxy: proxyConfig(c.proxy),
+    };
   check(
     Array.isArray(c.args) &&
       c.args.length <= 32 &&
@@ -212,7 +220,13 @@ async function generate(mode, c, key, input, signal) {
   };
 }
 class Providers {
-  constructor(file, storage, timeout = 45000) {
+  constructor(
+    file,
+    storage,
+    timeout = 45000,
+    resolveProxy = async () => "DIRECT",
+  ) {
+    this.resolveProxy = resolveProxy;
     this.file = file;
     this.storage = storage;
     this.timeout = timeout;
@@ -299,7 +313,8 @@ class Providers {
     check(!this.writing, "正在保存设置");
     this.cancel();
     const ctl = (this.active = new AbortController());
-    let expired = false;
+    let expired = false,
+      network;
     const timer = setTimeout(() => {
       expired = true;
       ctl.abort();
@@ -337,18 +352,28 @@ class Providers {
               candidates: [{ id: "0|0", name: "春游" }],
             }
           : payload(item, db);
+      const c = this.config[mode];
+      if (mode === "cli" && c.adapter !== "custom")
+        network = await cliNetwork(c, this.resolveProxy, ctl.signal);
       const result = await generate(
         mode,
-        this.config[mode],
+        network ? { ...c, network } : c,
         key,
         input,
         ctl.signal,
       );
       ctl.signal.throwIfAborted();
-      return action === "test" ? true : result;
+      if (action === "test") return network ? { network: network.label } : true;
+      return result;
     } catch (e) {
       if (ctl.signal.aborted)
-        throw new ModelError(expired ? "请求超时" : "已取消");
+        throw new ModelError(
+          expired
+            ? network
+              ? "请求超时（" + network.label + "），请检查网络和代理设置"
+              : "请求超时"
+            : "已取消",
+        );
       if (e instanceof ModelError) throw e;
       throw new ModelError("连接失败，请检查服务地址、网络或程序权限");
     } finally {

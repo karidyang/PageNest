@@ -1,6 +1,7 @@
 const {
   app,
   safeStorage,
+  session,
   BrowserWindow,
   dialog,
   shell,
@@ -445,7 +446,13 @@ ipcMain.handle("models", async (e, cmd, a = {}) => {
                   "\n" +
                   (c.adapter === "custom"
                     ? JSON.stringify(c.args)
-                    : c.adapter) +
+                    : c.adapter +
+                      " · " +
+                      {
+                        auto: "自动检测代理",
+                        direct: "直连",
+                        manual: "手动代理 " + c.proxy?.url,
+                      }[c.proxy.mode]) +
                   "\n程序将以当前用户权限运行，可能联网并产生费用。仅选择可信的纯文本模型程序。",
               ))
             )
@@ -512,6 +519,8 @@ else
     models = new Providers(
       join(app.getPath("userData"), "models.json"),
       safeStorage,
+      45000,
+      (url) => session.defaultSession.resolveProxy(url),
     );
     await models.load();
     defaultPath = join(app.getPath("home"), "拾页资料库");

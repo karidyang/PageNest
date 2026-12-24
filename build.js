@@ -14,6 +14,7 @@ const include = [
   "main.js",
   "providers.js",
   "model-cli.js",
+  "cli-proxy.js",
   "model-ui.js",
   "library.js",
   "preload.js",

@@ -11,6 +11,9 @@ const labels = {
   codex: "Codex",
   gemini: "Gemini CLI",
   custom: "自定义 CLI",
+  auto: "自动检测",
+  direct: "直连",
+  manual: "手动配置",
 };
 const modelCall = async (cmd, arg) => unwrap(await desktop.models(cmd, arg));
 function providerLabel() {
@@ -122,6 +125,34 @@ function programFields() {
             : "未找到 Node，脚本版 CLI 可能无法运行",
         ) +
         "<br>使用程序现有登录状态，无需在这里填写密钥。请先在终端登录。</small>");
+  if (a !== "custom") {
+    const proxy = c.adapter === a ? c.proxy : null;
+    $("program").insertAdjacentHTML(
+      "beforeend",
+      '<label for="proxyMode">网络代理</label>' +
+        selectModel(
+          "proxyMode",
+          ["auto", "direct", "manual"],
+          proxy?.mode || "auto",
+        ) +
+        '<div id="proxyFields"></div>',
+    );
+    function showProxy() {
+      const mode = $("proxyMode").value;
+      $("proxyFields").innerHTML =
+        mode === "manual"
+          ? '<label for="proxyUrl">HTTP 或 HTTPS 代理地址</label><input id="proxyUrl" autocomplete="off" spellcheck="false" placeholder="http://127.0.0.1:7897" value="' +
+            esc(proxy?.url || "") +
+            '"><small>须包含端口，不支持账号、密码或路径。仅使用你信任的代理。</small>'
+          : "<small>" +
+            (mode === "direct"
+              ? "不向此程序传入代理环境变量。"
+              : "每次调用优先使用环境代理，未设置时检测系统代理，遵循旁路规则。") +
+            "</small>";
+    }
+    $("proxyMode").onchange = showProxy;
+    showProxy();
+  }
   $("modelName").value = c.adapter === a ? c.model : "";
   $("modelName").placeholder =
     a === "custom" ? "例如 qwen3:8b" : "可留空，沿用 CLI 默认模型";
@@ -212,7 +243,9 @@ async function modelAction(cmd, x) {
       }
       status.textContent = list
         ? "找到 " + data.length + " 个模型"
-        : "连接成功 · 合成示例返回有效建议";
+        : "连接成功 · " +
+          (data?.network ? data.network + " · " : "") +
+          "合成示例返回有效建议";
       return;
     }
     stopProbe();
@@ -225,6 +258,9 @@ async function modelAction(cmd, x) {
       if (mode === "cli")
         Object.assign(config, {
           adapter: $("adapter").value,
+          proxy: $("proxyMode")
+            ? { mode: $("proxyMode").value, url: $("proxyUrl")?.value }
+            : undefined,
           file: $("cliFile").value,
           args: $("cliArgs")?.value.split("\n").filter(Boolean) || [],
         });

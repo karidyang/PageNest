@@ -13,6 +13,7 @@ function execute(c, args, input, signal, cwd, paths) {
     const env = {
       PATH: [path.dirname(c.file), ...paths].join(path.delimiter),
       NO_COLOR: "1",
+      ...c.network?.env,
     };
     for (const k of [
       "HOME",
@@ -129,6 +130,12 @@ async function detect() {
   return { codex, gemini, node };
 }
 function failure(raw) {
+  if (
+    /proxy authentication|407 proxy|tunnel connection failed|econnrefused|failed to connect|connection refused|network is unreachable|error sending request|timed out/i.test(
+      raw,
+    )
+  )
+    return "CLI 连接失败，请核对代理模式、地址、端口和网络";
   if (
     /unauthori.ed|sign in|login|authenticate|authentication|auth method|credentials|401|api.key|auth type|not logged/i.test(
       raw,
