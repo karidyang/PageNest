@@ -7,7 +7,7 @@ const environment = hash([
   require("node:os").version(),
   process.versions.icu,
   "Vision-3-zh-Hans-en-US-accurate",
-  "CropBox-display-3200-EXIF",
+  "CropBox-upright-3200-display-EXIF-r2",
 ]);
 const normalize = (s) => s.normalize("NFC").toLowerCase().replace(/\s+/gu, " ");
 function matches(text, query) {
@@ -55,7 +55,7 @@ function merge(parts) {
   for (const part of parts) {
     const { box: b, page } = part;
     if (!b) {
-      out.push(part);
+      out.push(page ? { ...part, partial: true } : part);
       continue;
     }
     if (
@@ -71,16 +71,20 @@ function merge(parts) {
     const k = page + ":" + column;
     if (!pages.has(k)) pages.set(k, []);
     const list = pages.get(k);
-    const other = list.find(
-      (p) => p.source !== part.source && overlap(b, p.box) >= 0.8,
+    // 同一位置可能同时存在异文，先按同文与交并比选最佳来源，低于阈值只提示核对。
+    const candidates = list.filter(
+      (p) => p.source !== part.source && overlap(b, p.box) > 0,
     );
-    if (other && normalize(other.text) === normalize(part.text)) {
+    const other = candidates
+      .filter((p) => normalize(p.text) === normalize(part.text) && !p.sources)
+      .sort((p, q) => overlap(b, q.box) - overlap(b, p.box))[0];
+    if (other && overlap(b, other.box) >= 0.8) {
       if (part.source === "text") Object.assign(other, part);
       other.sources = ["text", "ocr"];
       continue;
     }
     const row = { ...part, column };
-    if (other) row.conflict = other.conflict = true;
+    for (const p of candidates) p.conflict = row.conflict = true;
     list.push(row);
     out.push(row);
   }

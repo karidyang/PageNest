@@ -5,11 +5,34 @@ const {
 const fs = require("node:fs"),
   { join } = require("node:path"),
   { DatabaseSync } = require("node:sqlite");
-const { Library } = require("./library"),
-  { readText } = require("./read-text"),
+const { readText } = require("./read-text"),
   { summarize } = require("./ai-content");
 const { hash, chunks, matches, normalize, environment } = require("./chunks");
-const lib = new Library(root, {});
+const guard = require("./guard"),
+  directory = require("node:path").dirname(cache);
+let expected;
+let verifiedManifest;
+function current() {
+  try {
+    const stat = fs.lstatSync(join(root, "library.json"), { bigint: true });
+    const tag = [
+      expected,
+      stat.dev,
+      stat.ino,
+      stat.size,
+      stat.ctimeNs,
+      stat.mode,
+      stat.nlink,
+    ].join(":");
+    if (verifiedManifest === tag) return true;
+    if (!guard.manifest(root, expected)) return false;
+    verifiedManifest = tag;
+    return true;
+  } catch {
+    return false;
+  }
+}
+guard.clean(directory, "parse");
 let db;
 function open() {
   if (!fs.existsSync(cache)) fs.closeSync(fs.openSync(cache, "wx", 0o600));
@@ -78,6 +101,15 @@ function stamp(f) {
   } catch {}
   return "";
 }
+function authorized(f) {
+  try {
+    if (!valid(f) || !current()) return false;
+    if (!f.note) guard.bytes(root, f);
+    return valid(f);
+  } catch {
+    return false;
+  }
+}
 function valid(f) {
   return (
     !!f &&
@@ -117,7 +149,7 @@ function reconcile(files, retry, reset, generation) {
 }
 function excerpt(key, budget) {
   const f = active.get(key);
-  if (!valid(f) || f.note) return { error: "附件已变化" };
+  if (!authorized(f) || f.note) return { error: "附件已变化" };
   const record = records.get(key);
   if (!record) return { pending: true };
   if (record.error) return { error: record.error };
@@ -140,9 +172,11 @@ async function extract(f) {
         text,
       })),
     };
-  const result = await readText(f, (file) => lib.verify(file));
-  await lib.verify(f);
-  return result;
+  if (f.size > 64000000) return { error: "文件超过 64 MB，请拆分" };
+  const data = guard.bytes(root, f);
+  return guard.staged(directory, "parse", f.name, data, (path) =>
+    readText(f, () => path),
+  );
 }
 async function pump() {
   if (running) return;
@@ -203,10 +237,22 @@ async function pump() {
       reason ||
       (parts.some((p) => p.partial) ? "部分完成，位置或区域缺失，请重试" : "");
     db.prepare("INSERT INTO files VALUES(?,?,?)").run(key, f.stamp, issue);
-    if (f.generation !== Atomics.load(epoch, 0) || (rows.length && !valid(f))) {
+    if (
+      f.generation !== Atomics.load(epoch, 0) ||
+      (rows.length && !authorized(f))
+    ) {
       db.exec("ROLLBACK");
       if (previous) records.set(key, previous);
-      if (f.generation === Atomics.load(epoch, 0)) queue.push(f);
+      if (f.generation === Atomics.load(epoch, 0)) {
+        if (!current()) throw Error("资料库版本变化");
+        refreshing.delete(key);
+        db.exec("BEGIN");
+        remove(key);
+        const error = "对象或权限变化，拒绝发布";
+        db.prepare("INSERT INTO files VALUES(?,?,?)").run(key, f.stamp, error);
+        db.exec("COMMIT");
+        records.set(key, { stamp: f.stamp, error });
+      }
       continue;
     }
     db.exec("COMMIT");
@@ -216,6 +262,8 @@ async function pump() {
   running = false;
 }
 function query(q) {
+  if (!current())
+    return { failed: true, hits: [], errors: [], done: 0, total: 0 };
   const hits = [],
     errors = [];
   for (const [key, r] of records)
@@ -234,7 +282,13 @@ function query(q) {
       .iterate(...(long ? ['"' + q.replaceAll('"', '""') + '"'] : []));
     for (const { key, body, meta } of rows) {
       if (!normalize(body).includes(q)) continue;
-      if (!checked.has(key)) checked.set(key, valid(active.get(key)));
+      if (!checked.has(key))
+        checked.set(
+          key,
+          active.get(key)?.note
+            ? valid(active.get(key))
+            : authorized(active.get(key)),
+        );
       if (!checked.get(key)) {
         errors.push({ key, error: "附件已变化，请重建" });
         continue;
@@ -259,13 +313,26 @@ function query(q) {
 }
 parentPort.on(
   "message",
-  ({ files, generation, retry, reset, id, q, key, budget, validate }) => {
-    if (files) reconcile(files, retry, reset, generation);
-    else
+  ({
+    files,
+    digest,
+    generation,
+    retry,
+    reset,
+    id,
+    q,
+    key,
+    budget,
+    validate,
+  }) => {
+    if (files) {
+      expected = digest;
+      reconcile(files, retry, reset, generation);
+    } else
       parentPort.postMessage({
         id,
         result: validate
-          ? { valid: valid(active.get(validate)) }
+          ? { valid: authorized(active.get(validate)) }
           : key
             ? excerpt(key, budget)
             : query(q),

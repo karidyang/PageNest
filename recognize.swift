@@ -20,6 +20,50 @@ func displayBox(_ r: CGRect) -> [CGFloat]? {
     return [r.minX, 1-r.maxY, r.maxX, 1-r.minY]
 }
 
+// Vision 在倒置汉字上会扩大候选框。先在原始裁剪方向识别，再与文字层统一到显示坐标。
+func rotatedBox(_ box: [CGFloat]?, _ degrees: Int) -> [CGFloat]? {
+    guard let b = box else { return nil }
+    switch (degrees % 360 + 360) % 360 {
+    case 0: return b
+    case 90: return [1-b[3], b[0], 1-b[1], b[2]]
+    case 180: return [1-b[2], 1-b[3], 1-b[0], 1-b[1]]
+    case 270: return [b[1], 1-b[2], b[3], 1-b[0]]
+    default: return nil
+    }
+}
+// PDFKit 的行框含字体上下留白，Vision 的框靠近墨迹。只在白底且边缘没有截字时
+// 以同一张位图测量两者的实际字形范围，背景或边界不可靠就保留原框。
+func inkBox(_ box: [CGFloat]?, image: CGImage, rotation: Int) -> [CGFloat]? {
+    guard let b = rotatedBox(box, -rotation) else { return box }
+    let w = CGFloat(image.width), h = CGFloat(image.height)
+    let region = CGRect(x: b[0]*w, y: b[1]*h, width: (b[2]-b[0])*w, height: (b[3]-b[1])*h).integral
+    let margin = min(20, max(3, (min(region.width, region.height) * 0.25).rounded()))
+    let padded = region.insetBy(dx: -margin, dy: -margin)
+    guard padded.width * padded.height <= 1_500_000,
+          CGRect(x: 0,y: 0,width: w,height: h).contains(padded),
+          let piece = image.cropping(to: padded),
+          let ctx = CGContext(data: nil, width: piece.width, height: piece.height,
+            bitsPerComponent: 8, bytesPerRow: piece.width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
+          let pixels = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return box }
+    defer { withExtendedLifetime(ctx) {} }
+    ctx.draw(piece, in: CGRect(x: 0,y: 0,width: piece.width,height: piece.height))
+    var x0 = piece.width, y0 = piece.height, x1 = 0, y1 = 0
+    for y in 0..<piece.height {
+        for x in 0..<piece.width {
+            let v = pixels[y*piece.width+x]
+            if x == 0 || y == 0 || x == piece.width-1 || y == piece.height-1 {
+                if v < 240 { return box }
+            } else if v < 230 {
+                x0 = min(x0,x); x1 = max(x1,x+1)
+                y0 = min(y0,y); y1 = max(y1,y+1)
+            }
+        }
+    }
+    guard CGFloat(x1-x0) >= region.width*0.45, CGFloat(y1-y0) >= region.height*0.45 else { return box }
+    return rotatedBox([(padded.minX+CGFloat(x0))/w, (padded.minY+CGFloat(y0))/h,
+                       (padded.minX+CGFloat(x1))/w, (padded.minY+CGFloat(y1))/h], rotation)
+}
+
 func fail(_ code: Int32) -> Never { exit(code) }
 
 // 将竖排方向交给文字框检测器，原字形保持直立，避免直接旋转后无法识别汉字。
@@ -118,6 +162,7 @@ func verticalText(_ image: CGImage) -> [String] {
         }
         guard let strip = canvas.makeImage() else { continue }
         let request = VNRecognizeTextRequest()
+        request.revision = VNRecognizeTextRequestRevision3
         request.recognitionLanguages = ["zh-Hans", "en-US"]
         do {
             try VNImageRequestHandler(cgImage: strip).perform([request])
@@ -135,15 +180,20 @@ func verticalText(_ image: CGImage) -> [String] {
 
 func recognize(_ image: CGImage) -> [Line] {
     let request = VNRecognizeTextRequest()
+    request.revision = VNRecognizeTextRequestRevision3
     request.recognitionLevel = .accurate
     request.recognitionLanguages = ["zh-Hans", "en-US"]
     request.usesLanguageCorrection = true
     // 中文优先时易漏读细窄的英文字母，仅对重叠的纯英文行采用英文结果。
     let english = VNRecognizeTextRequest()
+    english.revision = VNRecognizeTextRequestRevision3
     english.recognitionLanguages = ["en-US"]
     english.recognitionLevel = .accurate
     do {
-        try VNImageRequestHandler(cgImage: image).perform([request, english])
+        // 两种语言串行进入 Vision，避免两个请求同时初始化本机词典。
+        let handler = VNImageRequestHandler(cgImage: image)
+        try handler.perform([request])
+        try handler.perform([english])
     } catch { fail(5) }
     let observations = request.results ?? []
     var lines = observations.compactMap {
@@ -202,21 +252,28 @@ if url.pathExtension.lowercased() == "pdf" {
             let rotated = page.rotation % 180 != 0
             let size = rotated ? CGSize(width: crop.height, height: crop.width) : crop.size
             let transform = ref.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: size), rotate: 0, preserveAspectRatio: true)
+            var electronic = [Line]()
             if page.numberOfCharacters > 0, let selection = page.selection(for: NSRange(location: 0, length: page.numberOfCharacters)) {
                 for line in selection.selectionsByLine() {
                     guard let text = line.string, !text.isEmpty else { continue }
                     let rect = line.bounds(for: page).applying(transform)
                     let box = displayBox(CGRect(x: rect.minX/size.width, y: rect.minY/size.height, width: rect.width/size.width, height: rect.height/size.height))
-                    add(loc, text, "text", index+1, box, box == nil)
+                    electronic.append(Line(text: text, box: box))
                 }
             }
             // 文字层可能仅有页码或水印，整页补识别才能覆盖内联图像与嵌套表单。
-            let scale = 3200 / max(size.width, size.height)
+            let rotation = page.rotation
+            page.rotation = 0
+            defer { page.rotation = rotation }
+            let scale = 3200 / max(crop.width, crop.height)
             guard scale.isFinite, size.width > 0, size.height > 0,
-                  let bitmap = page.thumbnail(of: CGSize(width: size.width * scale, height: size.height * scale), for: .cropBox).cgImage(forProposedRect: nil, context: nil, hints: nil)
+                  let bitmap = page.thumbnail(of: CGSize(width: crop.width * scale, height: crop.height * scale), for: .cropBox).cgImage(forProposedRect: nil, context: nil, hints: nil)
             else { fail(2) }
+            for line in electronic {
+                add(loc, line.text, "text", index+1, inkBox(line.box, image: bitmap, rotation: rotation), line.box == nil)
+            }
             for line in recognize(bitmap) {
-                add(loc + " · OCR", line.text, "ocr", index+1, line.box)
+                add(loc + " · OCR", line.text, "ocr", index+1, rotatedBox(inkBox(line.box, image: bitmap, rotation: 0), rotation))
             }
         }
     }

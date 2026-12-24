@@ -1,6 +1,7 @@
 const { Worker } = require("node:worker_threads"),
   { join } = require("node:path"),
   fs = require("node:fs");
+const guard = require("./guard");
 const { hash } = require("./chunks");
 const offline = { done: 0, total: 0, errors: [], hits: [], failed: true };
 const suffixes = ["", "-journal", "-wal", "-shm"];
@@ -34,6 +35,25 @@ class ContentIndex {
       legacy: join(this.profile, "content-v1-" + id + ".sqlite"),
     };
   }
+  suspend() {
+    this.invalidate();
+    this.rev = null;
+  }
+  async temporary(lib, name, bytes, fn) {
+    if (this.lib !== lib || !this.worker || this.rev !== lib.db.rev)
+      throw Error("索引会话已失效");
+    const worker = this.worker;
+    const result = await guard.staged(
+      this.paths(lib).dir,
+      "excerpt",
+      name,
+      bytes,
+      fn,
+    );
+    if (this.worker !== worker || this.rev !== lib.db.rev)
+      throw Error("资料库已变化");
+    return result;
+  }
   sync(lib, action) {
     if (!lib) return;
     const { id, dir, cache, stop } = this.paths(lib);
@@ -48,6 +68,7 @@ class ContentIndex {
       }
       if (!present(dir)) fs.mkdirSync(dir, { mode: 0o700 });
       check(dir, true);
+      guard.clean(dir, "excerpt");
       for (const suffix of suffixes)
         if (present(cache + suffix)) check(cache + suffix);
       if (present(stop)) fs.unlinkSync(stop);
@@ -77,6 +98,7 @@ class ContentIndex {
     this.invalidate();
     this.rev = lib.db.rev;
     this.worker.postMessage({
+      digest: hash(lib.db),
       generation: Atomics.load(this.epoch, 0),
       files: lib.db.items
         .filter((r) => !r.deleted)
@@ -120,7 +142,7 @@ class ContentIndex {
       fs.renameSync(tmp, stop);
     };
     if (present(stop)) check(stop);
-    if (clear || !present(stop)) mark(clear ? "clearing" : "paused");
+    mark("clearing");
     const fd = fs.openSync(this.profile, "r");
     try {
       fs.fsyncSync(fd);
@@ -128,9 +150,17 @@ class ContentIndex {
       fs.closeSync(fd);
     }
     await this.close();
-    if (!clear) return;
+
     const residual = [];
-    if (present(dir)) check(dir, true);
+    if (present(dir)) {
+      check(dir, true);
+      for (const kind of ["parse", "excerpt"])
+        try {
+          guard.clean(dir, kind);
+        } catch {
+          residual.push(join(dir, kind + ".pending"));
+        }
+    }
     for (const base of [cache, legacy])
       for (const suffix of suffixes) {
         const path = base + suffix;
@@ -141,7 +171,19 @@ class ContentIndex {
           if (e.code !== "ENOENT") residual.push(path);
         }
       }
-    if (!residual.length) mark("paused");
+    if (lib.priorRoots?.length) {
+      for (const root of lib.priorRoots)
+        try {
+          await this.stop({ root, db: lib.db }, true);
+        } catch (e) {
+          residual.push(e.message);
+        }
+    }
+    if (!residual.length) {
+      if (present(dir)) guard.flush(dir);
+      mark("paused");
+      guard.flush(this.profile);
+    }
     if (residual.length)
       throw Error("缓存仍有残留，请核对权限后重新清理 " + residual.join("、"));
   }

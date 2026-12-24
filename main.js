@@ -7,11 +7,12 @@ const {
   shell,
   ipcMain,
   Menu,
-  net,
+
   protocol,
 } = require("electron");
 const { join, dirname, sep } = require("node:path");
-const { pathToFileURL } = require("node:url");
+const guard = require("./guard"),
+  { hash } = require("./chunks");
 const fs = require("node:fs/promises"),
   { randomUUID } = require("node:crypto");
 const {
@@ -32,7 +33,10 @@ const { detect } = require("./model-cli");
 const { prepareAttachments } = require("./ai-content");
 const { ContentIndex } = require("./content");
 const protection = require("./protection");
-let models, selectedCLI, content;
+let models,
+  selectedCLI,
+  content,
+  accessToken = randomUUID();
 let lib,
   win,
   config,
@@ -74,6 +78,16 @@ async function confirm(message, detail) {
 }
 async function activate(next) {
   await protection.bind(config, next);
+  accessToken = randomUUID();
+  if (next.priorRoots?.length) {
+    for (const root of next.priorRoots) {
+      try {
+        await content.stop({ root, db: next.db }, true);
+      } catch (e) {
+        next.warnings.push(e.message);
+      }
+    }
+  }
   await content.close();
   models.cancel();
   tickets.clear();
@@ -81,6 +95,7 @@ async function activate(next) {
 }
 async function state() {
   return {
+    accessToken,
     db: lib.db,
     root: lib.root,
     free: await free(lib.root),
@@ -92,6 +107,21 @@ const findFile = (k) => {
   ensure(f, "附件不存在");
   return f;
 };
+function activeFile(key, token, rev) {
+  ensure(
+    lib &&
+      accessToken === token &&
+      lib.db.rev === rev &&
+      guard.manifest(lib.root, hash(lib.db)),
+    "资料库或权限已变化",
+  );
+  const f = lib.db.items
+    .filter((r) => !r.deleted)
+    .flatMap((r) => r.files)
+    .find((f) => f.key === key);
+  ensure(f, "附件已失效");
+  return f;
+}
 async function dispatch(cmd, a) {
   switch (cmd) {
     case "start": {
@@ -141,27 +171,7 @@ async function dispatch(cmd, a) {
       );
       const backup = await read(source, "backup.json");
       if (backup.version === 1) {
-        const time = (
-          await fs.stat(join(source, "backup.json"))
-        ).mtime.toLocaleString();
-        if (
-          !(await confirm(
-            "从已封存的可信旧版备份独立升级？",
-            "请确认备份已离线封存且来源可信。清单修改时间 " +
-              time +
-              "，之后的变更不会合入。将新建库及独立快照，不修改旧库。",
-          ))
-        )
-          return null;
-        await activate(
-          await protection.upgrade(
-            await fs.realpath(source),
-            dest,
-            config,
-            confirm,
-          ),
-        );
-        return state();
+        return protection.upgrade(await fs.realpath(source), dest, config);
       }
       const next = await Library.restore(source, dir);
       if (
@@ -283,7 +293,17 @@ async function dispatch(cmd, a) {
     case "openFile":
     case "export":
     case "relink": {
-      const f = findFile(a);
+      const f =
+        cmd === "preview" ? activeFile(a.key, a.token, a.rev) : findFile(a);
+      if (cmd === "preview") {
+        if (!/\.(txt|md|markdown)$/i.test(f.name)) return null;
+        const data = guard.bytes(lib.root, f);
+        ensure(activeFile(a.key, a.token, a.rev) === f, "附件已变化");
+        return (
+          data.toString("utf8", 0, 2097152) +
+          (data.length > 2097152 ? "\n… 内容较长，请另存查看全文" : "")
+        );
+      }
       if (cmd === "relink") {
         const src = await select("选择内容与原件一致的文件", false);
         if (!src) return;
@@ -306,27 +326,11 @@ async function dispatch(cmd, a) {
         return;
       }
       await lib.verify(f);
-      if (cmd === "preview") {
-        if (/\.(txt|md|markdown)$/i.test(f.name)) {
-          const h = await fs.open(p);
-          try {
-            const b = Buffer.alloc(2097152);
-            const { bytesRead } = await h.read(b);
-            return (
-              b.toString("utf8", 0, bytesRead) +
-              (bytesRead < f.size ? "\n… 内容较长，请另存查看全文" : "")
-            );
-          } finally {
-            await h.close();
-          }
-        }
-        return null;
-      }
       if (cmd === "export") {
         const { filePath } = await dialog.showSaveDialog(win, {
           defaultPath: f.name,
         });
-        if (filePath) await fs.copyFile(p, filePath, 1);
+        if (filePath) await protection.exportFile(p, filePath, f.hash);
         return;
       }
       ensure(
@@ -577,6 +581,22 @@ ipcMain.handle("library", async (e, cmd, arg) => {
       content.sync(lib, cmd === "rebuildIndex" ? "rebuild" : "retry");
       return { data: true };
     }
+    // 写入尚未落盘时就撤销旧任务的提交权，失败后也按当前清单重新建立会话。
+    if (
+      !readOnly &&
+      ![
+        "backup",
+        "choose",
+        "export",
+        "reveal",
+        "revealLib",
+        "openFile",
+        "source",
+      ].includes(cmd)
+    ) {
+      models.cancel();
+      content.suspend();
+    }
     const before = lib?.db;
     const data = await dispatch(cmd, arg);
     if (lib && before !== lib.db) await protection.bind(config, lib);
@@ -611,12 +631,23 @@ else
     defaultPath = join(app.getPath("home"), "拾页资料库");
     protocol.handle("asset", async (req) => {
       try {
-        const f = findFile(new URL(req.url).hostname);
+        const url = new URL(req.url),
+          token = url.searchParams.get("token"),
+          rev = Number(url.searchParams.get("rev"));
+        const f = activeFile(url.hostname, token, rev);
         ensure(
           /\.(png|jpe?g|gif|webp|bmp|avif|heic)$/i.test(f.name),
           "无效图片",
         );
-        return net.fetch(pathToFileURL(await lib.file(f)).href);
+        const data = guard.bytes(lib.root, f);
+        ensure(activeFile(url.hostname, token, rev) === f, "附件已变化");
+        const type = f.name.split(".").at(-1).toLowerCase();
+        return new Response(data, {
+          headers: {
+            "Cache-Control": "no-store",
+            "Content-Type": "image/" + (type === "jpg" ? "jpeg" : type),
+          },
+        });
       } catch {
         return new Response("", { status: 404 });
       }

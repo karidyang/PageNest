@@ -60,7 +60,7 @@ function summarize(parts, budget) {
     truncated,
   };
 }
-async function fresh(lib, tickets, ref, signal) {
+async function fresh(lib, tickets, ref, signal, index) {
   if (ref.ticket) {
     const info = tickets.get(ref.ticket);
     if (!info) return { error: "选择已失效" };
@@ -74,6 +74,10 @@ async function fresh(lib, tickets, ref, signal) {
   }
   if (!(ref.bytes instanceof Uint8Array) || ref.bytes.length > 64000000)
     return { error: "临时附件无效或过大" };
+  if (index?.temporary)
+    return index.temporary(lib, ref.name, ref.bytes, (p) =>
+      readText({ name: ref.name, size: ref.bytes.length }, () => p, signal),
+    );
   const dir = await fs.mkdtemp(join(os.tmpdir(), "shiye-text-"));
   try {
     return await readText(
@@ -110,7 +114,7 @@ async function prepareAttachments(lib, index, tickets, item, signal) {
       if (f) result = await index.excerpt(f.key, budget, signal);
       if (result?.failed) throw new ModelError("索引已停用");
       if (!f) {
-        const raw = await fresh(lib, tickets, ref, signal);
+        const raw = await fresh(lib, tickets, ref, signal, index);
         result = raw.error ? raw : summarize(raw.parts, budget);
       }
     } catch {

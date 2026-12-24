@@ -11,7 +11,7 @@ test("M03 新代缺意图、回滚意图、失锁不得补提交或回滚", () =
 const fs = require("node:fs/promises"),
   { join, resolve } = require("node:path"),
   { Library } = require("../library");
-test("M01 M05 旧清单不可直接激活，备份向独立新目标升一次", async (t) => {
+test("M01 M05 旧清单不可直接激活，排他不可证时拒绝旧版写入", async (t) => {
   const base = await fs.mkdtemp(resolve(".test-up-"));
   t.after(() => fs.rm(base, { recursive: true, force: true }));
   const src = join(base, "old"),
@@ -33,11 +33,10 @@ test("M01 M05 旧清单不可直接激活，备份向独立新目标升一次", 
   await assert.rejects(Library.open(src), /旧版/);
   await fs.mkdir(profile, { mode: 0o700 });
   const { upgrade, registered } = require("../protection");
-  const next = await upgrade(backup, base, profile);
-  assert.notEqual(next.db.id, db.id);
-  assert.equal(next.db.version, 2);
-  for (let n = 0; n < 2; n++)
-    assert.equal((await registered(profile, next.root)).db.rev, db.rev + 1);
+  const target = join(base, "target");
+  await fs.mkdir(target);
+  await assert.rejects(upgrade(backup, target, profile), /独占/);
+  assert.equal(await registered(profile), null);
   assert.equal(await fs.readFile(join(src, "library.json"), "utf8"), bytes);
   await assert.rejects(upgrade(src, base, profile));
 });
@@ -142,6 +141,7 @@ test("M04 同 ID 冲突、迁址及旧登记重写隔离", async (t) => {
   assert.notEqual(moved.secret, lib.secret);
   await fs.rename(join(base, "hidden"), a);
   await assert.rejects(registered(base, a, async () => true));
+  await assert.rejects(registered(base, b), /重新出现/);
 });
 test("C04 清理只删除可信派生件，遗留链接阻止恢复建索引", async (t) => {
   const base = await fs.mkdtemp(resolve(".test-residue-"));
@@ -174,9 +174,10 @@ test("M03 退役凭据遗失不能凭旧日志重新绑定", async (t) => {
     join(snapshot, "backup.json"),
     JSON.stringify(require("../library").envelope(db)),
   );
-  const next = await upgrade(snapshot, root, root);
-  await fs.unlink(join(root, "location-v2.json"));
-  await assert.rejects(registered(root, next.root));
+  const id = require("node:crypto").randomUUID();
+  await old.commit((db) => (db.migration = { id }));
+  await fs.writeFile(join(root, id + ".intent"), "{}");
+  await assert.rejects(registered(root, old.root), /退役/);
 });
 test("C04 单件回收后重开核对派生库、旁文件及原件", async (t) => {
   const base = await fs.mkdtemp(resolve(".test-single-"));
@@ -286,9 +287,123 @@ test("M05 未决项、未知版本、额外隔离件均在写入前拦截", asyn
     });
     await fs.writeFile(join(backup, "backup.json"), bytes);
     for (let i = 0; i < 2; i++)
-      await assert.rejects(upgrade(backup, target, target));
+      await assert.rejects(upgrade(backup, target, target), /未决|版本|冲突/);
     assert.deepEqual(await fs.readdir(target), []);
     assert.equal(await fs.readFile(join(backup, "backup.json"), "utf8"), bytes);
     if (scenario === "foreign") await fs.unlink(join(backup, "hold"));
   }
+});
+test("C01 原包 180° 低交并比保留冲突，双源只按同栏相同文字配对", () => {
+  const { merge } = require("../chunks");
+  const a = {
+    text: "山河风景记录",
+    page: 3,
+    source: "text",
+    box: [0.32, 0.8562, 0.68, 0.9012],
+  };
+  const b = {
+    ...a,
+    source: "ocr",
+    box: [
+      0.3109478711532867, 0.8452416561973785, 0.6834965721217112,
+      0.904758343590567,
+    ],
+  };
+  const pair = merge([a, b]);
+  assert.equal(pair.length, 2);
+  assert(pair.every((r) => r.conflict));
+  assert.equal(
+    merge([{ ...a, text: "异文" }, a, { ...b, box: a.box }]).length,
+    2,
+  );
+  assert(merge([{ ...a, box: null }])[0].partial);
+});
+test("M05 可写旧版备份即使确认也不得发布", async (t) => {
+  const root = await fs.mkdtemp(resolve(".test-static-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const backup = join(root, "backup"),
+    profile = join(root, "profile"),
+    target = join(root, "target");
+  const lib = await Library.create(join(root, "old"));
+  await lib.backup(backup);
+  const db = { ...lib.db, version: 1 };
+  delete db.mapping;
+  await fs.writeFile(
+    join(backup, "backup.json"),
+    JSON.stringify(require("../library").envelope(db)),
+  );
+  await fs.mkdir(profile);
+  await fs.mkdir(target);
+  await assert.rejects(
+    require("../protection").upgrade(backup, target, profile, async () => true),
+    /静态|独占/,
+  );
+  assert.deepEqual(await fs.readdir(profile), []);
+  assert.deepEqual(await fs.readdir(target), []);
+});
+test("C04 外部提交后旧笔记命中不可读，暂停不得遗留派生件", async (t) => {
+  const base = await fs.mkdtemp(resolve(".test-stale-"));
+  const lib = await Library.create(join(base, "lib"));
+  await lib.save({
+    title: "测试",
+    text: "内部标记",
+    src: "",
+    p: -1,
+    dir: 0,
+    files: [],
+    note: "",
+    transfer: "copy",
+  });
+  const index = new (require("../content").ContentIndex)(base);
+  t.after(async () => {
+    await index.close();
+    await fs.rm(base, { recursive: true, force: true });
+  });
+  index.sync(lib);
+  assert.equal((await index.query("内部标记")).hits.length, 1);
+  const other = await Library.open(lib.root);
+  await other.commit((db) => (db.items[0].deleted = Date.now()));
+  assert.equal((await index.query("内部标记")).hits.length, 0);
+  await index.stop(lib, false);
+  assert.deepEqual(await fs.readdir(index.paths(lib).dir), []);
+});
+test("M02 同一阶段池合计、峰值与配额缺失均须校验", () => {
+  const { checkPools } = require("../protection");
+  const v = { pool: "a", free: 16384, quota: 12288 },
+    volumes = { target: v, logs: v };
+  const stages = [
+    { target: 8192, logs: 4096 },
+    { target: 4096, logs: 8192 },
+  ];
+  for (const delta of [-4096, 0, 4096]) {
+    const run = () =>
+      checkPools(stages, volumes, { a: 1024 ** 3 + 12288 + delta });
+    if (delta < 0) assert.throws(run, /池/);
+    else run();
+  }
+  assert.throws(
+    () =>
+      checkPools(
+        stages,
+        { ...volumes, logs: { ...v, quota: null } },
+        { a: 2 ** 34 },
+      ),
+    /配额/,
+  );
+});
+test("M05 导出拒绝其他库或备份内目录及已有对象", async (t) => {
+  const dir = await fs.mkdtemp(resolve(".test-export-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const lib = await Library.create(join(dir, "lib"));
+  await lib.backup(join(dir, "backup"));
+  const input = join(dir, "input");
+  await fs.writeFile(input, "内容");
+  const { exportFile } = require("../protection");
+  for (const p of [
+    join(dir, "lib", "files", "f"),
+    join(dir, "backup", "f"),
+    input,
+  ])
+    await assert.rejects(exportFile(input, p, ""));
+  assert.equal(await fs.readFile(input, "utf8"), "内容");
 });

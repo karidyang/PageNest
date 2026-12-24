@@ -1,7 +1,8 @@
 const pc = Number(desktop.win),
   device = { label: pc ? "Windows" : "Mac" },
   machine = () => device;
-let projects = [],
+let accessToken,
+  projects = [],
   folders = [],
   items = [],
   settings = {},
@@ -37,7 +38,9 @@ function sync(db) {
   for (const r of items) {
     r.when = fmtTime(r.created);
     for (const f of r.files)
-      if (isImg(f.name)) f.url = "asset://" + f.key + "/image";
+      if (isImg(f.name))
+        f.url =
+          "asset://" + f.key + "/image?token=" + accessToken + "&rev=" + db.rev;
   }
 }
 async function change(cmd, arg) {
@@ -59,6 +62,7 @@ function ready(s) {
     return;
   }
   closeDialog();
+  accessToken = s.accessToken || accessToken;
   sync(s.db);
   device.lib = { path: s.root, free: gb(s.free) };
   let last = {};
@@ -418,11 +422,15 @@ function loadAttachments(r) {
     const el = $("file-" + f.key);
     const load = async () => {
       try {
-        const t = await call("preview", f.key);
+        const token = accessToken,
+          rev = settings.rev;
+        const t = await call("preview", { key: f.key, token, rev });
+        if (!el.isConnected || token !== accessToken || rev !== settings.rev)
+          return;
         el.innerHTML = isText(f.name)
           ? textView(f.name, t)
           : isImg(f.name)
-            ? '<img class="full-image" src="asset://' + f.key + '/image">'
+            ? '<img class="full-image" src="' + esc(f.url) + '">'
             : fileCard(f.name, f.size) +
               '<p class="small">此类文件请用系统默认应用打开。</p>';
         const img = el.querySelector("img");

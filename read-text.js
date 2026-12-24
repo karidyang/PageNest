@@ -13,35 +13,56 @@ function native(file, signal) {
         ? "recognize"
         : "dist/recognize",
     );
-    execFile(
-      tool,
-      [file],
-      { signal, timeout: 90000, killSignal: "SIGKILL", maxBuffer: 8000000 },
-      (err, out) => {
-        if (performance.now() >= deadline)
-          return resolve({ error: "识别超时" });
-        if (err)
-          return resolve({
-            error: err.killed
-              ? "识别超时或输出过大"
-              : {
-                  2: "图片或 PDF 损坏",
-                  3: "需要密码或禁止复制",
-                  4: "超过 4000000 字节正文上限",
-                  7: "超过 100 页，请拆分 PDF",
-                  8: "超过 6000 万像素，请缩小图片",
-                  5: "系统文字识别失败",
-                  6: "识别内存超过上限",
-                  ENOENT: "识别组件未安装",
-                }[err.code] || "识别进程异常退出",
-          });
-        try {
-          resolve({ parts: require("./chunks").merge(JSON.parse(out)) });
-        } catch {
-          resolve({ error: "识别输出异常" });
-        }
-      },
-    );
+    const run = (again = false) => {
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining <= 0 || signal?.aborted)
+        return resolve({ error: "识别已取消或超时" });
+      // 只对单图的首次无响应重启一次，原任务必须已退出，整件沿用同一截止时间。
+      const bounded = !again && /\.(png|jpe?g)$/i.test(file);
+      const timeout = bounded ? Math.min(15000, remaining) : remaining;
+      const start = performance.now();
+      execFile(
+        tool,
+        [file],
+        { signal, timeout, killSignal: "SIGKILL", maxBuffer: 8000000 },
+        (err, out) => {
+          if (performance.now() >= deadline)
+            return resolve({ error: "识别超时" });
+          if (
+            bounded &&
+            err?.killed &&
+            err.signal === "SIGKILL" &&
+            !signal?.aborted &&
+            performance.now() - start >= timeout - 2
+          )
+            return run(true);
+          if (err)
+            return resolve({
+              error: err.killed
+                ? "识别超时或输出过大"
+                : {
+                    2: "图片或 PDF 损坏",
+                    3: "需要密码或禁止复制",
+                    4: "超过 4000000 字节正文上限",
+                    7: "超过 100 页，请拆分 PDF",
+                    8: "超过 6000 万像素，请缩小图片",
+                    5: "系统文字识别失败",
+                    6: "识别内存超过上限",
+                    ENOENT: "识别组件未安装",
+                  }[err.code] || "识别进程异常退出",
+            });
+          try {
+            resolve({
+              parts: require("./chunks").merge(JSON.parse(out)),
+              attempts: again ? 2 : 1,
+            });
+          } catch {
+            resolve({ error: "识别输出异常" });
+          }
+        },
+      );
+    };
+    run();
   });
 }
 function documentText(file, ext, signal) {

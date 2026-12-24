@@ -7,9 +7,9 @@ function decision(disk, stage) {
 }
 module.exports = { decision };
 const fs = require("node:fs/promises"),
-  { constants, existsSync } = require("node:fs"),
+  { constants } = require("node:fs"),
   { join, dirname, sep } = require("node:path");
-const { createHash, randomUUID } = require("node:crypto");
+const { createHash } = require("node:crypto");
 const {
   Library,
   read,
@@ -17,21 +17,12 @@ const {
   atomic,
   exists,
   local,
-  syncDir,
   allFiles,
   identity,
-  mapping,
-  envelope,
   outsideLibraries,
   stream,
 } = require("./library");
-const exec = require("node:util").promisify(
-  require("node:child_process").execFile,
-);
-const tool = join(
-  __dirname,
-  existsSync(join(__dirname, "publish")) ? "publish" : "dist/publish",
-);
+
 const digest = (v) =>
   createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const registry = (p) => join(p, "location-v2.json");
@@ -72,6 +63,11 @@ async function bind(p, lib, receipt, relocate = false) {
   data.roots[db.id] = {
     root,
     identity,
+    priorRoots: relocate
+      ? [...new Set([...(old.priorRoots || []), old.root])].filter(
+          (x) => x !== root,
+        )
+      : old?.priorRoots || [],
     secret,
     rev: db.rev,
     checksum: digest(db),
@@ -108,6 +104,24 @@ async function verified(file, f) {
 }
 function histories(db) {
   const rows = new Map(db.items.map((r) => [r.id, r]));
+  for (const g of [
+    ...(db.mergeHistory || []),
+    ...(db.splitHistory || []).filter((g) => !g.reason),
+  ]) {
+    ensure(
+      (g.digests || [g.digest]).every(
+        (d) => typeof d === "string" && /^[0-9a-f]{64}$/.test(d),
+      ),
+      "历史摘要无效",
+    );
+    const hidden = g.originals || [g.original];
+    const keys = allFiles({ items: hidden }).map((f) => f.key);
+    ensure(
+      keys.every((k) => typeof k === "string" && /^[a-f0-9-]{36}$/.test(k)) &&
+        new Set(keys).size === keys.length,
+      "历史附件键冲突",
+    );
+  }
   const keys = (rs) =>
     allFiles({ items: rs })
       .map((f) => JSON.stringify(f))
@@ -199,24 +213,48 @@ async function registered(p, root, confirm) {
     db = await read(root),
     old = data.roots[db.id];
   ensure(db.version === 2, "旧版库禁止原地升级，请选择旧版备份恢复到新目录");
-  if (!old && db.migration) return resume(p, root, db);
-  if (old?.retired && (await exists(join(p, old.retired.id + ".intent")))) {
-    const { data: r, checksum } = JSON.parse(
-      await fs.readFile(join(p, old.retired.id + ".intent")),
+  for (const previous of old?.priorRoots || [])
+    ensure(!(await exists(previous)), "原登记根已重新出现，请核对副本冲突");
+  if (db.migration) {
+    const id = db.migration.id;
+    ensure(
+      typeof id === "string" &&
+        /^[a-f0-9-]{36}$/.test(id) &&
+        old?.retired?.id === id,
+      "缺少可信退役登记，当前无法重获持续独占，停止打开",
     );
+    ensure(
+      !(await exists(join(p, id + ".intent"))),
+      "存在活动迁移或退役中断，无法重获独占",
+    );
+    const file = join(p, id + ".retired");
+    await identity(file);
+    const stat = await fs.lstat(file);
+    ensure(
+      !(stat.mode & 0o077) && stat.uid === process.getuid(),
+      "退役凭据归属异常",
+    );
+    const { data: r, checksum } = JSON.parse(await fs.readFile(file));
     ensure(
       checksum === digest(r) &&
         r.stage === "complete" &&
+        r.seq === 3 &&
+        r.id === id &&
         r.N === old.retired.N &&
-        r.id === old.retired.id &&
-        r.target === old.root,
-      "退役与活动日志冲突，请独立核对",
+        r.snapshot === old.retired.snapshot &&
+        r.targetId === db.id &&
+        r.sourceId === db.migration.sourceId &&
+        r.O === db.migration.checksum &&
+        old.retired.rev === db.migration.rev + 1 &&
+        db.rev >= old.retired.rev,
+      "退役凭据与迁移代次不符",
     );
-  }
+    if (db.rev === old.retired.rev) ensure(digest(db) === r.N, "发布摘要不符");
+  } else ensure(!old?.retired, "迁移证据缺失");
   const moving = old && old.root !== root;
   if (!old || moving) {
     ensure(confirm, "未登记资料库，请手动核对");
-    await inspect(root, "library.json");
+    const proof = await inspect(root, "library.json");
     if (moving) {
       ensure(
         !(await exists(old.root)) &&
@@ -233,6 +271,12 @@ async function registered(p, root, confirm) {
       ),
       "已取消",
     );
+    ensure(
+      (await inspect(root, "library.json")).evidence === proof.evidence &&
+        digest(proof.db) === digest(db) &&
+        (!moving || !(await exists(old.root))),
+      "确认期间位置或清单已变化",
+    );
     await bind(p, new Library(root, db), null, moving);
     return registered(p, root);
   }
@@ -244,8 +288,14 @@ async function registered(p, root, confirm) {
       (db.rev !== old.rev || digest(db) === old.checksum),
     "登记与磁盘冲突，停止打开",
   );
-  await inspect(root, "library.json", false);
-  return Library.open(root, old.secret, db.id);
+  const actual = await inspect(root, "library.json", false);
+  ensure(
+    digest(actual.db) === digest(db) && (await rootId(root)) === rid,
+    "核验期间清单或目录变化",
+  );
+  const lib = await Library.open(root, old.secret, db.id);
+  lib.priorRoots = old.priorRoots || [];
+  return lib;
 }
 function budget(db, block) {
   const round = (n) => Math.ceil(n / block) * block,
@@ -259,175 +309,63 @@ function budget(db, block) {
   const peak = 2 * F + M;
   return { F, M, required: peak + Math.max(1024 ** 3, round(peak * 0.05)) };
 }
-async function capacity(dir, db, copied = 0) {
-  const { bsize, bavail } = await fs.statfs(dir),
-    plan = budget(db, bsize);
-  ensure(
-    Number.isSafeInteger(plan.required) &&
-      bavail * bsize >= plan.required - copied,
-    "快照、目标和保留余量空间不足",
-  );
-  return plan;
+// 共用容器的各卷在同一阶段竞争空间，不能把各卷可用量相加。
+function checkPools(stages, volumes, pools) {
+  const safe = (n) => Number.isSafeInteger(n) && n >= 0;
+  for (const stage of stages) {
+    const totals = new Map();
+    for (const [key, need] of Object.entries(stage)) {
+      const v = volumes[key];
+      ensure(
+        v &&
+          safe(v.free) &&
+          safe(v.quota) &&
+          safe(need) &&
+          need <= Math.min(v.free, v.quota),
+        "卷配额不足或未知",
+      );
+      totals.set(v.pool, (totals.get(v.pool) || 0) + need);
+    }
+    for (const [pool, n] of totals) {
+      const reserve = Math.max(1024 ** 3, Math.ceil(n * 0.05));
+      ensure(
+        safe(n + reserve) && safe(pools[pool]) && pools[pool] >= n + reserve,
+        "共享空间池不足或未知",
+      );
+    }
+  }
 }
-async function log(p, record, stage) {
-  const data = { ...record, stage, seq: ++record.seq };
-  await atomic(join(p, record.id + ".intent"), {
-    data,
-    checksum: digest(data),
-  });
-}
-async function resume(p, root, db) {
-  const id = db.migration.id;
-  ensure(/^[a-f0-9-]{36}$/.test(id), "迁移标识异常");
-  const path = join(p, id + ".intent");
-  await identity(path);
-  const { data: r, checksum } = JSON.parse(await fs.readFile(path));
-  ensure(
-    (await rootId(dirname(root))) === r.parentId &&
-      r.targetId === db.id &&
-      r.sourceId === db.migration.sourceId,
-    "目标绑定已变化",
-  );
-  ensure(
-    checksum === digest(r) &&
-      r.id === id &&
-      r.target === root &&
-      decision(digest(db) === r.N ? "N" : "other", r.stage) === "verify",
-    "提交意图不可信，禁止续写",
-  );
-  const snap = await inspect(r.snapshot),
-    final = await inspect(root, "library.json");
-  ensure(snap.evidence === r.S && final.evidence === r.T, "快照或新库被替换");
-  await log(p, r, "complete");
-  const next = new Library(root, db);
-  await bind(p, next, {
-    id,
-    N: r.N,
-    rev: db.rev,
-    snapshot: r.snapshot,
-    time: r.time,
-    bytes: r.operations
-      .slice(0, allFiles(db).length)
-      .reduce((n, f) => n + 512 * f.blocks, 0),
-  });
-  // 退役后不能让旧意图在登记丢失时再次充当授权。
-  await fs.rename(path, join(p, id + ".retired"));
-  await syncDir(p);
-  return next;
-}
-async function upgrade(source, parent, p, authorize = async () => false) {
+async function upgrade(source, parent, p) {
   await load(p);
-  await local(parent);
   await local(source);
+  await local(parent);
   await outsideLibraries(parent);
-  const parentId = await rootId(parent);
-  const { db, evidence } = await inspect(source);
+  ensure(!(await fs.readdir(parent)).length, "请选择独立空目标");
+  const { db } = await inspect(source);
   ensure(
     db.version === 1 && !parent.startsWith(source + sep) && source !== parent,
     "仅允许独立旧版备份",
   );
-  const id = randomUUID(),
-    snapshot = join(parent, "旧版快照-" + id),
-    stage = join(parent, ".stage-" + id),
-    target = join(parent, "拾页-" + id);
-  const plan = await capacity(parent, db);
-  const r = {
-    id,
-    source,
-    sourceId: db.id,
-    O: digest(db),
-    evidence,
-    snapshot,
-    target,
-    parentId,
-    seq: 0,
-    time: (await fs.stat(join(source, "backup.json"))).mtime.toISOString(),
-    plan,
-  };
-  let allow = false,
-    copied = 0;
-  const block = (await fs.statfs(parent)).bsize;
-  r.operations = [];
-  const checkSpace = () => capacity(parent, db, copied);
-  async function copy(dir, name, value) {
-    await fs.mkdir(dir, { mode: 0o700 });
-    const base = join(dir, "files");
-    await fs.mkdir(base, { mode: 0o700 });
-    for (const f of allFiles(db)) {
-      await checkSpace();
-      const from = join(source, "files", f.key, f.name),
-        to = join(base, f.key, f.name);
-      await fs.mkdir(dirname(to), { mode: 0o700 });
-      let method = "clonefile";
-      try {
-        await exec(tool, ["clone", from, to]);
-      } catch (e) {
-        ensure([18, 45, 102].includes(e.code), "克隆失败，已停止");
-        method = "copy-" + e.code;
-        allow ||= await authorize(
-          "此位置不支持强制克隆，改用完整复制？",
-          "每份至少 " + plan.F + " 字节",
-        );
-        ensure(allow, "未授权复制");
-        await checkSpace();
-        ensure((await stream(from, to)) === f.hash, "复制校验失败");
-      }
-      await fs.chmod(to, 0o600);
-      const h = await fs.open(to, "r");
-      try {
-        await h.sync();
-      } finally {
-        await h.close();
-      }
-      await syncDir(dirname(to));
-      const stat = await fs.stat(to);
-      if (method !== "clonefile") copied += Math.ceil(f.size / block) * block;
-      r.operations.push({
-        key: f.key,
-        method,
-        ino: stat.ino,
-        blocks: stat.blocks,
-      });
-    }
-    await checkSpace();
-    await syncDir(base);
-    await atomic(join(dir, name), envelope(value));
-    await syncDir(parent);
-    return (await inspect(dir, name)).evidence;
-  }
-  r.S = await copy(snapshot, "backup.json", db);
-  await fs.writeFile(
-    join(p, id + ".source"),
-    await fs.readFile(join(source, "backup.json")),
-    { flag: "wx", mode: 0o600, flush: true },
+  // 即使只读挂载也不能证明快照来源和目标排他。没有经验证的强制隔离后端时不得创建暂存或授权写入。
+  throw Error(
+    "无法证明静态备份来源及持续独占，已禁用旧版升级。请保留原库与备份。",
   );
-  const next = {
-    ...db,
-    id: randomUUID(),
-    version: 2,
-    mapping: mapping(db),
-    rev: db.rev + 1,
-    migration: { id, sourceId: db.id, rev: db.rev, checksum: r.O, rule: 1 },
-  };
-  r.N = digest(next);
-  r.targetId = next.id;
-  await log(p, r, "prepared");
-  r.T = await copy(stage, "library.json", next);
-  await log(p, r, "intent");
+}
+async function exportFile(source, target, expected) {
+  const parent = await fs.realpath(dirname(target));
+  await outsideLibraries(parent);
+  const out = join(parent, require("node:path").basename(target));
+  ensure(!(await exists(out)), "另存位置已存在，拒绝覆盖");
   ensure(
-    (await inspect(source)).evidence === evidence &&
-      (await inspect(snapshot)).evidence === r.S &&
-      (await inspect(stage, "library.json")).evidence === r.T &&
-      (await rootId(parent)) === parentId,
-    "发布前身份或内容变化",
+    (await stream(source, out)) === expected,
+    "导出时原件有变化，请核对副本",
   );
-  await checkSpace();
-  await exec(tool, ["publish", stage, target]);
-  await syncDir(parent);
-  return resume(p, target, next);
 }
 Object.assign(module.exports, {
   registered,
+  checkPools,
+  exportFile,
+  verified,
   bind,
   upgrade,
   inspect,
