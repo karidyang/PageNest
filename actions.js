@@ -1020,20 +1020,78 @@ async function confirmSplit(r) {
     saving = false;
   }
 }
+let lookupToken = 0,
+  lookupTimer;
 function lookup() {
-  const q = $("q").value.trim().toLowerCase();
-  const matches = listed("all").filter((r) =>
-    [
-      r.title,
-      r.text,
-      r.note,
-      r.src || "",
-      r.tags || "",
-      r.summary || "",
-      r.kind,
-      pathName(r.p, r.dir),
-      ...r.files.flatMap((f) => [f.name, f.original]),
-    ].some((t) => t.toLowerCase().includes(q)),
+  const input = $("q"),
+    token = ++lookupToken,
+    q = input.value.trim().toLowerCase();
+  clearTimeout(lookupTimer);
+  $("matches").setAttribute("aria-busy", "true");
+  renderMatches(q, new Map(), Boolean(q));
+  async function refresh() {
+    if (token !== lookupToken || input !== $("q")) return;
+    const result = await call("contentQuery", q);
+    if (token !== lookupToken || input !== $("q")) return;
+    const { hits, errors, done, total, failed } = result;
+    const state = $("indexState");
+    const files = new Map(
+      items
+        .filter((r) => !r.deleted)
+        .flatMap((r) => r.files.map((f) => [f.key, f.name])),
+    );
+    const expanded = state.querySelector("details")?.open;
+    state.innerHTML =
+      '<div class="row"><small class="grow">' +
+      (failed ? "全文索引不可用" : "本机全文索引 · " + done + "/" + total) +
+      (done < total ? " · 处理中…" : "") +
+      "</small>" +
+      btn("rebuildIndex", "重建索引", "indexAction") +
+      "</div>" +
+      (errors.length
+        ? "<details " +
+          (expanded ? "open" : "") +
+          "><summary>" +
+          errors.length +
+          ' 个附件未建立索引</summary><div class="issues">' +
+          errors
+            .map(
+              (e) =>
+                "<div>" +
+                esc(files.get(e.key) || "附件") +
+                " · " +
+                esc(e.error) +
+                "</div>",
+            )
+            .join("") +
+          "</div>" +
+          btn("retryIndex", "重试失败项", "indexAction") +
+          "</details>"
+        : "");
+    if (q) renderMatches(q, new Map(hits.map((hit) => [hit.key, hit])));
+    $("matches").setAttribute("aria-busy", "false");
+    if (done < total) lookupTimer = setTimeout(refresh, 450);
+  }
+  lookupTimer = setTimeout(refresh, q ? 90 : 0);
+}
+function highlight(h) {
+  return esc(h.before) + "<mark>" + esc(h.match) + "</mark>" + esc(h.after);
+}
+function renderMatches(q, hits, pending = false) {
+  const matches = listed("all").filter(
+    (r) =>
+      [
+        r.title,
+        r.text,
+        r.note,
+        r.src || "",
+        r.tags || "",
+        r.summary || "",
+        r.kind,
+        pathName(r.p, r.dir),
+        ...r.files.flatMap((f) => [f.name, f.original]),
+      ].some((t) => t.toLowerCase().includes(q)) ||
+      r.files.some((f) => hits.has(f.key)),
   );
   $("matches").innerHTML = matches.length
     ? '<div class="list">' +
@@ -1048,25 +1106,41 @@ function lookup() {
             row(r) +
             (q && field
               ? '<p class="small">' +
-                esc(field.slice(Math.max(0, pos - 18), pos + q.length + 32)) +
+                highlight({
+                  before: field.slice(Math.max(0, pos - 18), pos),
+                  match: field.slice(pos, pos + q.length),
+                  after: field.slice(pos + q.length, pos + q.length + 32),
+                }) +
                 "</p>"
               : "") +
             (q
               ? r.files
                   .map((f, j) =>
-                    [f.name, f.original].some((t) =>
-                      t.toLowerCase().includes(q),
-                    )
-                      ? btn(
-                          "hit:" + r.id + ":" + j,
-                          "匹配附件 · " +
-                            f.name +
-                            (f.original !== f.name
-                              ? "（原名 " + f.original + "）"
-                              : ""),
-                          "filematch",
-                        )
-                      : "",
+                    hits.has(f.key)
+                      ? '<button class="filematch contentHit" data-a="hit:' +
+                        r.id +
+                        ":" +
+                        j +
+                        '"><b>' +
+                        esc(f.name) +
+                        " · " +
+                        esc(hits.get(f.key).loc) +
+                        "</b><span>" +
+                        highlight(hits.get(f.key)) +
+                        "</span></button>"
+                      : [f.name, f.original].some((t) =>
+                            t.toLowerCase().includes(q),
+                          )
+                        ? btn(
+                            "hit:" + r.id + ":" + j,
+                            "匹配附件 · " +
+                              f.name +
+                              (f.original !== f.name
+                                ? "（原名 " + f.original + "）"
+                                : ""),
+                            "filematch",
+                          )
+                        : "",
                   )
                   .join("")
               : "")
@@ -1075,7 +1149,9 @@ function lookup() {
         .join("") +
       "</div>" +
       (matches.length > limit ? btn("more", "更多结果") : "")
-    : '<div class="empty">没有找到相关资料，请调整关键词</div>';
+    : pending
+      ? '<div class="empty">正在检索附件全文…</div>'
+      : '<div class="empty">没有找到相关资料，请调整关键词</div>';
 }
 let limit = 60;
 modelCall("view")

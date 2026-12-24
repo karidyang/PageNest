@@ -2105,6 +2105,17 @@ function freshFiles() {
   return draft.filter((f) => f.ticket);
 }
 function showDetail(id, attach = -1) {
+  const matched =
+    modal === "search"
+      ? $("matches").querySelector('.contentHit[data-a^="hit:' + id + ':"]')
+      : null;
+  if (attach < 0 && matched) attach = Number(matched.dataset.a.split(":")[2]);
+  const snippet =
+    modal === "search"
+      ? $("matches").querySelector(
+          '.contentHit[data-a="hit:' + id + ":" + attach + '"]',
+        )
+      : null;
   const r = get(id);
   working = r.id;
   selected = r.id;
@@ -2126,7 +2137,14 @@ function showDetail(id, attach = -1) {
     const el = document.querySelectorAll(".full details")[attach];
     if (el) {
       el.open = true;
-      el.scrollIntoView({ block: "nearest" });
+      if (snippet) {
+        const context = document.createElement("div");
+        context.className = "hitContext";
+        for (const node of snippet.children)
+          context.append(node.cloneNode(true));
+        el.querySelector("summary").after(context);
+      }
+      el.scrollIntoView({ block: "center" });
     }
   }
 }
@@ -2135,7 +2153,7 @@ function search() {
   openDialog(
     "search",
     "搜索全部资料",
-    '<input id="q" style="margin-top:14px" placeholder="搜索标题、正文、项目、附件或备注"><div class="results" id="matches"></div>',
+    '<input id="q" style="margin-top:14px" placeholder="搜索标题、正文、附件全文或备注" maxlength="256"><div id="indexState"></div><div class="results" id="matches"></div>',
   );
   $("q").oninput = lookup;
   lookup();
@@ -2157,6 +2175,12 @@ async function act(a) {
     case "analyze":
     case "adopt":
       return modelAction(cmd, x);
+    case "retryIndex":
+    case "rebuildIndex":
+      $("indexState").textContent = "正在准备索引…";
+      await call(cmd);
+      if (modal === "search") lookup();
+      break;
     case "hit":
       showDetail(x, Number(a.split(":")[2]));
       break;
@@ -2502,7 +2526,7 @@ document.addEventListener("keydown", (e) => {
     } else if (modal === "search" && e.target.id === "q") {
       // 打开详情时焦点会落到关闭键，不能让同一次回车再次触发按钮。
       e.preventDefault();
-      $("matches").querySelector('[data-a^="detail"]')?.click();
+      $("matches").querySelector('.contentHit,[data-a^="detail"]')?.click();
     }
   }
 });

@@ -29,7 +29,8 @@ const {
 } = require("./library");
 const { Providers, ModelError, validate } = require("./providers");
 const { detect } = require("./model-cli");
-let models, selectedCLI;
+const { ContentIndex } = require("./content");
+let models, selectedCLI, content;
 let lib,
   win,
   config,
@@ -514,6 +515,7 @@ ipcMain.handle("library", async (e, cmd, arg) => {
     e.sender === win.webContents && e.senderFrame === win.webContents.mainFrame,
     "窗口无效",
   );
+  if (cmd === "contentQuery") return { data: await content.query(arg) };
   const readOnly = ["preview", "describe", "release"].includes(cmd);
   if (busy && !readOnly) return { error: "请等待当前任务结束" };
   if (!readOnly) {
@@ -521,16 +523,29 @@ ipcMain.handle("library", async (e, cmd, arg) => {
     cancelled = false;
   }
   try {
+    if (cmd === "rebuildIndex" || cmd === "retryIndex") {
+      content.sync(lib, cmd === "rebuildIndex" ? "rebuild" : "retry");
+      return { data: true };
+    }
     return { data: await dispatch(cmd, arg) };
   } catch (error) {
     return { error: message(error) };
   } finally {
-    if (!readOnly) busy = false;
+    if (!readOnly) {
+      busy = false;
+      // 索引是派生数据，失败不能改变已提交的资料操作结果。
+      try {
+        content.sync(lib, cmd === "relink" ? "refresh" : undefined);
+      } catch {
+        content.close();
+      }
+    }
   }
 });
 if (!app.requestSingleInstanceLock()) app.quit();
 else
   app.whenReady().then(async () => {
+    content = new ContentIndex(app.getPath("userData"));
     config = join(app.getPath("userData"), "location.json");
     models = new Providers(
       join(app.getPath("userData"), "models.json"),

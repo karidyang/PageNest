@@ -11,7 +11,8 @@
     "large": "node tests/large.js",
     "perf": "node tests/performance.js",
     "review": "node tests/review.js",
-    "reference": "node tests/reference.js"
+    "reference": "node tests/reference.js",
+    "prestart": "node build-content.js"
   },
   "keywords": [],
   "author": "",
@@ -20,8 +21,11 @@
   "devDependencies": {
     "@electron/packager": "^18.4.4",
     "electron": "^45.8.2",
+    "esbuild": "^0.28.2",
     "playwright-core": "^1.66.1",
-    "prettier": "^3.10.3"
+    "prettier": "^3.10.3",
+    "saxes": "^6.0.0",
+    "yauzl": "^3.4.0"
   },
   "productName": "拾页",
   "private": true,

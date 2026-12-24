@@ -12,6 +12,8 @@ const zip = path.join(
 // 只打包运行文件，防止本地测试资料和构建缓存随应用分发。
 const include = [
   "main.js",
+  "content.js",
+  "index-worker.js",
   "providers.js",
   "model-cli.js",
   "cli-proxy.js",
@@ -34,6 +36,16 @@ const options = {
   overwrite: true,
   appBundleId: "local.shiye.desktop",
   prune: false,
+  afterCopy: [
+    (dir, version, platform, arch, done) => {
+      try {
+        require("./build-content")(dir, platform, arch);
+        done();
+      } catch (e) {
+        done(e);
+      }
+    },
+  ],
   ignore: (p) => !!p && !include.includes(p.replace(/^[/\\]/, "")),
 };
 if (fs.existsSync(zip)) {

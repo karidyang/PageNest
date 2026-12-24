@@ -2651,3 +2651,64 @@ summary::-webkit-details-marker {
 .form-merge .small + .small {
   margin-top: 7px;
 }
+#indexState {
+  margin: 8px 0;
+  font-size: 12px;
+  color: #596879;
+}
+#indexState summary {
+  cursor: pointer;
+  color: #895720;
+}
+.issues {
+  max-height: 95px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  margin: 6px 0;
+}
+.indexAction {
+  background: transparent;
+  color: #0067c0;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+.indexAction:hover,
+.contentHit:hover {
+  background: #e7f2fe;
+}
+#matches mark {
+  background: #ffe3a2;
+  color: #422c04;
+  border-radius: 3px;
+}
+#matches .contentHit {
+  display: grid;
+  gap: 4px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+#matches .contentHit span {
+  color: #354253;
+}
+#matches .contentHit {
+  justify-content: stretch;
+}
+.contentHit b {
+  max-width: 100%;
+}
+.hitContext {
+  display: grid;
+  gap: 4px;
+  padding: 10px 14px;
+  background: #f1f4fd;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.hitContext b {
+  color: var(--accent-text);
+}
+.hitContext mark {
+  background: #ffe3a2;
+}
