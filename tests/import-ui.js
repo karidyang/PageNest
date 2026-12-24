@@ -18,7 +18,8 @@ async function run(transfer, mode, count = 4) {
   const material = new Map(samples.slice(0, count)),
     paths = [];
   let app, w;
-  const errors = [];
+  const errors = [],
+    identities = new Map();
   const click = (a) =>
     w
       .locator('[data-a="' + a + '"]')
@@ -84,6 +85,10 @@ async function run(transfer, mode, count = 4) {
       assert.deepEqual([r.p, r.dir], [0, 1]);
       for (const f of r.files) {
         assert.deepEqual(await fs.readdir(base + "/files/" + f.key), [f.name]);
+        const stat = await fs.stat(await lib.file(f), { bigint: true });
+        const identity = [stat.dev, stat.ino, stat.mtimeNs];
+        if (!identities.has(f.key)) identities.set(f.key, identity);
+        assert.deepEqual(identity, identities.get(f.key));
         assert.equal(
           await fs.readFile(await lib.verify(f), "utf8"),
           material.get(f.name),
@@ -200,6 +205,13 @@ async function run(transfer, mode, count = 4) {
         await w.waitForSelector("#files .attach:nth-child(4)");
       }
       await active("mode:combo");
+      await w.fill("#title", "四份出行资料");
+      await w.fill("#text", "保留正文");
+      await w.fill("#note", "周三再核对");
+      await w.fill("#src", "临时样本");
+      await w.locator("#metadata summary").click();
+      await w.fill("#tags", "旅行、阅读");
+      await w.fill("#summary", "四份文件汇总");
     }
     await active("transfer:" + transfer);
     const total = mode === "combo" ? 1 : count;
@@ -216,13 +228,17 @@ async function run(transfer, mode, count = 4) {
     for (const name of material.keys())
       assert.ok((await w.innerText(".form-done")).includes(name));
     await shot("02-saved");
-    const rows = await inspect(total);
+    let rows = await inspect(total);
     await click("close");
     if (mode === "combo") {
       await app.close();
       await launch();
       await verifyUI(await inspect(1));
       await click("detail:1");
+      await w.locator('.full [data-a="fav:1"]').click();
+      await w.waitForSelector(".full .star.on");
+      rows = await inspect(1);
+      assert.ok(rows[0].fav);
       await shot("03-before");
       await click("split:1");
       await shot("04-preview");
@@ -236,6 +252,29 @@ async function run(transfer, mode, count = 4) {
         (await inspect(4)).flatMap((r) => r.files),
         rows[0].files,
       );
+      const immediate = w.getByRole("button", {
+        name: "撤销拆分",
+        exact: true,
+      });
+      if (transfer === "move") {
+        // 在窗口收到第一条响应前连续触发两次，不能恢复出第二组资料。
+        await immediate.evaluate((button) => {
+          button.click();
+          button.click();
+        });
+      } else await immediate.click();
+      await w.waitForSelector(".form-detail .attdetail:nth-of-type(4)");
+      assert.deepEqual(await inspect(1), rows);
+      await shot("06-immediate");
+      await click("close");
+      await app.close();
+      await launch();
+      assert.deepEqual(await inspect(1), rows);
+      await verifyUI(rows);
+      await click("detail:1");
+      await click("split:1");
+      await click("splitConfirm:1");
+      await w.waitForSelector(".form-done");
       await click("close");
     }
     await app.close();
@@ -244,6 +283,71 @@ async function run(transfer, mode, count = 4) {
     await w.waitForSelector("[data-id]");
     await shot("06-restart");
     await verifyUI(final);
+    if (mode === "combo") {
+      const undo = () =>
+        w.getByRole("button", { name: "撤销拆分", exact: true }).click();
+      for (const row of final) {
+        await click("detail:" + row.id);
+        await w
+          .getByRole("button", { name: "撤销拆分", exact: true })
+          .waitFor();
+        if (row === final.at(-1)) break;
+        await click("close");
+      }
+      await shot("07-detail");
+      await undo();
+      await w.waitForSelector(".form-detail .attdetail:nth-of-type(4)");
+      assert.deepEqual(await inspect(1), rows);
+      await shot("08-restored");
+      await click("close");
+      await app.close();
+      await launch();
+      assert.deepEqual(await inspect(1), rows);
+      await w.waitForSelector("[data-id]");
+      assert.equal(await w.locator("#body [data-id]").count(), 1);
+      await shot("09-restarted");
+      await verifyUI(rows);
+      if (transfer === "copy") {
+        await click("detail:1");
+        await click("split:1");
+        await click("splitConfirm:1");
+        await w.waitForSelector(".form-done");
+        await click("close");
+        await click("add");
+        await w.setInputFiles("#upload", paths);
+        await click("mode:combo");
+        await click("save");
+        await w.waitForSelector(".form-done");
+        const second = (await Library.open(base)).db.items[0].id;
+        await click("close");
+        await click("detail:" + second);
+        await click("split:" + second);
+        await click("splitConfirm:" + second);
+        await w.waitForSelector(".form-done");
+        assert.equal((await Library.open(base)).db.items.length, 8);
+        await undo();
+        await w.waitForSelector(".form-detail .attdetail:nth-of-type(4)");
+        assert.equal((await Library.open(base)).db.items.length, 5);
+        await click("close");
+        await click("detail:1");
+        await click("edit:1");
+        await w.fill("#note", "拆分后编辑");
+        await click("save");
+        await w.waitForSelector("#saveBtn", { state: "detached" });
+        await click("detail:1");
+        await undo();
+        await w.waitForSelector(".split-error");
+        await shot("10-conflict");
+        const unchanged = (await Library.open(base)).db.items;
+        assert.equal(unchanged.length, 5);
+        assert.equal(unchanged.find((r) => r.id === 1).note, "拆分后编辑");
+        assert.equal(unchanged.find((r) => r.id === second).files.length, 4);
+      }
+      console.log(
+        prefix,
+        "立即撤销、再次拆分、任一详情入口、重启撤销及还原后重启逐项通过",
+      );
+    }
     if (mode === "single" && transfer === "copy") {
       // 两个同名来源只让第二份写入失败，重试不能重复登记第一份。
       const twins = [root + "/甲/同名.txt", root + "/乙/同名.txt"];
@@ -302,9 +406,7 @@ async function run(transfer, mode, count = 4) {
     console.log(
       prefix,
       "通过",
-      total,
-      "→",
-      count,
+      mode === "combo" ? "1 → 4 → 1" : count,
       "条，逐一检索、预览、系统交接路径、另存与原文一致",
     );
   } finally {

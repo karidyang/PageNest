@@ -297,3 +297,123 @@ test("待处理移动、回收中或缺失附件拒绝拆分", async (t) => {
   await assert.rejects(lib.split(1, lib.db.rev));
   assert.equal(lib.db.items.length, 1);
 });
+
+async function splitFixture(t) {
+  const setup = await fixture(t);
+  const { source, save, lib } = setup;
+  const files = await Promise.all(
+    ["甲", "乙", "丙", "丁", "旧"].map((n) => source(n + "/资料.txt", n)),
+  );
+  await save(files, {
+    title: "旅行清单",
+    tags: "出行",
+    summary: "行程",
+    transfer: "copy",
+  });
+  await save(lib.db.items[0].files.slice(0, 4), { id: 1, title: "旅行清单" });
+  await lib.commit((db) => {
+    db.items[0].fav = true;
+  });
+  const original = structuredClone(lib.db.items[0]);
+  const ids = await lib.split(1, lib.db.rev);
+  return { ...setup, original, ids, token: lib.db.splitHistory?.[0]?.token };
+}
+test("撤销拆分精确恢复组合与移除历史，重启、备份恢复、再次拆分和过期点击", async (t) => {
+  const { root, lib, restart, original, ids, token } = await splitFixture(t);
+  assert.ok(token);
+  const backup = join(root, "备份");
+  await lib.backup(backup);
+  const restored = await Library.restore(backup, join(root, "还原"));
+  const next = await restart();
+  for (const db of [next, restored]) {
+    await db.undoSplit(token);
+    assert.deepEqual(db.db.items, [original]);
+    assert.equal(db.db.splitHistory.length, 0);
+    assert.equal(db.db.seq, Math.max(...ids));
+    await assert.rejects(db.undoSplit(token), /失效/);
+    const second = await db.split(1, db.db.rev);
+    assert.ok(second[1] > ids.at(-1));
+    await assert.rejects(db.undoSplit(token), /失效/);
+    await db.undoSplit(db.db.splitHistory[0].token);
+    assert.deepEqual((await Library.open(db.root)).db.items, [original]);
+  }
+});
+test("不同拆分组独立，冲突组不能覆盖后续改动", async (t) => {
+  const { lib, save, source, ids, token } = await splitFixture(t);
+  await save([await source("a"), await source("b")], { title: "第二组" });
+  const second = structuredClone(lib.db.items[0]);
+  await lib.split(second.id, lib.db.rev);
+  const other = lib.db.splitHistory.find((g) => g.token !== token);
+  await lib.commit((db) => {
+    db.items.find((r) => r.id === ids[2]).note = "后来修改";
+  });
+  await lib.undoSplit(other.token);
+  assert.deepEqual(lib.db.items[0], second);
+  await assert.rejects(lib.undoSplit(token), /编辑|修改/);
+  assert.equal(lib.db.items.find((r) => r.id === ids[2]).note, "后来修改");
+});
+for (const [name, edit, why] of [
+  ["收藏", (r) => (r.fav = false), /收藏/],
+  ["移动", (r) => r.moveRev++, /移动/],
+  ["回收", (r) => (r.deleted = 1), /回收/],
+  ["附件变化", (r) => r.removed.push(r.files.pop()), /附件/],
+  ["永久删除", (_, db) => db.items.splice(1, 1), /删除/],
+  ["标签", (r) => (r.tags = "新标签"), /编辑|修改/],
+]) {
+  test("撤销拆分拒绝覆盖" + name, async (t) => {
+    const { lib, token, restart } = await splitFixture(t);
+    await lib.commit((db) => edit(db.items[1], db));
+    const before = structuredClone(lib.db);
+    await assert.rejects(lib.undoSplit(token), why);
+    assert.deepEqual((await restart()).db, before);
+    if (name === "永久删除")
+      assert.equal(lib.db.splitHistory[0].original, undefined);
+  });
+}
+test("撤销拆分遇到附件损坏、写入失败或旧版无快照均保留拆分结果", async (t) => {
+  const { lib, token, restart } = await splitFixture(t);
+  const before = structuredClone(lib.db);
+  const path = await lib.file(lib.db.items[1].files[0]);
+  await fs.writeFile(path, "改");
+  await assert.rejects(lib.undoSplit(token), /附件/);
+  await fs.writeFile(path, "乙");
+  const rename = fs.rename;
+  t.mock.method(fs, "rename", async (p, q) => {
+    if (q.endsWith("library.json")) throw Error("注入失败");
+    return rename(p, q);
+  });
+  await assert.rejects(lib.undoSplit(token), /注入失败/);
+  t.mock.restoreAll();
+  assert.deepEqual((await restart()).db, before);
+  await lib.commit((db) => delete db.splitHistory);
+  const legacy = await restart();
+  await assert.rejects(legacy.undoSplit(token), /失效/);
+  assert.deepEqual(legacy.db.items, before.items);
+});
+
+test("撤销拆分可恢复原归档撤销项，不能复活被新批次替代的旧归档", async (t) => {
+  const { lib, save, source } = await fixture(t);
+  await lib.commit((db) => db.projects.push({ n: "出行", k: 0 }));
+  await save([await source("一"), await source("二")]);
+  await save();
+  const move = (id) => ({
+    id,
+    fp: -1,
+    fh: 0,
+    tp: 0,
+    th: 0,
+    rev: lib.db.items.find((r) => r.id === id).moveRev,
+  });
+  await lib.organize([move(1)]);
+  const first = structuredClone(lib.db.undo);
+  assert.equal(first.moves.length, 1);
+  await lib.split(1, lib.db.rev);
+  assert.equal(lib.db.undo, null);
+  await lib.undoSplit(lib.db.splitHistory[0].token);
+  assert.deepEqual(lib.db.undo, first);
+  await lib.split(1, lib.db.rev);
+  await lib.organize([move(2)]);
+  const second = structuredClone(lib.db.undo);
+  await lib.undoSplit(lib.db.splitHistory[0].token);
+  assert.deepEqual(lib.db.undo, second);
+});

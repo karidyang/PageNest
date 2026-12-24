@@ -228,6 +228,10 @@ async function dispatch(cmd, a) {
       const ids = await lib.split(a.id, a.rev);
       return { ids, db: lib.db };
     }
+    case "undoSplit": {
+      const id = await lib.undoSplit(a.token);
+      return { id, db: lib.db };
+    }
     case "organize":
     case "undo": {
       const undo = cmd === "undo";

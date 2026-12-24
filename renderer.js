@@ -1198,7 +1198,9 @@ function detail(r) {
     esc(new Date(r.created).toLocaleString()) +
     " · 来源 " +
     esc(r.src || "未知") +
-    '</small><p class="detailtext">' +
+    "</small>" +
+    splitUndoBar(r) +
+    '<p class="detailtext">' +
     esc(r.text) +
     "</p>" +
     (!r.deleted && r.files.length > 1
@@ -2122,6 +2124,9 @@ async function act(a) {
     case "transfer":
       transfer = x;
       updateMove();
+      break;
+    case "undoSplit":
+      await undoSplit(x);
       break;
     case "split":
       previewSplit(r);

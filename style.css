@@ -2557,3 +2557,22 @@ summary::-webkit-details-marker {
   line-height: 1.7;
   overflow-wrap: anywhere;
 }
+
+.split-undo {
+  margin: 14px 0;
+  padding: 12px;
+  background: var(--accent-soft);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+.split-undo .i {
+  color: var(--accent);
+}
+.split-undo small {
+  display: block;
+  margin-top: 3px;
+}
+.split-error {
+  margin-top: 10px;
+  color: var(--critical);
+}

@@ -775,13 +775,14 @@ async function save() {
     pending,
   );
 }
-function showSaved(rows, title, status, errors = []) {
+function showSaved(rows, title, status, errors = [], split = false) {
   openDialog(
     "done",
     title,
     '<div class="movebox">' +
       esc(status) +
       "</div>" +
+      (split ? splitUndoBar(rows[0]) : "") +
       (errors.length
         ? '<p class="detailtext">' + esc(errors.join("\n")) + "</p>"
         : "") +
@@ -808,6 +809,50 @@ function showSaved(rows, title, status, errors = []) {
       "</div>",
   );
 }
+function splitUndoBar(r) {
+  const group = settings.splitHistory?.find((g) => g.ids.includes(r.id));
+  if (!group) return "";
+  if (group.reason)
+    return '<p class="small">无法撤销拆分，' + esc(group.reason) + "。</p>";
+  return (
+    '<div class="split-undo"><div class="row">' +
+    i("undo") +
+    '<div class="grow"><b>原组合 · ' +
+    esc(group.original.title) +
+    "</b><small>撤销后将本组 " +
+    group.ids.length +
+    " 条恢复为 1 条</small></div>" +
+    btn("undoSplit:" + group.token, "撤销拆分") +
+    '</div><div role="alert" hidden></div></div>'
+  );
+}
+async function undoSplit(token) {
+  if (saving || !["detail", "done"].includes(modal)) return;
+  saving = true;
+  $("overlay").inert = true;
+  $("guard").innerHTML =
+    '<div class="cover"><section class="dialog">正在核对拆分资料与附件…</section></div>';
+  try {
+    const { id, db } = await call("undoSplit", { token });
+    sync(db);
+    const r = get(id);
+    selected = id;
+    go(r.p < 0 ? "inbox" : "p" + r.p, r.dir);
+    showDetail(id);
+    msg("已撤销拆分，恢复 1 条组合资料 · " + r.files.length + " 个附件");
+  } catch (e) {
+    const error = document.querySelector(".split-undo [role=alert]");
+    if (!error) throw e;
+    error.hidden = false;
+    error.className = "split-error";
+    error.textContent = "无法撤销拆分：" + e.message + "。请核对本组资料。";
+    error.scrollIntoView({ block: "nearest" });
+  } finally {
+    $("guard").innerHTML = "";
+    $("overlay").inert = false;
+    saving = false;
+  }
+}
 function previewSplit(r) {
   if ([...r.files, ...r.removed].some((f) => f.pending))
     return msg("请先核对待处理原件，已移除附件可先恢复再核对");
@@ -825,7 +870,7 @@ function previewSplit(r) {
       r.files.map((f) => "<li>" + esc(f.name) + "</li>").join("") +
       "</ol>" +
       "<p>每条保留正文、备注、来源、标签、摘要、收藏和创建时间。第一条沿用原标题并保留已移除附件的恢复入口，其余以文件名命名。</p>" +
-      '<p class="small">原组合由这些条目替代。仅调整库内关联，不复制文件，不动外部原件。拆分无法直接撤销。</p>' +
+      '<p class="small">原组合由这些条目替代。仅调整库内关联，不复制文件，不动外部原件。本组资料未变更时，可在完成页或任一条详情中撤销拆分。</p>' +
       '<div class="row actions"><div class="grow"></div>' +
       btn("backDetail:" + r.id, "取消") +
       btn(
@@ -851,6 +896,8 @@ async function confirmSplit(r) {
       ids.map((id) => get(id)),
       "拆分完成",
       "已拆分为 " + ids.length + " 条 · 每条 1 个附件 · 原文件未移动",
+      [],
+      true,
     );
   } finally {
     $("guard").innerHTML = "";

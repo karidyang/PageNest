@@ -179,6 +179,14 @@ const record = (db, id) => {
   ensure(r, "资料不存在");
   return r;
 };
+// 成员被永久删除或再次拆分时不能继续保留原内容，只给仍在库内的成员留下原因。
+function invalidateSplits(db, excluded, reason) {
+  db.splitHistory = db.splitHistory.flatMap((group) => {
+    const ids = group.ids.filter((id) => !excluded.has(id));
+    if (ids.length === group.ids.length) return [group];
+    return ids.length ? [{ token: group.token, ids, reason }] : [];
+  });
+}
 function validate(db) {
   ensure(
     db?.version === 1 &&
@@ -251,6 +259,40 @@ function validate(db) {
       "操作记录与资料冲突",
     );
     ids.add(f.key);
+  }
+  if (db.splitHistory !== undefined) {
+    ensure(Array.isArray(db.splitHistory), "拆分记录错误");
+    const tokens = new Set(),
+      members = new Set();
+    for (const g of db.splitHistory) {
+      ensure(
+        validId(g.token) &&
+          !tokens.has(g.token) &&
+          Array.isArray(g.ids) &&
+          g.ids.length > 0,
+        "拆分记录无效",
+      );
+      tokens.add(g.token);
+      for (const id of g.ids) {
+        ensure(
+          Number.isSafeInteger(id) && id > 0 && !members.has(id),
+          "拆分成员重复或无效",
+        );
+        members.add(id);
+      }
+      ensure(
+        g.reason
+          ? typeof g.reason === "string" && !g.original
+          : g.ids.length > 1 &&
+              g.original?.id === g.ids[0] &&
+              Array.isArray(g.original.files) &&
+              g.original.files.length === g.ids.length &&
+              Array.isArray(g.original.removed) &&
+              Array.isArray(g.digests) &&
+              g.digests.length === g.ids.length,
+        "拆分快照无效",
+      );
+    }
   }
   if (db.undo)
     ensure(
@@ -357,6 +399,13 @@ class Library {
     await this.check();
     const db = structuredClone(this.db);
     const result = edit(db);
+    if (db.splitHistory?.length && db.items.length < this.db.items.length) {
+      const live = new Set(db.items.map((r) => r.id));
+      const deleted = new Set(
+        db.splitHistory.flatMap((g) => g.ids).filter((id) => !live.has(id)),
+      );
+      if (deleted.size) invalidateSplits(db, deleted, "组内有资料已永久删除");
+    }
     db.rev++;
     await atomic(join(this.root, "library.json"), envelope(db));
     this.db = db;
@@ -843,13 +892,86 @@ class Library {
       db.items = db.items
         .slice(0, index)
         .concat(rows, db.items.slice(index + 1));
+      // 快照与拆分结果同时发布。深拷贝避免后续编辑附件时一起改写快照。
+      db.splitHistory ??= [];
+      invalidateSplits(db, new Set([id]), "组内有资料已再次拆分");
+      db.splitHistory.push({
+        token: uuid(),
+        original: structuredClone(old),
+        ids: rows.map((x) => x.id),
+        digests: rows.map((x) => hash(JSON.stringify(x))),
+      });
       // 原归档撤销不能只搬走拆分后的第一条。
       if (db.undo) {
+        const { batch, at, moves } = db.undo;
+        const index = moves.findIndex((m) => m.id === id);
+        if (index !== -1)
+          db.splitHistory.at(-1).archive = {
+            batch,
+            at,
+            index,
+            move: moves[index],
+          };
         db.undo.moves = db.undo.moves.filter((m) => m.id !== id);
         db.undo.count = db.undo.moves.length;
         if (!db.undo.count) db.undo = null;
       }
       return rows.map((x) => x.id);
+    });
+  }
+  async undoSplit(token) {
+    const group = this.db.splitHistory?.find((g) => g.token === token);
+    ensure(group, "撤销记录已失效，请重新打开资料");
+    ensure(!group.reason, group.reason);
+    const { original, ids, digests } = group,
+      rev = this.db.rev;
+    const members = new Map(this.db.items.map((r) => [r.id, r]));
+    checkDest(this.db, original.p, original.dir);
+    for (const [i, id] of ids.entries()) {
+      const row = members.get(id),
+        prefix = "第 " + (i + 1) + " 条资料";
+      ensure(row, prefix + "已删除");
+      ensure(!row.deleted, prefix + "已移入回收站");
+      ensure(
+        row.p === original.p &&
+          row.dir === original.dir &&
+          row.moveRev === (i ? 0 : (original.moveRev || 0) + 1),
+        prefix + "已移动或回收过",
+      );
+      ensure(row.fav === original.fav, prefix + "的收藏状态已变化");
+      ensure(
+        row.files.length === 1 &&
+          JSON.stringify(row.files[0]) === JSON.stringify(original.files[i]) &&
+          JSON.stringify(row.removed) ===
+            JSON.stringify(i ? [] : original.removed),
+        prefix + "的附件已变化",
+      );
+      // 对完整记录比对，避免遗漏标签、摘要及后续新增的可编辑字段。
+      ensure(hash(JSON.stringify(row)) === digests[i], prefix + "已被编辑");
+      for (const f of [...row.files, ...row.removed]) {
+        try {
+          await this.verify(f);
+        } catch {
+          throw Error("附件「" + f.name + "」缺失或无法通过校验，请先核对文件");
+        }
+      }
+    }
+    return this.commit((db) => {
+      ensure(db.rev === rev, "资料已变化，请重新核对");
+      const extra = new Set(ids.slice(1));
+      db.items = db.items
+        .filter((r) => !extra.has(r.id))
+        .map((r) => (r.id === original.id ? structuredClone(original) : r));
+      db.splitHistory = db.splitHistory.filter((g) => g.token !== token);
+      // 仍属于同一次归档时补回该条的撤销能力，不能替换后来的归档记录。
+      const a = group.archive;
+      if (a && (!db.undo || db.undo.batch === a.batch)) {
+        db.undo ??= { batch: a.batch, at: a.at, moves: [], count: 0 };
+        db.undo.moves.splice(a.index, 0, a.move);
+        db.undo.count = db.undo.moves.length;
+      }
+      // 不回退序号，防止旧窗口中的操作命中新建资料。
+      return original.id;
     });
   }
   async organize(moves, undo = false) {
@@ -860,6 +982,8 @@ class Library {
       try {
         await this.commit((db) => {
           const r = db.items.find((v) => v.id === m.id);
+          // 用户已经归档或撤销过一次后，即使当前列表为空也不能再复活旧批次。
+          for (const group of db.splitHistory || []) delete group.archive;
           // 每次撤销与记录删除同一事务落盘，磁盘错误时保留该项以供重试。
           if (undo) {
             ensure(
