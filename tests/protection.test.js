@@ -407,3 +407,18 @@ test("M05 导出拒绝其他库或备份内目录及已有对象", async (t) => 
     await assert.rejects(exportFile(input, p, ""));
   assert.equal(await fs.readFile(input, "utf8"), "内容");
 });
+test("C02 原生 JSON 同一位置字段乱序不影响块 ID", () => {
+  const { chunks } = require("../chunks");
+  const f = { key: "a", hash: "h", docId: 1, library: "b" };
+  const part = {
+    text: "同一原文",
+    loc: "第 1 页",
+    box: [0, 0, 1, 1],
+    page: 1,
+    source: "text",
+  };
+  assert.deepEqual(
+    chunks(f, [part], "p"),
+    chunks(f, [Object.fromEntries(Object.entries(part).reverse())], "p"),
+  );
+});

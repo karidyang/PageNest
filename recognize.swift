@@ -312,6 +312,7 @@ if url.pathExtension.lowercased() == "pdf" {
         }
     }
 } else {
+    var longEdge = false
     // ImageIO 可能在返回尺寸前拒绝超长边，先在固定预算内检查 PNG 头和 JPEG 帧头。
     if let handle = try? FileHandle(forReadingFrom: url) {
         defer { try? handle.close() }
@@ -323,6 +324,7 @@ if url.pathExtension.lowercased() == "pdf" {
             func dimensions(_ w: Int, _ h: Int) {
                 guard w > 0, h > 0 else { fail(2) }
                 if w > 60000000 / h { fail(8) }
+                longEdge = max(w,h) > 65535
             }
             if b.count >= 24, b.starts(with: [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82]) {
                 dimensions(value(16,4),value(20,4))
@@ -345,11 +347,11 @@ if url.pathExtension.lowercased() == "pdf" {
           let kind = CGImageSourceGetType(source) as String?, ["public.png", "public.jpeg"].contains(kind),
           let meta = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
           let w = meta[kCGImagePropertyPixelWidth] as? Double,
-          let h = meta[kCGImagePropertyPixelHeight] as? Double else { fail(2) }
+          let h = meta[kCGImagePropertyPixelHeight] as? Double else { fail(longEdge ? 9 : 2) }
     if w * h > 60000000 { fail(8) }
     let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
         kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 3200]
-    guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { fail(2) }
+    guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { fail(longEdge ? 9 : 2) }
     guard let observed = recognize(image) else { fail(5) }
     for line in observed { add("图片 · OCR", line.text, "ocr", nil, line.box) }
 }

@@ -7,7 +7,7 @@ const environment = hash([
   require("node:os").version(),
   process.versions.icu,
   "Vision-3-zh-Hans-en-US-accurate",
-  "CropBox-upright-3200-display-EXIF-glyphs-r5",
+  "CropBox-upright-3200-display-EXIF-glyphs-sorted-r6",
 ]);
 const normalize = (s) => s.normalize("NFC").toLowerCase().replace(/\s+/gu, " ");
 function matches(text, query) {
@@ -99,7 +99,12 @@ function merge(parts) {
 function chunks(f, parts, partition) {
   return parts.map(({ text, ...pos }, order) => {
     const meta = {
-      ...pos,
+      // Swift 编码器每次启动的字段次序可能不同，块身份只取位置语义。
+      ...Object.fromEntries(
+        Object.keys(pos)
+          .sort()
+          .map((key) => [key, pos[key]]),
+      ),
       order,
       docId: f.docId,
       fileId: f.note ? null : f.key,
