@@ -1307,7 +1307,7 @@ class Library {
 
     return { count: successes.length, errors };
   }
-  async backup(target, restore = false) {
+  async backup(target, restore = false, space) {
     if (!restore) await this.check();
     else for (const f of allFiles(this.db)) await this.verify(f);
     const root = await empty(target);
@@ -1321,9 +1321,11 @@ class Library {
     const manifest = join(root, restore ? "library.json" : "backup.json");
     const copy = new Library(root, db);
     const paths = [];
+    let copied = 0;
     await fs.mkdir(join(root, "files"));
     try {
       for (const f of allFiles(db)) {
+        await space?.verify(copied);
         delete f.pending;
         delete f.signature;
         const dest = await copy.file(f, true);
@@ -1332,6 +1334,10 @@ class Library {
           (await stream(await this.file(f), dest)) === f.hash,
           f.name + " 校验失败",
         );
+        if (space)
+          copied +=
+            Math.ceil(f.size / space.record.target.block) *
+            space.record.target.block;
         await copy.verify(f);
         await syncDir(dirname(dest));
       }
@@ -1340,6 +1346,7 @@ class Library {
         db.id = uuid();
         delete db.migration;
       }
+      await space?.verify(copied);
       if (!restore) await this.check();
       ensure(!(await exists(manifest)), "目标已有清单，拒绝覆盖");
       await atomic(manifest, envelope(db));
@@ -1361,12 +1368,12 @@ class Library {
     }
     return db.items.length;
   }
-  static async restore(source, target) {
+  static async restore(source, target, space) {
     const db = await read(source, "backup.json");
     ensure(db.version === 2, "旧版备份请独立升级");
     const lib = new Library(await fs.realpath(source), db);
 
-    await lib.backup(target, true);
+    await lib.backup(target, true, space);
     return Library.open(target);
   }
 }

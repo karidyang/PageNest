@@ -7,7 +7,7 @@ const environment = hash([
   require("node:os").version(),
   process.versions.icu,
   "Vision-3-zh-Hans-en-US-accurate",
-  "CropBox-upright-3200-display-EXIF-glyphs-r4",
+  "CropBox-upright-3200-display-EXIF-glyphs-r5",
 ]);
 const normalize = (s) => s.normalize("NFC").toLowerCase().replace(/\s+/gu, " ");
 function matches(text, query) {

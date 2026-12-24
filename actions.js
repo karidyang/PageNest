@@ -64,7 +64,7 @@ function ready(s) {
   closeDialog();
   accessToken = s.accessToken || accessToken;
   sync(s.db);
-  device.lib = { path: s.root, free: gb(s.free) };
+  device.lib = { path: s.root, free: gb(s.free), snapshotTime: s.snapshotTime };
   let last = {};
   try {
     last = JSON.parse(localStorage.getItem(settings.id) || "{}") || {};
@@ -298,6 +298,7 @@ async function extra(cmd, x) {
       await change("prefill");
       render();
       break;
+    case "rollbackCopy":
     case "backup": {
       const s = await call(cmd);
       if (s) msg(s);

@@ -178,7 +178,7 @@ func verticalText(_ image: CGImage) -> [String] {
     return lines
 }
 
-func recognize(_ image: CGImage) -> [Line] {
+func recognize(_ image: CGImage) -> [Line]? {
     let request = VNRecognizeTextRequest()
     request.revision = VNRecognizeTextRequestRevision3
     request.recognitionLevel = .accurate
@@ -194,7 +194,7 @@ func recognize(_ image: CGImage) -> [Line] {
         let handler = VNImageRequestHandler(cgImage: image)
         try handler.perform([request])
         try handler.perform([english])
-    } catch { fail(5) }
+    } catch { return nil }
     let observations = request.results ?? []
     // 行框可能包含页外留白，直接截断会伪造位置。仅在独立检测的字形范围完整且唯一时采用它。
     lazy var glyphs: [CGRect] = {
@@ -264,10 +264,13 @@ if url.pathExtension.lowercased() == "pdf" {
     for index in 0..<doc.pageCount {
         // 每页释放渲染缓存，避免扫描件随页数累积位图。
         autoreleasepool {
-            guard let page = doc.page(at: index) else { fail(2) }
+
             let loc = "第 \(index + 1) 页"
-            guard let ref = page.pageRef else { fail(2) }
+            // 空标记不入全文表，仅让调用方知道本页缺区，避免丢掉其他已核页。
+            func missing() { add(loc + " · 缺区", "", "ocr", index+1, nil, true) }
+            guard let page = doc.page(at: index), let ref = page.pageRef else { missing(); return }
             let crop = ref.getBoxRect(.cropBox)
+            guard crop.width > 0, crop.height > 0 else { missing(); return }
             let rotated = page.rotation % 180 != 0
             let size = rotated ? CGSize(width: crop.height, height: crop.width) : crop.size
             let transform = ref.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: size), rotate: 0, preserveAspectRatio: true)
@@ -287,16 +290,57 @@ if url.pathExtension.lowercased() == "pdf" {
             let scale = 3200 / max(crop.width, crop.height)
             guard scale.isFinite, size.width > 0, size.height > 0,
                   let bitmap = page.thumbnail(of: CGSize(width: crop.width * scale, height: crop.height * scale), for: .cropBox).cgImage(forProposedRect: nil, context: nil, hints: nil)
-            else { fail(2) }
+            else {
+                for line in electronic { add(loc, line.text, "text", index+1, line.box, true) }
+                missing()
+                return
+            }
             for line in electronic {
                 add(loc, line.text, "text", index+1, inkBox(line.box, image: bitmap, rotation: rotation), line.box == nil)
             }
-            for line in recognize(bitmap) {
+            guard let observed = recognize(bitmap) else { missing(); return }
+            var resources: CGPDFDictionaryRef?, objects: CGPDFDictionaryRef?
+            let embedded = ref.dictionary.map { CGPDFDictionaryGetDictionary($0, "Resources", &resources) } == true &&
+                resources.map { CGPDFDictionaryGetDictionary($0, "XObject", &objects) } == true &&
+                objects.map { CGPDFDictionaryGetCount($0) > 0 } == true
+            if (embedded || electronic.isEmpty) && observed.allSatisfy({ row in
+                electronic.contains(where: { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == row.text })
+            }) { missing() }
+            for line in observed {
                 add(loc + " · OCR", line.text, "ocr", index+1, rotatedBox(inkBox(line.box, image: bitmap, rotation: 0), rotation))
             }
         }
     }
 } else {
+    // ImageIO 可能在返回尺寸前拒绝超长边，先在固定预算内检查 PNG 头和 JPEG 帧头。
+    if let handle = try? FileHandle(forReadingFrom: url) {
+        defer { try? handle.close() }
+        if let data = try? handle.read(upToCount: 65536) {
+            let b = [UInt8](data)
+            func value(_ offset: Int, _ length: Int) -> Int {
+                b[offset..<(offset+length)].reduce(0) { $0*256+Int($1) }
+            }
+            func dimensions(_ w: Int, _ h: Int) {
+                guard w > 0, h > 0 else { fail(2) }
+                if w > 60000000 / h { fail(8) }
+            }
+            if b.count >= 24, b.starts(with: [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82]) {
+                dimensions(value(16,4),value(20,4))
+            } else if b.starts(with: [255,216]) {
+                var i = 2
+                while i+9 <= b.count && b[i] == 255 {
+                    if b[i+1] == 255 { i += 1; continue }
+                    let code = b[i+1], length = value(i+2,2)
+                    if length < 2 || code == 218 || code == 217 { break }
+                    if (192...207).contains(code) && ![196,200,204].contains(code) && length >= 8 {
+                        dimensions(value(i+7,2),value(i+5,2))
+                        break
+                    }
+                    i += 2+length
+                }
+            }
+        }
+    }
     guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
           let kind = CGImageSourceGetType(source) as String?, ["public.png", "public.jpeg"].contains(kind),
           let meta = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
@@ -306,6 +350,7 @@ if url.pathExtension.lowercased() == "pdf" {
     let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
         kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 3200]
     guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { fail(2) }
-    for line in recognize(image) { add("图片 · OCR", line.text, "ocr", nil, line.box) }
+    guard let observed = recognize(image) else { fail(5) }
+    for line in observed { add("图片 · OCR", line.text, "ocr", nil, line.box) }
 }
 FileHandle.standardOutput.write(try JSONEncoder().encode(parts))

@@ -98,6 +98,10 @@ async function state() {
     accessToken,
     db: lib.db,
     root: lib.root,
+    snapshotTime:
+      lib.db.migration?.rule === 3
+        ? (await protection.load(config)).roots[lib.db.id]?.retired?.time
+        : null,
     free: await free(lib.root),
     warnings: lib.warnings.splice(0),
   };
@@ -171,9 +175,25 @@ async function dispatch(cmd, a) {
       );
       const backup = await read(source, "backup.json");
       if (backup.version === 1) {
-        return protection.upgrade(await fs.realpath(source), dest, config);
+        const origin = await select(
+          "核对备份来源，选择对应的旧版原库（仅读取）",
+        );
+        if (!origin) return null;
+        const next = await protection.upgrade(
+          await fs.realpath(source),
+          dest,
+          config,
+          confirm,
+          await fs.realpath(origin),
+        );
+        await activate(next);
+        return state();
       }
-      const next = await Library.restore(source, dir);
+      const space =
+        process.platform === "darwin"
+          ? await require("./capacity").capacity(dest, config, backup, 1)
+          : undefined;
+      const next = await Library.restore(source, dir, space);
       if (
         !(await confirm(
           "已校验恢复 " + next.db.items.length + " 条资料，切换到恢复库？",
@@ -183,6 +203,24 @@ async function dispatch(cmd, a) {
         return null;
       await activate(next);
       return state();
+    }
+    case "rollbackCopy": {
+      const delta = await select("选择私有空目录保留新版全量备份和差异清单");
+      if (!delta) return;
+      const dest = await select("选择旧包将使用的另一个独立空目录");
+      if (!dest) return;
+      const summary = await require("./migration").rollbackCopy(
+        config,
+        lib,
+        await fs.realpath(delta),
+        await fs.realpath(dest),
+      );
+      await dialog.showMessageBox(win, {
+        message: "已核验新版备份及差异，请另用旧包和独立配置恢复",
+        detail: summary,
+        buttons: ["知道了"],
+      });
+      return;
     }
     case "backup": {
       const dir = await select("选择资料库外的空目录");

@@ -1659,7 +1659,13 @@ function settingsPage() {
     '<section class="setcard"><div class="row"><span class="symbol">' +
     i("trash") +
     '</span><div class="grow"><h3>回收站</h3><small>资料和附件一直保留，只有手动永久删除或清空后才会从磁盘移除。</small></div><button class="outline" data-a="go:trash">打开回收站</button></div></section>' +
-    '<section class="setcard"><h3>本地备份与恢复</h3><p class="small">包含项目、资料、附件、收藏和回收站。请选择库外空目录，建议使用其他磁盘。</p><div class="row"><button class="primary" data-a="backup">完整备份</button><button class="outline" data-a="recover">恢复备份</button><button class="outline" data-a="open">打开已有库</button></div></section></div>'
+    '<section class="setcard"><h3>本地备份与恢复</h3><p class="small">包含项目、资料、附件、收藏和回收站。请选择库外空目录，建议使用其他磁盘。</p><div class="row"><button class="primary" data-a="backup">完整备份</button><button class="outline" data-a="recover">恢复备份</button><button class="outline" data-a="open">打开已有库</button>' +
+    (device.lib?.snapshotTime
+      ? '<button class="outline" data-a="rollbackCopy">准备独立回退</button></div><p class="small">封存时间 ' +
+        esc(device.lib.snapshotTime) +
+        "，旧版不会带回后续修改。请先核对差异并保留新版备份。</p>"
+      : "</div>") +
+    "</section></div>"
   );
 }
 function mkdir() {

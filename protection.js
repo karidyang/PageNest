@@ -103,6 +103,12 @@ async function verified(file, f) {
   }
 }
 function histories(db) {
+  for (const group of db.splitHistory || [])
+    if (group.reason)
+      ensure(
+        ["组内有资料已永久删除", "组内有资料已再次拆分"].includes(group.reason),
+        "历史失效原因不可信",
+      );
   const rows = new Map(db.items.map((r) => [r.id, r]));
   for (const g of [
     ...(db.mergeHistory || []),
@@ -217,6 +223,12 @@ async function registered(p, root, confirm) {
     ensure(!(await exists(previous)), "原登记根已重新出现，请核对副本冲突");
   if (db.migration) {
     const id = db.migration.id;
+    if (
+      db.migration.rule === 3 &&
+      /^[a-f0-9-]{36}$/.test(id) &&
+      (await exists(join(p, id + ".intent")))
+    )
+      return require("./migration").resume(p, root, db);
     ensure(
       typeof id === "string" &&
         /^[a-f0-9-]{36}$/.test(id) &&
@@ -335,20 +347,25 @@ function checkPools(stages, volumes, pools) {
     }
   }
 }
-async function upgrade(source, parent, p) {
+async function upgrade(source, parent, p, authorize, witness) {
   await load(p);
   await local(source);
   await local(parent);
   await outsideLibraries(parent);
   ensure(!(await fs.readdir(parent)).length, "请选择独立空目标");
-  const { db } = await inspect(source);
+  const proof = await inspect(source),
+    { db } = proof;
   ensure(
     db.version === 1 && !parent.startsWith(source + sep) && source !== parent,
     "仅允许独立旧版备份",
   );
-  // 即使只读挂载也不能证明快照来源和目标排他。没有经验证的强制隔离后端时不得创建暂存或授权写入。
-  throw Error(
-    "无法证明静态备份来源及持续独占，已禁用旧版升级。请保留原库与备份。",
+  return require("./migration").migrate(
+    source,
+    parent,
+    p,
+    authorize,
+    witness,
+    proof,
   );
 }
 async function exportFile(source, target, expected) {
@@ -363,6 +380,7 @@ async function exportFile(source, target, expected) {
 }
 Object.assign(module.exports, {
   registered,
+  rootId,
   checkPools,
   exportFile,
   verified,

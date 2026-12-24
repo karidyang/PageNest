@@ -137,7 +137,9 @@ function reconcile(files, retry, reset, generation) {
     if (!active.has(key) || active.get(key).stamp !== r.stamp) remove(key);
     else if (
       reset ||
-      (retry && r.error && !/超过|不支持|不符|另存/.test(r.error))
+      (retry &&
+        r.error &&
+        !/超过|不支持|不符|另存|损坏|密码|禁止复制/.test(r.error))
     )
       refreshing.add(key);
   }
