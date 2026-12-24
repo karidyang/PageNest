@@ -2,7 +2,57 @@
 
 本机单用户桌面资料库。界面沿用 v6，首版功能以需求 0.4 为基础。本版支持附件正文解析、离线 OCR、全文检索，以及逐次授权的附件内容分类。默认离线，不需要账号，未配置遥测。可选模型由用户主动启用。首次启动请选择可写的本地空目录，已有资料库请单独打开。**默认复制到库并保留原件。主动选择并确认移动后，原路径不再保留已成功移入的文件。试用请使用可丢弃的测试副本。**
 
-## 01 第二次隔离试用（2026-12-25）
+## 01 第三次隔离试用（2026-12-25）
+
+**仅限隔离合成库，Gate-1 仍有未验项。** 三版可从两旧版的完整备份封存升级。下文二版和首包的操作说明只作历史记录。未进入 02，未使用正式留出集，未冻结性能阈值。
+
+交付目录为 `dist/phase1-r3-final/`，下表路径均相对此目录。Mac arm64 包 `拾页-01-r3-mac-arm64.zip` 的 SHA-256 为 `ec33395c9ebfbba919c9cda564cf413c565868ea432b890930bdb9f445cfa3c5`。运行时 `7044a182dbeb68b78e5bef6f99e1589fcf63dfbb`，测试 `a0ae8a4`。本机临时签名，未公证。见 `runtime.commit`、`build.log`、`archive.sha`、`modules.sha`、`verify.log`、`recheck.log`。压缩包校验、解压后及受验应用严格验签、模块比对通过。前两版归档保留。
+
+### 封存升级和独立恢复
+
+1. 在 ac6162a 或 5bfa434 用“完整备份”生成独立备份，退出旧版并保留未改动的原库。处理完未决冲突。新版“恢复备份”依次选含 backup.json 的备份目录、库外私有空目录、含 library.json 的对应旧版原库。目标须为本地启用所有权、本人所有的 0700 目录，支持 APFS 或 HFS+，忽略所有权的 DATA 不能直接作目标。
+2. 旧库与备份只读核对 ID、修订、全清单、历史和附件。受保护助手在新目录内建立 `snapshot-<id>`，校验身份和哈希，并对副本设置不可变标志。核对封存时间和来源后确认。只使用封存副本生成新库，晚到的旧版修改不会带入。这个时间代表本机封存时点，无法认证旧库与备份同时被伪造的情况。同卷 APFS 尝试强制克隆，跨卷或不支持时须另行授权完整复制。空间不足或信息不明即停止。
+3. 保留整个目标和原配置。持锁助手通过目录句柄和排他重命名发布 `Shiye-<id>/library`，登记退役后才解除新版副本保护。若中断，未发布时保留现场并另选空目录重新操作。已发布时用相同配置“打开已有库”选择上述 library，重新取得保护且日志、意图、快照和新值一致才补登记。证据不全或冲突时停止，禁止原地升级和失锁自动回滚。不要自行解锁、移动或删除快照。
+4. 要回到旧版，在设置选“准备独立回退”，先选保存 `v2-backup` 及 `changes.json` 的私有空目录，再选另一个供旧版恢复的私有空目录。核对差异及空间后退出新版，在独立空 HOME 和 userData 启动对应旧包，从“恢复备份”选提示的 snapshot 目录和第二个空目录。旧版创建新 ID，不合并新增、修改和删除，须保留新版备份。旧包严格验签失败见 `../phase1-r2-final/*-sign.log`，未重签，若系统拒绝启动请停止。
+
+### 三版实测边界
+
+| 项目 | 通过及证据 | 未验或限制 |
+|---|---|---|
+| M01 | `seal.log`、`migration.log`、`entry-A.log`、`entry-B.log`。二版拒绝新迁的对照见 `../phase1-r3/red.log`。两旧版现均实际升级，9 键历史、19→20→23、撤销、改名冲突及坏历史拒绝 | 历史组合用实包模块，未逐项经界面操作 |
+| M02 | `entry-*.jsonl` 记录实际分配块、卷、配额及容器准入。目标与配置按阶段合算，含副本完全分离和刷盘余量，逐件复查。`capacity-final.log`、`unit.log` 验模拟 ±1 块、共享池、配额、查询失败和准入后耗尽。初次 `capacity.log` 模拟缺设备标识，修正后通过 | 10/50 GiB、真实配额先耗尽、跨卷及 HFS+ 全流程由专项另验。旧包内无新版逐件保护 |
+| M03 | `fault-A.log`、`fault-B.log` 每版 15 例。复制、刷盘、意图、发布前后和退役前强杀或注入 ENOSPC。后三点每例两次独立应用冷启，每版 O 4 次、N 8 次。序号、回滚及活动日志冲突拒绝见 `migration.log` | 其余为包内模块复核。未穷举真实断电、部分解除保护时中断、强行撤销标志、任意第三摘要及真实失锁 |
+| M04 | `entry-*.log` 两旧包分别验证空 HOME、userData、实际路径及未自动开库。新版导出差异并两次重启，旧包从快照恢复，核对 ID 更新、资料一致 | 未验独立系统账户、Finder 默认配置、复杂增量全矩阵及快照清理 |
+| M05 | `fault-*.log` 验同内容换件、目标抢名、封存后改附件拒绝。`unit.log` 验导出隔离其他库和备份 | 未穷举旧写者并发及未决状态组合。不能对抗同一账户刻意解除系统保护 |
+| C01 | `rotation.json`、`native-limits.log`、`unit.log`。四角度、裁剪与跨栏，原 0.73 反例保留冲突，0.80 门槛不变。缺区页部分提示且保留第一页可靠块 | 未覆盖任意混合页局部整区漏读和每种渲染失败 |
+| C02 | `cache-replay.log` 三次实际 SQLite 重建指纹均为 `8ac253d44cc1601e29634ebd6a58ce92cbfa8135a4c71a27b4ed63ee8fa3474c`。修复前原生字段顺序导致三次不同，见 `../phase1-r3/replay.log`、`order-red.log` | 未遍历每种解析器或系统修订变更 |
+| C03 | `native-limits.log` 中 59999999 像素通过尺寸检查但系统拒绝单行长边，60000000 空白图无文字，60000001 从误报损坏改为超限，60008000 同样超限。`cache-replay.log` 仅重试缺区，永久失败不循环。另见 `limits.log`、`deadlines.log` | 未补原生正文 4000000 字节全边界、真实宏与外链 |
+| C04 | `cache-replay.log` 单件删除提交后强杀，两次重开核查残留，查询、验证、摘录和准备发送的旧载荷均拒绝。`cache-faults.log` 整库清空中断后续清，核对原件及备份 | 未穷举首次权限、跨账户归属、详情显示与写入各时序，未做完整网络监测或真实推理 |
+| C05 | `new.log`、`ac6162a.log`、`5bfa434.log`、`qa/`、`summary.log`。新库和两旧版实窗造库后经本版恢复，各首建、热启、两次冷建和中断恢复，共 15 轮均过 38+2 及 4 反例。逐轮 20 件哈希一致，只有 10–14 五件预期失败，旧缓存指纹保持。首包第六件缺明细，无法追认原因 | 仅重定向环境 HOME 和 userData，系统 home 不一致已记录。强设 CFFIXED_USER_HOME 曾导致 Vision 阻塞，纯文本 M03/M04 另验实际路径。并发耗时不作校准 |
+
+`unit.log` 为 101/101。`checks` 保留首次容量模拟失败和修复后结果，`results` 为三路退出码。另有 e2e、review、ai-panel、stall、import-ui、models-ui 回归通过。
+
+### 容量组复跑
+
+以下命令在 code 目录的独立子 shell 中运行，使用 Node 24.12.0 和已验包。仅使用隔离夹具。先设置 `lab` 为启用所有权且有硬限额的私有测试卷内 0700 工作目录，`origin`、`backup` 为同版合成原库及完整备份的绝对路径，`dest`、`delta`、`restore` 为三个互不包含的全新私有空目录。每轮更换目录。不要执行归档内会覆盖旧日志的 entries 脚本。
+
+```bash
+set -eu
+export PATH="$HOME/.nvm/versions/node/v24.12.0/bin:$PATH"
+source dist/phase1-r3-final/env
+export HOME="${lab:?}" SHIYE_ARCHIVE="$D/拾页-01-r3-mac-arm64.zip"
+shasum -a 256 -c "$D/archive.sha" "$D/modules.sha"
+cd "$HOME"
+node "$REPO/tests/migration-entry.js" ac6162a "$A" "$origin" "$backup" "$dest" "$delta" "$restore"
+```
+
+另一版改用 `5bfa434 "$B"`。小夹具可先执行 `node "$REPO/tests/seal.js" "$A" "$B"`，按输出 root 取 old 与 backup。实窗驱动依次调用新版 recover、rollbackCopy、两次冷启和旧版 recover。拒绝将非零退出，保留现场。另用 `node "$REPO/tests/phase1-faults.js" "$A" "$B"` 做故障注入，`migration.js` 同参验历史，`capacity-faults.js "$A"` 仅模拟。三路实际点击用 tests/content-ui.js，参数为固定样本目录，环境见 c05，复跑须另设新的 SHIYE_SHOTS。
+
+按标准输出定位独立 .test-entry-* 下 events.jsonl 和 K.json。以 signed_build_sha256、operation_id、launch_id 关联包、操作及两次启动。preflight 含卷池、分阶段预算、准入或拒绝和授权，each_copy 为附件刷盘前，file_flush、directory_flush 为同步返回，log、intent 对应日志写入，before_publish、after_publish 对应助手请求和回执，before_retirement 为位置登记改名前（可多次），restart1、restart2 含 O/N 和快照摘要，restore 为旧版恢复入口，成功结果在标准输出。大于 32 件按 K.json 指纹取清册。未知字段留空，克隆结果按 operations 复核。事件不代表内核追踪或物理落盘证明。
+
+仅测试观察器支持 `SHIYE_TEST_PAUSE=before_publish,after_publish` 等逗号分隔阶段。出现 pause 为真时可调用专项 Capture.checkpoint 采集实际余量等，再于 120 秒内创建 `<events.jsonl绝对路径>.<sequenceId>.continue`。两次 restart 为外层记录不暂停。实测为默认无暂停流程，外部暂停联动及旧包内部复制、刷盘细节未验。无生产绕过开关。
+
+## 01 第二次隔离试用（历史记录，2026-12-25）
 
 **Gate-1 仍阻断，仅试用合成新库。** 运行时提交 `86b5b37e8b623778e00dc35ff7613102afa86af8`，回归脚本 `bae8861`。独立交付目录 `dist/phase1-r2-final/`（下表均相对该目录），包 `拾页-01-r2-mac-arm64.zip` 的 SHA-256 为 `0821bc336d8517f327dc9c4727f08cb879d34ddde606a461b6dcc7251bbef343`。arm64、本机临时签名，无公证。压缩前及解压后严格验签、归档完整性、包内模块比对通过。见 `runtime.commit`、`build.log`、`modules.sha`、`integrity.log`。首包 ZIP、177 件 signed-qa 证据、20 件固定样本及签发版指纹复核一致。
 
