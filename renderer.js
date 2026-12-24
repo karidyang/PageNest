@@ -191,6 +191,7 @@ const kinds = ["全部", "组合资料", "文件", "图片", "聊天", "笔记"]
     trash: "回收站",
     settings: "设置",
   };
+let picks = null;
 let page = "home",
   filter = "全部",
   mode = "grid",
@@ -1133,15 +1134,69 @@ const meta = (r) =>
           r.fav ? "取消收藏" : "收藏",
           "star " + (r.fav ? "on" : ""),
         );
+function selectionBar() {
+  return (
+    '<div class="selection-bar row"><div class="grow" aria-live="polite"><b>已选 ' +
+    picks.size +
+    " 条</b><small>按点选顺序合并</small></div>" +
+    btn("stopPicking", "取消选择") +
+    '<button class="primary" data-a="mergePreview" ' +
+    (picks.size < 2 ? "disabled" : "") +
+    ">合并资料</button></div>"
+  );
+}
+function togglePick(id) {
+  // 单次勾选只更新受影响的序号，避免重建长列表导致失焦和滚动跳动。
+  const button = $("body").querySelector('[data-a="chooseItem:' + id + '"]');
+  if (!button) return;
+  if (picks.delete(id)) {
+    let index = 0;
+    for (const key of picks.keys()) picks.set(key, ++index);
+    for (const badge of $("body").querySelectorAll(
+      '[aria-pressed="true"] .pick-number',
+    )) {
+      badge.textContent =
+        picks.get(+badge.closest("[data-id]").dataset.id) || "";
+    }
+  } else {
+    picks.set(id, picks.size + 1);
+    button.querySelector(".pick-number").textContent = picks.size;
+  }
+  button.setAttribute("aria-pressed", String(picks.has(id)));
+  const bar = $("body").querySelector(".selection-bar");
+  bar.querySelector("b").textContent = "已选 " + picks.size + " 条";
+  bar.querySelector('[data-a="mergePreview"]').disabled = picks.size < 2;
+}
+function pickAttributes(r, selectable) {
+  if (!selectable) return 'data-a="detail:' + r.id + '"';
+  return (
+    'data-a="chooseItem:' +
+    r.id +
+    '" aria-pressed="' +
+    picks.has(r.id) +
+    '" aria-label="选择 ' +
+    esc(r.title) +
+    '"'
+  );
+}
+function pickIndicator(r) {
+  const order = picks.get(r.id);
+  return (
+    '<span class="pick-number" aria-hidden="true">' + (order || "") + "</span>"
+  );
+}
 function tile(r) {
   return (
     '<div class="tile ' +
-    (selected === r.id ? "chosen" : "") +
+    (!picks && selected === r.id ? "chosen" : "") +
     '" data-id="' +
     r.id +
-    '" draggable="true"><button class="hit" data-a="detail:' +
-    r.id +
-    '">' +
+    '" draggable="' +
+    !picks +
+    '"><button class="hit" ' +
+    pickAttributes(r, picks) +
+    ">" +
+    (picks ? pickIndicator(r) : "") +
     preview(r) +
     '<div class="info"><div class="row">' +
     type(r) +
@@ -1150,28 +1205,29 @@ function tile(r) {
     "</span></div>" +
     meta(r) +
     "</div></button>" +
-    star(r) +
+    (picks ? "" : star(r)) +
     "</div>"
   );
 }
-function row(r) {
+function row(r, selectable = false) {
   return (
     '<div class="entry ' +
-    (selected === r.id ? "selected" : "") +
-    '" draggable="true" data-id="' +
+    (!selectable && selected === r.id ? "selected" : "") +
+    '" draggable="' +
+    !selectable +
+    '" data-id="' +
     r.id +
-    '"><button data-a="' +
-    "detail" +
-    ":" +
-    r.id +
-    '">' +
+    '"><button ' +
+    pickAttributes(r, selectable) +
+    ">" +
+    (selectable ? pickIndicator(r) : "") +
     type(r) +
     '<div class="grow"><div class="tr"><b>' +
     esc(r.title) +
     "</b></div>" +
     meta(r) +
     "</div></button>" +
-    star(r) +
+    (selectable ? "" : star(r)) +
     "</div>"
   );
 }
@@ -1200,6 +1256,7 @@ function detail(r) {
     esc(r.src || "未知") +
     "</small>" +
     splitUndoBar(r) +
+    mergeUndoBar(r) +
     '<p class="detailtext">' +
     esc(r.text) +
     "</p>" +
@@ -1329,7 +1386,7 @@ function projectCard(p, n) {
 function listView(rs) {
   return mode === "grid"
     ? '<div class="tiles">' + rs.map(tile).join("") + "</div>"
-    : '<div class="list">' + rs.map((r) => row(r)).join("") + "</div>";
+    : '<div class="list">' + rs.map((r) => row(r, picks)).join("") + "</div>";
 }
 
 function projectTop(p, rs) {
@@ -1645,6 +1702,10 @@ function render(reset = false) {
     local = listed().filter((r) => p < 0 || (r.dir || 0) === here);
   let rs = local.filter((r) => filter === "全部" || r.kind === filter);
   if (rev) rs.reverse();
+  if (picks) {
+    const visible = new Set(rs.map((r) => r.id));
+    if ([...picks.keys()].some((id) => !visible.has(id))) picks = null;
+  }
   let title = page === "home" ? "最近收集" : p >= 0 ? "当前目录" : "资料";
   let pageHead =
     '<div class="page-head"><h1 class="page-title">' +
@@ -1691,6 +1752,7 @@ function render(reset = false) {
     "</span></div>" +
     tabs +
     '<div class="tools-right">' +
+    (page !== "trash" && rs.length && !picks ? btn("multi", "多选") : "") +
     ic(
       "sort",
       "reverse",
@@ -1703,6 +1765,7 @@ function render(reset = false) {
     top +
     capture +
     bar +
+    (picks ? selectionBar() : "") +
     (rs.length
       ? listView(rs)
       : '<div class="empty">' +
@@ -1726,6 +1789,7 @@ function render(reset = false) {
 }
 
 function go(v, h = 0) {
+  picks = null;
   closeDialog();
   page = v;
   here = h || 0;
@@ -1735,6 +1799,10 @@ function go(v, h = 0) {
   render(true);
 }
 function openDialog(kind, title, html, wide = false) {
+  if (picks && kind !== "merge") {
+    picks = null;
+    render();
+  }
   modal = kind;
   $("toast").textContent = "";
   $("body").parentNode && ($("body").parentNode.inert = true);
@@ -2018,6 +2086,14 @@ function renameUI() {
 }
 function syncKind() {
   const t = $("text").value.trim();
+  if (
+    !draft.length &&
+    get(working)?.kind === "组合资料" &&
+    !get(working).files.length
+  ) {
+    $("kind").value = "组合资料";
+    return;
+  }
   if (get(working)?.fname && !draft.length) return;
   if ((draft.length && t) || draft.length > 1) $("kind").value = "组合资料";
   else if (draft.length === 1)
@@ -2239,7 +2315,29 @@ async function act(a) {
       filter = x;
       render(true);
       break;
+    case "multi":
+      picks = new Map();
+      render();
+      break;
+    case "stopPicking":
+      picks = null;
+      render();
+      break;
+    case "chooseItem":
+      if (!picks || modal || !r || r.deleted) return;
+      togglePick(r.id);
+      break;
+    case "mergePreview":
+      previewMerge();
+      break;
+    case "confirmMerge":
+      await runMerge();
+      break;
+    case "undoMerge":
+      await runMerge(x);
+      break;
     case "filter":
+      picks = null;
       filter = x;
       render(true);
       break;
@@ -2247,6 +2345,7 @@ async function act(a) {
     case "list":
       mode = cmd;
       render();
+      if (picks) break;
       document
         .querySelector('[data-id="' + selected + '"]')
         ?.scrollIntoView({ block: "nearest" });
@@ -2347,6 +2446,10 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (e.key === "Escape") {
+    if (!modal && picks) {
+      act("stopPicking");
+      return;
+    }
     if (purgeIds) {
       continueEdit();
       return;
@@ -2437,7 +2540,7 @@ function clearDrop() {
 }
 document.addEventListener("dragstart", (e) => {
   const card = e.target.closest("[data-id]");
-  if (card && !modal) {
+  if (card && !modal && !picks) {
     dragId = +card.dataset.id;
     e.dataTransfer.setData("text/plain", get(dragId).title);
     e.dataTransfer.effectAllowed = "move";

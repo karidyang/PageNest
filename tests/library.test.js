@@ -417,3 +417,190 @@ test("撤销拆分可恢复原归档撤销项，不能复活被新批次替代�
   await lib.undoSplit(lib.db.splitHistory[0].token);
   assert.deepEqual(lib.db.undo, second);
 });
+
+async function mergeFixture(t) {
+  const state = await fixture(t),
+    { lib, source, save } = state;
+  await lib.commit((db) => db.projects.push({ n: "项目", k: 0 }));
+  for (const [i, n] of ["甲", "乙", "丙", "丁"].entries()) {
+    const files = i === 1 ? [] : [await source(n + "/同名.txt", n)];
+    await save(files, {
+      transfer: "copy",
+      p: i === 2 ? 0 : -1,
+      title: n + "标题",
+      text: n + "正文",
+      src: n + "来源",
+      note: n + "备注",
+      tags: n + "标签",
+      summary: n + "摘要",
+    });
+  }
+  await lib.commit((db) => (db.items[1].fav = true));
+  const before = structuredClone(lib.db.items);
+  const merge = (ids = [1, 3, 2], props = {}) =>
+    lib.merge({ ids, title: "组合", p: 0, dir: 0, rev: lib.db.rev, ...props });
+  return { ...state, before, merge };
+}
+test("多选合并按选中顺序保留同名文件和混合内容，备份与重启可精确撤销", async (t) => {
+  const { lib, root, restart, merge, before } = await mergeFixture(t);
+  const id = await merge();
+  const next = await restart(),
+    [r, other] = next.db.items;
+  assert.equal(next.db.items.length, 2);
+  assert.deepEqual(other, before[0]);
+  assert.deepEqual(
+    [r.id, r.title, r.p, r.kind, r.fav],
+    [id, "组合", 0, "组合资料", true],
+  );
+  assert.deepEqual(r.files, [before[3].files[0], before[1].files[0]]);
+  for (const n of ["甲", "丙", "乙"]) {
+    for (const [field, suffix] of Object.entries({
+      text: "标题",
+      note: "备注",
+      src: "来源",
+      tags: "标签",
+      summary: "摘要",
+    }))
+      assert.ok(r[field].includes(n + suffix));
+    assert.ok(r.text.includes(n + "正文"));
+  }
+  assert.ok(
+    r.text.indexOf("甲标题") < r.text.indexOf("丙标题") &&
+      r.text.indexOf("丙标题") < r.text.indexOf("乙标题"),
+  );
+  for (const [i, f] of r.files.entries())
+    assert.equal(await fs.readFile(await next.verify(f), "utf8"), "甲丙"[i]);
+  const backup = join(root, "备份");
+  await next.backup(backup);
+  for (const db of [next, await Library.restore(backup, join(root, "还原"))]) {
+    const token = db.db.mergeHistory[0].token;
+    await db.undoMerge(token);
+    assert.deepEqual(db.db.items, before);
+    await assert.rejects(db.undoMerge(token), /失效/);
+  }
+});
+test("合并拒绝单项、重复、过期、回收、空标题、失效目录、缺失附件与原件待核对", async (t) => {
+  const { lib, merge, restart } = await mergeFixture(t);
+  await assert.rejects(merge([1]));
+  await assert.rejects(merge([1, 1]));
+  for (const p of [{ rev: -1 }, { title: " " }, { dir: 99 }])
+    await assert.rejects(merge([1, 2], p));
+  await lib.commit((db) => (db.items[3].deleted = 1));
+  await assert.rejects(merge(), /回收/);
+  await lib.commit((db) => {
+    db.items[3].deleted = false;
+    db.items[3].files[0].pending = { source: "未核对" };
+  });
+  await assert.rejects(merge(), /核对/);
+  await lib.commit((db) => delete db.items[3].files[0].pending);
+  await fs.unlink(await lib.file(lib.db.items[3].files[0]));
+  await assert.rejects(merge(), /附件/);
+  assert.deepEqual((await restart()).db, lib.db);
+});
+test("合并撤销与拆分撤销顺序独立，不得消耗不存在的成员", async (t) => {
+  const { lib, ids, token, original } = await splitFixture(t);
+  const merge = () =>
+    lib.merge({
+      ids: ids.slice(0, 2),
+      p: -1,
+      dir: 0,
+      title: "两条",
+      rev: lib.db.rev,
+    });
+  const id = await merge();
+  await assert.rejects(lib.undoSplit(token), /合并/);
+  const group = lib.db.mergeHistory[0];
+  await lib.split(id, lib.db.rev);
+  await assert.rejects(lib.undoMerge(group.token), /拆分/);
+  await lib.undoSplit(
+    lib.db.splitHistory.find((g) => g.original?.id === id).token,
+  );
+  await lib.undoMerge(group.token);
+  await lib.undoSplit(token);
+  assert.deepEqual(lib.db.items, [original]);
+});
+test("纯笔记合并、编辑后拒绝覆盖，清理时移除历史", async (t) => {
+  const { lib, save } = await fixture(t);
+  await save([], { text: "第一段" });
+  await save([], { text: "第二段" });
+  const id = await lib.merge({
+    ids: [2, 1],
+    p: -1,
+    dir: 0,
+    rev: lib.db.rev,
+    title: "笔记合集",
+  });
+  assert.equal(lib.db.items[0].kind, "组合资料");
+  const token = lib.db.mergeHistory[0].token;
+  await save([], { id, text: "编辑后的内容" });
+  assert.equal(lib.db.items[0].kind, "组合资料");
+  await assert.rejects(lib.undoMerge(token), /变化|修改|编辑/);
+  assert.equal(lib.db.items[0].text, "编辑后的内容");
+  await lib.commit((db) => (db.items = []));
+  assert.equal(lib.db.mergeHistory.length, 0);
+});
+test("合并及撤销清单替换失败保持原清单和附件", async (t) => {
+  const { lib, merge, restart } = await mergeFixture(t);
+  for (const undo of [false, true]) {
+    if (undo) await merge();
+    const before = structuredClone(lib.db),
+      rename = fs.rename;
+    t.mock.method(fs, "rename", async (p, q) => {
+      if (q.endsWith("library.json")) throw Error("模拟失败");
+      return rename(p, q);
+    });
+    await assert.rejects(
+      undo ? lib.undoMerge(lib.db.mergeHistory[0].token) : merge(),
+      /模拟失败/,
+    );
+    t.mock.restoreAll();
+    assert.deepEqual((await restart()).db, before);
+    for (const row of before.items)
+      for (const f of row.files) await lib.verify(f);
+  }
+});
+
+test("嵌套合并逐层撤销，恢复原拆分关系与已移除附件", async (t) => {
+  const { lib, ids, token, original, save } = await splitFixture(t);
+  await save([], { title: "其他资料" });
+  const before = structuredClone(lib.db.items);
+  const combine = (ids) =>
+    lib.merge({ ids, title: "合并", rev: lib.db.rev, p: -1, dir: 0 });
+  const id = await combine(ids);
+  const outer = await combine([id, before[0].id]);
+  const [a, b] = lib.db.mergeHistory;
+  await assert.rejects(lib.undoMerge(a.token), /合并/);
+  assert.equal(lib.db.items[0].id, outer);
+  await lib.undoMerge(b.token);
+  await lib.undoMerge(a.token);
+  assert.deepEqual(lib.db.items, before);
+  await lib.undoSplit(token);
+  assert.deepEqual(lib.db.items, [before[0], original]);
+});
+test("合并结果永久清理后保留未选资料并移除失效快照", async (t) => {
+  const { lib, ids, token } = await splitFixture(t);
+  const id = await lib.merge({
+    ids: ids.slice(1, 3),
+    title: "测试",
+    p: -1,
+    dir: 0,
+    rev: lib.db.rev,
+  });
+  await lib.commit((db) => (db.items = db.items.filter((r) => r.id !== id)));
+  assert.equal(lib.db.mergeHistory.length, 0);
+  assert.equal(lib.db.splitHistory[0].original, undefined);
+  assert.deepEqual(lib.db.splitHistory[0].ids, [ids[0], ids[3]]);
+  await assert.rejects(lib.undoSplit(token), /删除/);
+});
+test("合并核对途中发生写入时保留新版本，不能用过期选择覆盖", async (t) => {
+  const { lib, restart, merge } = await mergeFixture(t);
+  const verify = lib.verifyMergeFiles.bind(lib);
+  t.mock.method(lib, "verifyMergeFiles", async (rows) => {
+    await verify(rows);
+    await lib.commit((db) => (db.items[1].note = "新备注"));
+  });
+  await assert.rejects(merge(), /变化/);
+  const next = await restart();
+  assert.equal(next.db.items.length, 4);
+  assert.equal(next.db.items[1].note, "新备注");
+});

@@ -28,7 +28,7 @@ async function run(transfer, mode, count = 4) {
   const shot = async (name) => {
     if (!process.env.SHIYE_SHOTS) return;
     await w.evaluate(() =>
-      Promise.all(document.getAnimations().map((a) => a.finished)),
+      Promise.allSettled(document.getAnimations().map((a) => a.finished)),
     );
     await fs.mkdir(process.env.SHIYE_SHOTS, { recursive: true });
     await w.screenshot({
@@ -283,6 +283,66 @@ async function run(transfer, mode, count = 4) {
     await w.waitForSelector("[data-id]");
     await shot("06-restart");
     await verifyUI(final);
+    if (mode === "split") {
+      await click("multi");
+      await click("chooseItem:2");
+      assert.ok(await w.isDisabled('[data-a="mergePreview"]'));
+      await click("filter:文件");
+      assert.equal(await w.locator(".selection-bar").count(), 0);
+      await click("multi");
+      await click("chooseItem:2");
+      await click("chooseItem:4");
+      await click("chooseItem:1");
+      await click("chooseItem:4");
+      assert.equal(
+        await w.innerText('[data-a="chooseItem:1"] .pick-number'),
+        "2",
+      );
+      await shot("07-grid");
+      await click("list");
+      await click("chooseItem:4");
+      await click("chooseItem:3");
+      await shot("08-list");
+      await click("mergePreview");
+      await click("close");
+      assert.deepEqual(await inspect(4), final);
+      await click("mergePreview");
+      await w.fill("#mergeTitle", "春季出行合集");
+      await shot("09-preview");
+      await click("confirmMerge");
+      await w.waitForSelector(".merge-undo");
+      const [merged] = await inspect(1);
+      assert.equal(merged.title, "春季出行合集");
+      assert.deepEqual(
+        merged.files,
+        [2, 1, 4, 3].map((id) => final.find((r) => r.id === id).files[0]),
+      );
+      await shot("10-complete");
+      await click("close");
+      await app.close();
+      await launch();
+      assert.deepEqual(await inspect(1), [merged]);
+      assert.equal(await w.locator("#body [data-id]").count(), 1);
+      await shot("11-restart");
+      await verifyUI([merged]);
+      await click("detail:" + merged.id);
+      await click("split:" + merged.id);
+      await click("splitConfirm:" + merged.id);
+      await w.getByRole("button", { name: "撤销拆分", exact: true }).click();
+      await w.waitForSelector(".merge-undo");
+      assert.deepEqual(await inspect(1), [merged]);
+      await w.getByRole("button", { name: "撤销合并", exact: true }).click();
+      await w.waitForSelector(".form-detail", { state: "detached" });
+      assert.deepEqual(await inspect(4), final);
+      await shot("12-undone");
+      await app.close();
+      await launch();
+      assert.deepEqual(await inspect(4), final);
+      console.log(
+        prefix,
+        "多选合并 4→1、取消、重启检索取回、拆分撤销和无损撤销合并通过",
+      );
+    }
     if (mode === "combo") {
       const undo = () =>
         w.getByRole("button", { name: "撤销拆分", exact: true }).click();
@@ -400,6 +460,71 @@ async function run(transfer, mode, count = 4) {
           String(i),
         );
       }
+      await click("add");
+      await w.fill("#title", "手写笔记");
+      await w.fill("#text", "保留独立内容");
+      await w.fill("#note", "备注样本");
+      await click("save");
+      await w.waitForSelector('[data-id="4"]');
+      const photo = root + "/行程图.png";
+      const png = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+tmZkAAAAASUVORK5CYII=",
+        "base64",
+      );
+      await fs.writeFile(photo, png);
+      await click("add");
+      await w.setInputFiles("#upload", photo);
+      await w.waitForSelector(".movebox");
+      await click("save");
+      await w.waitForSelector(".form-done");
+      await click("close");
+      await click("multi");
+      for (const id of [4, 3, 5, 2]) await click("chooseItem:" + id);
+      await click("mergePreview");
+      await w.selectOption("#dest", "-1|0");
+      await app.evaluate(() => {
+        const fs = process.getBuiltinModule("fs/promises"),
+          rename = fs.rename;
+        fs.rename = async (p, q) => {
+          if (q.endsWith("library.json")) {
+            fs.rename = rename;
+            throw Error("测试写入失败");
+          }
+          return rename(p, q);
+        };
+      });
+      await click("confirmMerge");
+      await w.waitForSelector(".merge-error");
+      assert.equal((await Library.open(base)).db.items.length, 5);
+      await shot("13-failure");
+      await click("confirmMerge");
+      await w.waitForSelector(".merge-undo");
+      const mixed = await Library.open(base);
+      assert.equal(mixed.db.items.length, 2);
+      assert.deepEqual(mixed.db.items[1], final[0]);
+      const combo = mixed.db.items[0];
+      assert.equal(combo.p, -1);
+      assert.match(combo.text, /手写笔记.*保留独立内容/s);
+      assert.match(combo.note, /备注样本/);
+      assert.deepEqual([combo.files[0], combo.files[2]], saved);
+      assert.ok(
+        (await fs.readFile(await mixed.verify(combo.files[1]))).equals(png),
+      );
+      await w.locator(".attdetail summary").nth(1).click();
+      await w.waitForFunction(
+        () => document.querySelector(".full-image")?.naturalWidth === 1,
+      );
+      await w.locator(".attdetail summary").nth(1).click();
+      await shot("14-mixed");
+      await click("edit:" + combo.id);
+      await w.fill("#note", "合并后编辑");
+      await click("save");
+      await w.waitForSelector("#saveBtn", { state: "detached" });
+      await click("detail:" + combo.id);
+      await w.getByRole("button", { name: "撤销合并", exact: true }).click();
+      await w.waitForSelector(".merge-error");
+      assert.equal((await Library.open(base)).db.items[0].note, "合并后编辑");
+      await shot("15-conflict");
       console.log("同名取消、复制部分失败、仅重试失败项与重启通过");
     }
     assert.deepEqual(errors, []);

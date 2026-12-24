@@ -139,38 +139,50 @@ await lib.save({transfer:'move',title:'测试',text:'',note:'',src:'',p:-1,dir:0
   });
 }
 
-for (const undo of [false, true])
-  for (const published of [false, true]) {
-    test(
-      (undo ? "撤销" : "") +
-        "拆分清单替换" +
-        (published ? "后" : "前") +
-        "强制退出，重启只出现完整状态",
-      async (t) => {
-        const root = await fs.mkdtemp(path.resolve(".test-split-kill-"));
-        t.after(() => fs.rm(root, { recursive: true, force: true }));
-        const lib = await Library.create(path.join(root, "库"));
-        const files = ["甲", "乙", "丙", "丁"].map((name) => ({
-          name,
-          bytes: Buffer.from(name),
-          size: 3,
-        }));
-        await lib.save({
-          title: "旧组合",
-          text: "",
-          note: "",
-          src: "",
-          p: -1,
-          dir: 0,
-          files,
-        });
-        const before = structuredClone(lib.db.items);
-        if (undo) await lib.split(1, lib.db.rev);
-        const child = spawn(
-          process.execPath,
-          [
-            "-e",
-            `
+for (const merge of [false, true])
+  for (const undo of [false, true])
+    for (const published of [false, true]) {
+      test(
+        (undo ? "撤销" : "") +
+          (merge ? "合并清单替换" : "拆分清单替换") +
+          (published ? "后" : "前") +
+          "强制退出，重启只出现完整状态",
+        async (t) => {
+          const root = await fs.mkdtemp(path.resolve(".test-split-kill-"));
+          t.after(() => fs.rm(root, { recursive: true, force: true }));
+          const lib = await Library.create(path.join(root, "库"));
+          const files = ["甲", "乙", "丙", "丁"].map((name) => ({
+            name,
+            bytes: Buffer.from(name),
+            size: 3,
+          }));
+          for (const batch of merge ? files.map((f) => [f]) : [files])
+            await lib.save({
+              title: "原资料",
+              text: "",
+              note: "",
+              src: "",
+              p: -1,
+              dir: 0,
+              files: batch,
+            });
+          const before = structuredClone(lib.db.items);
+          if (undo) {
+            if (merge)
+              await lib.merge({
+                ids: [4, 3, 2, 1],
+                title: "组合",
+                p: -1,
+                dir: 0,
+                rev: lib.db.rev,
+              });
+            else await lib.split(1, lib.db.rev);
+          }
+          const child = spawn(
+            process.execPath,
+            [
+              "-e",
+              `
 const fs=require('node:fs/promises'),{Library}=require('./library')
 ;(async()=>{
 const lib=await Library.open(process.argv[1]),rename=fs.rename
@@ -179,35 +191,43 @@ fs.rename=async(p,q)=>{
  if(process.argv[2]==="true")await rename(p,q)
  process.kill(process.pid,'SIGKILL')
 }
-if(process.argv[3]==="true")await lib.undoSplit(lib.db.splitHistory[0].token)
+if(process.argv[4]==="true"){
+  if(process.argv[3]==="true")await lib.undoMerge(lib.db.mergeHistory[0].token)
+  else await lib.merge({ids:[4,3,2,1],title:"组合",p:-1,dir:0,rev:lib.db.rev})
+}else if(process.argv[3]==="true")await lib.undoSplit(lib.db.splitHistory[0].token)
 else await lib.split(1,lib.db.rev)
 })()
 `,
-            lib.root,
-            String(published),
-            String(undo),
-          ],
-          { stdio: "inherit" },
-        );
-        const [code, signal] = await new Promise((resolve) =>
-          child.on("exit", (...args) => resolve(args)),
-        );
-        assert.ok(
-          signal === "SIGKILL" || (process.platform === "win32" && code !== 0),
-        );
-        const next = await Library.open(lib.root);
-        assert.equal(next.db.items.length, published !== undo ? 4 : 1);
-        assert.equal(
-          next.db.splitHistory?.length || 0,
-          published !== undo ? 1 : 0,
-        );
-        if (published === undo) assert.deepEqual(next.db.items, before);
-        assert.deepEqual(
-          next.db.items.flatMap((r) => r.files),
-          before[0].files,
-        );
-        for (const f of next.db.items.flatMap((r) => r.files))
-          await next.verify(f);
-      },
-    );
-  }
+              lib.root,
+              String(published),
+              String(undo),
+              String(merge),
+            ],
+            { stdio: "inherit" },
+          );
+          const [code, signal] = await new Promise((resolve) =>
+            child.on("exit", (...args) => resolve(args)),
+          );
+          assert.ok(
+            signal === "SIGKILL" ||
+              (process.platform === "win32" && code !== 0),
+          );
+          const next = await Library.open(lib.root);
+          assert.equal(
+            next.db.items.length,
+            (published !== undo) !== merge ? 4 : 1,
+          );
+          assert.equal(
+            (merge ? next.db.mergeHistory : next.db.splitHistory)?.length || 0,
+            published !== undo ? 1 : 0,
+          );
+          if (published === undo) assert.deepEqual(next.db.items, before);
+          assert.deepEqual(
+            next.db.items.flatMap((r) => r.files),
+            before.flatMap((r) => r.files),
+          );
+          for (const f of next.db.items.flatMap((r) => r.files))
+            await next.verify(f);
+        },
+      );
+    }

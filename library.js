@@ -187,6 +187,85 @@ function invalidateSplits(db, excluded, reason) {
     return ids.length ? [{ token: group.token, ids, reason }] : [];
   });
 }
+// 合并暂时隐藏原条目。只有组合被永久清理时，才沿着合并关系释放不可再恢复的快照。
+function pruneHistories(db) {
+  const groups = db.mergeHistory || [],
+    invalid = new Set();
+  let live, changed;
+  do {
+    live = new Set(db.items.map((r) => r.id));
+    // 新组合可能包含旧组合，按创建时间倒序可一次找到所有仍可还原的成员。
+    for (let i = groups.length - 1; i >= 0; i--) {
+      const g = groups[i];
+      if (live.has(g.id) && !invalid.has(g.id))
+        for (const r of g.originals) live.add(r.id);
+    }
+    changed = false;
+    for (const g of db.splitHistory || []) {
+      if (
+        g.original &&
+        !invalid.has(g.original.id) &&
+        g.ids.some((id) => !live.has(id))
+      ) {
+        invalid.add(g.original.id);
+        changed = true;
+      }
+    }
+  } while (changed);
+  if (groups.length)
+    db.mergeHistory = groups.filter(
+      (g) => live.has(g.id) && !invalid.has(g.id),
+    );
+  const lost = new Set(
+    (db.splitHistory || []).flatMap((g) => g.ids).filter((id) => !live.has(id)),
+  );
+  if (lost.size) invalidateSplits(db, lost, "组内有资料已永久删除");
+}
+function composeRows(rows, id, title, p, dir) {
+  const part = (i) => "【" + (i + 1) + "】";
+  const field = (key) =>
+    rows
+      .map((r, i) => (r[key] ? part(i) + r[key] : ""))
+      .filter(Boolean)
+      .join(key === "summary" ? "\n" : " · ");
+  let offset = 0;
+  const text = rows
+    .map((r, i) => {
+      const start = offset + 1;
+      offset += r.files.length;
+      const range = r.files.length
+        ? " · 附件 " + start + (offset > start ? "–" + offset : "")
+        : "";
+      return (
+        part(i) +
+        r.title +
+        (r.fav ? " · 已收藏" : "") +
+        range +
+        (r.text ? "\n" + r.text : "")
+      );
+    })
+    .join("\n\n");
+  const now = Date.now();
+  return {
+    id,
+    title,
+    p,
+    dir,
+    kind: "组合资料",
+    text,
+    note: field("note"),
+    tags: field("tags"),
+    src: field("src"),
+    summary: field("summary"),
+    fav: rows.some((r) => r.fav),
+    created: now,
+    updated: now,
+    moveRev: 0,
+    deleted: false,
+    files: rows.flatMap((r) => r.files),
+    removed: rows.flatMap((r) => r.removed),
+  };
+}
 function validate(db) {
   ensure(
     db?.version === 1 &&
@@ -259,6 +338,42 @@ function validate(db) {
       "操作记录与资料冲突",
     );
     ids.add(f.key);
+  }
+  if (db.mergeHistory !== undefined) {
+    ensure(Array.isArray(db.mergeHistory), "合并记录错误");
+    const keys = new Set(),
+      hidden = new Set();
+    for (const g of db.mergeHistory) {
+      ensure(
+        validId(g.token) &&
+          !keys.has(g.token) &&
+          Number.isSafeInteger(g.id) &&
+          g.id <= db.seq &&
+          !keys.has(g.id) &&
+          Array.isArray(g.originals) &&
+          g.originals.length >= 2 &&
+          Array.isArray(g.anchors) &&
+          g.anchors.length === g.originals.length &&
+          typeof g.digest === "string",
+        "合并快照无效",
+      );
+      keys.add(g.token);
+      keys.add(g.id);
+      for (const r of g.originals) {
+        ensure(
+          Number.isSafeInteger(r.id) &&
+            r.id > 0 &&
+            r.id < g.id &&
+            !ids.has(r.id) &&
+            !hidden.has(r.id) &&
+            !r.deleted &&
+            Array.isArray(r.files) &&
+            Array.isArray(r.removed),
+          "合并成员重复或无效",
+        );
+        hidden.add(r.id);
+      }
+    }
   }
   if (db.splitHistory !== undefined) {
     ensure(Array.isArray(db.splitHistory), "拆分记录错误");
@@ -399,13 +514,11 @@ class Library {
     await this.check();
     const db = structuredClone(this.db);
     const result = edit(db);
-    if (db.splitHistory?.length && db.items.length < this.db.items.length) {
-      const live = new Set(db.items.map((r) => r.id));
-      const deleted = new Set(
-        db.splitHistory.flatMap((g) => g.ids).filter((id) => !live.has(id)),
-      );
-      if (deleted.size) invalidateSplits(db, deleted, "组内有资料已永久删除");
-    }
+    if (
+      (db.splitHistory?.length || db.mergeHistory?.length) &&
+      db.items.length < this.db.items.length
+    )
+      pruneHistories(db);
     db.rev++;
     await atomic(join(this.root, "library.json"), envelope(db));
     this.db = db;
@@ -759,7 +872,10 @@ class Library {
       dir,
       tags: input.tags ?? old?.tags ?? "",
       summary: input.summary ?? old?.summary ?? "",
-      kind: classify(prepared, text, kind),
+      kind:
+        old?.kind === "组合资料" && !old.files.length && !prepared.length
+          ? "组合资料"
+          : classify(prepared, text, kind),
       files: prepared,
       removed,
       created: old?.created || Date.now(),
@@ -862,6 +978,118 @@ class Library {
       await this.sweep().catch((e) => errors.push(e.message));
     return { id: r.id, errors };
   }
+  async verifyMergeFiles(rows) {
+    for (const f of allFiles({ items: rows })) {
+      ensure(!f.pending, "请先核对待处理原件，包括已移除的附件");
+      try {
+        await this.verify(f);
+      } catch {
+        throw Error("附件「" + f.name + "」缺失或内容已变化，请先核对");
+      }
+    }
+  }
+  async merge({ ids, title, p, dir, rev }) {
+    ensure(rev === this.db.rev, "资料已变化，请重新选择");
+    ensure(
+      Array.isArray(ids) && ids.length >= 2 && new Set(ids).size === ids.length,
+      "至少选择两条不同资料",
+    );
+    ensure(
+      typeof title === "string" && title.trim() && title.trim().length <= 100,
+      "请填写 1 到 100 字的组合标题",
+    );
+    checkDest(this.db, p, dir);
+    const byId = new Map(this.db.items.map((r) => [r.id, r]));
+    const rows = ids.map((id) => byId.get(id));
+    ensure(
+      rows.every((r) => r && !r.deleted),
+      "资料已回收或不存在，请重新选择",
+    );
+    await this.verifyMergeFiles(rows);
+    return this.commit((db) => {
+      ensure(db.rev === rev, "资料已变化，请重新选择");
+      const chosen = new Set(ids),
+        merged = composeRows(rows, ++db.seq, title.trim(), p, dir);
+      // 附件按点选顺序，撤销按原列表顺序。用下一条未选资料定位，避免后来新增的资料挤乱位置。
+      const originals = [],
+        anchors = [];
+      let next = null;
+      for (let i = db.items.length - 1; i >= 0; i--) {
+        const row = db.items[i];
+        if (chosen.has(row.id)) {
+          originals.push(row);
+          anchors.push(next);
+        } else next = row.id;
+      }
+      originals.reverse();
+      anchors.reverse();
+      const group = {
+        id: merged.id,
+        token: uuid(),
+        originals,
+        anchors,
+        digest: hash(JSON.stringify(merged)),
+      };
+      if (db.undo) {
+        const moves = db.undo.moves.filter((m) => chosen.has(m.id));
+        if (moves.length)
+          group.archive = { batch: db.undo.batch, at: db.undo.at, moves };
+        db.undo.moves = db.undo.moves.filter((m) => !chosen.has(m.id));
+        db.undo.count = db.undo.moves.length;
+        if (!db.undo.count) db.undo = null;
+      }
+      (db.mergeHistory ??= []).push(group);
+      db.items = [merged, ...db.items.filter((r) => !chosen.has(r.id))];
+      return merged.id;
+    });
+  }
+  async undoMerge(token) {
+    const group = this.db.mergeHistory?.find((g) => g.token === token),
+      rev = this.db.rev;
+    ensure(group, "撤销合并记录已失效");
+    const row = this.db.items.find((r) => r.id === group.id);
+    ensure(row && !row.deleted, "组合资料已回收或再次合并");
+    ensure(
+      !this.db.splitHistory?.some((g) => g.original?.id === row.id),
+      "请先撤销该组合的拆分",
+    );
+    ensure(
+      hash(JSON.stringify(row)) === group.digest,
+      "合并后的资料已变化，为保留修改无法撤销",
+    );
+    for (const r of group.originals) checkDest(this.db, r.p, r.dir);
+    const keys = (rows) =>
+      allFiles({ items: rows })
+        .map((f) => JSON.stringify(f))
+        .sort();
+    ensure(
+      JSON.stringify(keys([row])) === JSON.stringify(keys(group.originals)),
+      "附件关联已变化",
+    );
+    await this.verifyMergeFiles([row]);
+    return this.commit((db) => {
+      ensure(db.rev === rev, "资料已变化，请重新核对");
+      const remaining = db.items.filter((r) => r.id !== group.id);
+      const live = new Set(remaining.map((r) => r.id)),
+        before = new Map();
+      group.originals.forEach((r, i) => {
+        const target = live.has(group.anchors[i]) ? group.anchors[i] : null;
+        if (!before.has(target)) before.set(target, []);
+        before.get(target).push(r);
+      });
+      db.items = remaining
+        .flatMap((r) => [...(before.get(r.id) || []), r])
+        .concat(before.get(null) || []);
+      db.mergeHistory = db.mergeHistory.filter((g) => g.token !== token);
+      const a = group.archive;
+      if (a && (!db.undo || db.undo.batch === a.batch)) {
+        db.undo ??= { batch: a.batch, at: a.at, moves: [] };
+        db.undo.moves = db.undo.moves.concat(a.moves);
+        db.undo.count = db.undo.moves.length;
+      }
+      return group.originals.map((r) => r.id);
+    });
+  }
   async split(id, rev) {
     const r = record(this.db, id);
     ensure(
@@ -930,7 +1158,7 @@ class Library {
     for (const [i, id] of ids.entries()) {
       const row = members.get(id),
         prefix = "第 " + (i + 1) + " 条资料";
-      ensure(row, prefix + "已删除");
+      ensure(row, prefix + "已合并或删除，请先撤销对应合并");
       ensure(!row.deleted, prefix + "已移入回收站");
       ensure(
         row.p === original.p &&
@@ -984,6 +1212,7 @@ class Library {
           const r = db.items.find((v) => v.id === m.id);
           // 用户已经归档或撤销过一次后，即使当前列表为空也不能再复活旧批次。
           for (const group of db.splitHistory || []) delete group.archive;
+          for (const group of db.mergeHistory || []) delete group.archive;
           // 每次撤销与记录删除同一事务落盘，磁盘错误时保留该项以供重试。
           if (undo) {
             ensure(

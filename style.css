@@ -2576,3 +2576,78 @@ summary::-webkit-details-marker {
   margin-top: 10px;
   color: var(--critical);
 }
+
+.selection-bar {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  background: var(--accent-soft);
+  border: 1px solid var(--stroke);
+  border-radius: 8px;
+  flex-wrap: wrap;
+}
+.selection-bar small {
+  margin-left: 12px;
+}
+.pick-number {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  font-size: 13px;
+  font-weight: 600;
+  border: 1px solid var(--text-3);
+  border-radius: 50%;
+  background: white;
+}
+.tile .pick-number {
+  position: absolute;
+  z-index: 1;
+  top: 10px;
+  right: 10px;
+}
+[aria-pressed=true] .pick-number {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: white;
+}
+.tile:has(.hit[aria-pressed=true]),
+.entry:has(> button[aria-pressed=true]) {
+  box-shadow: inset 0 0 0 2px var(--accent);
+  background: var(--accent-soft);
+}
+.tile:has(.hit[aria-pressed=true]) {
+  box-shadow: var(--shadow-card);
+  outline: 2px solid var(--accent);
+}
+.merge-count {
+  margin-top: 10px;
+  color: var(--accent-text);
+}
+.merge-rows {
+  margin: 16px 0;
+  border: 1px solid var(--stroke);
+  border-radius: 6px;
+  max-height: 32vh;
+  overflow: auto;
+}
+.merge-rows details {
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+.merge-rows details + details {
+  border-top: 1px solid var(--stroke);
+}
+.merge-rows summary {
+  cursor: pointer;
+}
+.merge-rows summary span {
+  float: right;
+  color: var(--text-2);
+}
+.form-merge .small + .small {
+  margin-top: 7px;
+}

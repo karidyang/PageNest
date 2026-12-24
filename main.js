@@ -224,6 +224,14 @@ async function dispatch(cmd, a) {
       }
       return { result, errors, db: lib.db };
     }
+    case "merge": {
+      const id = await lib.merge(a);
+      return { id, db: lib.db };
+    }
+    case "undoMerge": {
+      const ids = await lib.undoMerge(a.token);
+      return { ids, db: lib.db };
+    }
     case "split": {
       const ids = await lib.split(a.id, a.rev);
       return { ids, db: lib.db };

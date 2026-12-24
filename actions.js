@@ -809,9 +809,124 @@ function showSaved(rows, title, status, errors = [], split = false) {
       "</div>",
   );
 }
+let mergeDraft = null;
+function previewMerge() {
+  if (!picks || picks.size < 2) return;
+  const visible = new Map(items.map((r) => [r.id, r]));
+  const rows = [...picks.keys()].map((id) => visible.get(id));
+  if (rows.some((r) => !r || r.deleted)) return msg("资料已变化，请重新选择");
+  mergeDraft = { ids: [...picks.keys()], rev: settings.rev };
+  const first = rows[0],
+    count = rows.reduce((n, r) => n + r.files.length, 0);
+  const sections = rows
+    .map(
+      (r, j) =>
+        "<details><summary><b>" +
+        (j + 1) +
+        " · " +
+        esc(r.title) +
+        "</b><span>" +
+        r.files.length +
+        " 个附件</span></summary>" +
+        "<small>" +
+        esc(pathName(r.p, r.dir)) +
+        (r.fav ? " · 已收藏" : "") +
+        '</small><p class="detailtext">' +
+        esc(
+          [r.text, ...r.files.map((f) => f.name)].filter(Boolean).join("\n"),
+        ) +
+        "</p></details>",
+    )
+    .join("");
+  openDialog(
+    "merge",
+    "合并资料",
+    '<p class="merge-count">' +
+      rows.length +
+      " 条资料 → 1 条组合资料 · 共 " +
+      count +
+      " 个附件</p>" +
+      '<label for="mergeTitle">组合标题</label><input id="mergeTitle" maxlength="100">' +
+      '<label for="dest">保存位置</label><select id="dest">' +
+      options(first.p, first.dir) +
+      "</select>" +
+      '<div class="merge-rows">' +
+      sections +
+      "</div>" +
+      '<p class="small">按上方顺序保留标题、正文和附件，备注、来源、标签与摘要按编号对应。任一条已收藏，组合也会收藏。</p>' +
+      '<p class="small">原条目将由组合替代，原件不动。组合未修改时可撤销合并，恢复各条及原目录。</p>' +
+      '<div role="alert" hidden></div>' +
+      footer("confirmMerge", "确认合并"),
+  );
+  $("mergeTitle").value = (first.title + " 等 " + rows.length + " 条资料")
+    .slice(0, 100)
+    .replace(/[\uD800-\uDBFF]$/, "");
+  $("mergeTitle").oninput = () =>
+    (document.querySelector('[data-a="confirmMerge"]').disabled =
+      !$("mergeTitle").value.trim());
+}
+function mergeUndoBar(r) {
+  if (r.deleted || settings.splitHistory?.some((g) => g.original?.id === r.id))
+    return "";
+  const g = settings.mergeHistory?.find((g) => g.id === r.id);
+  if (!g) return "";
+  return (
+    '<div class="split-undo merge-undo"><div class="row">' +
+    i("undo") +
+    '<div class="grow"><b>由 ' +
+    g.originals.length +
+    " 条资料合并</b><small>撤销后各条恢复到原目录，保留原始内容</small></div>" +
+    btn("undoMerge:" + g.token, "撤销合并") +
+    '</div><div role="alert" hidden></div></div>'
+  );
+}
+async function runMerge(token) {
+  if (saving || modal !== (token ? "detail" : "merge")) return;
+  const [p, dir] = token ? [] : destParts();
+  const input = token
+    ? { token }
+    : { ...mergeDraft, p, dir, title: $("mergeTitle").value.trim() };
+  saving = true;
+  $("overlay").inert = true;
+  $("guard").innerHTML =
+    '<div class="cover"><section class="dialog">正在核对资料与附件…</section></div>';
+  try {
+    const result = await call(token ? "undoMerge" : "merge", input);
+    sync(result.db);
+    selected = token ? result.ids[0] : result.id;
+    const row = get(selected);
+    go(row.p < 0 ? "inbox" : "p" + row.p, row.dir);
+    if (token)
+      showSaved(
+        result.ids.map(get),
+        "已撤销合并",
+        "已恢复 " + result.ids.length + " 条资料及原目录",
+      );
+    else {
+      showDetail(selected);
+      msg("已合并为 1 条组合资料 · " + row.files.length + " 个附件");
+    }
+  } catch (error) {
+    const alert = document.querySelector(
+      token ? ".merge-undo [role=alert]" : ".form-merge [role=alert]",
+    );
+    if (!alert) throw error;
+    alert.hidden = false;
+    alert.className = "liberr merge-error";
+    alert.textContent =
+      (token ? "无法撤销合并，" : "合并失败，") + error.message;
+    alert.scrollIntoView({ block: "nearest" });
+  } finally {
+    $("guard").innerHTML = "";
+    $("overlay").inert = false;
+    saving = false;
+  }
+}
 function splitUndoBar(r) {
   const group = settings.splitHistory?.find((g) => g.ids.includes(r.id));
   if (!group) return "";
+  if (group.ids.some((id) => !get(id)))
+    return '<p class="small">该组部分资料已合并，请先撤销对应的合并。</p>';
   if (group.reason)
     return '<p class="small">无法撤销拆分，' + esc(group.reason) + "。</p>";
   return (
@@ -870,7 +985,7 @@ function previewSplit(r) {
       r.files.map((f) => "<li>" + esc(f.name) + "</li>").join("") +
       "</ol>" +
       "<p>每条保留正文、备注、来源、标签、摘要、收藏和创建时间。第一条沿用原标题并保留已移除附件的恢复入口，其余以文件名命名。</p>" +
-      '<p class="small">原组合由这些条目替代。仅调整库内关联，不复制文件，不动外部原件。本组资料未变更时，可在完成页或任一条详情中撤销拆分。</p>' +
+      '<p class="small">原组合由这些条目替代。仅调整库内关联，不复制文件，不动外部原件。拆分按附件生成新条目，不会还原合并前的资料。本组未变更时可撤销拆分。</p>' +
       '<div class="row actions"><div class="grow"></div>' +
       btn("backDetail:" + r.id, "取消") +
       btn(
@@ -912,6 +1027,7 @@ function lookup() {
       r.title,
       r.text,
       r.note,
+      r.src || "",
       r.tags || "",
       r.summary || "",
       r.kind,
