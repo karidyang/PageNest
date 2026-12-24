@@ -6,11 +6,12 @@ const fs = require("node:fs/promises"),
 (async () => {
   const root = await fs.mkdtemp(resolve(".test-pack-")),
     base = join(root, "资料库"),
-    shots = resolve("dist/content-check");
+    shots = resolve(process.env.SHIYE_SHOTS || "dist/content-check");
   await fs.mkdir(shots, { recursive: true });
   const src = resolve(process.argv[2]),
     names = (await fs.readdir(src)).filter((n) => /^\d/.test(n)).sort();
-  const real = names.length === 19;
+  const control = names.length === 20,
+    real = control || names.length === 19;
   assert.ok(real || names.length === 14);
   const lib = await Library.create(base);
   await lib.save({
@@ -30,9 +31,9 @@ const fs = require("node:fs/promises"),
         .first()
         .click(),
     esc = () => w.keyboard.press("Escape");
-  async function launch() {
+  async function launch(executablePath = process.env.SHIYE_EXECUTABLE) {
     app = await _electron.launch({
-      executablePath: process.env.SHIYE_EXECUTABLE,
+      executablePath,
       args: ["--user-data-dir=" + root + "/profile"],
       env: { ...process.env, HOME: root },
     });
@@ -77,6 +78,8 @@ const fs = require("node:fs/promises"),
       q.toLowerCase(),
     );
     console.log(q, n, Date.now() - start, await hit.locator("b").innerText());
+    if (n === 20)
+      assert.equal((await hit.locator("span").innerText()).split(q).length, 2);
     if (capture) await shot(q + (n === 19 ? "PDF" : ""));
     await hit.click();
     await w.waitForSelector(".full .attdetail[open] .hitContext mark");
@@ -91,14 +94,14 @@ const fs = require("node:fs/promises"),
         names[n - 1],
       ),
     );
-    if (capture && [9, 16, 17, 19].includes(n)) {
+    if (capture && [9, 15, 16, 17, 19, 20].includes(n)) {
       await w.waitForFunction(
         () =>
           !document
             .querySelector(".full .attdetail[open]")
             .innerText.includes("正在核对"),
       );
-      if (n === 16 || n === 17)
+      if ([15, 16, 17, 20].includes(n))
         await w.waitForFunction(
           () =>
             document.querySelector(".full .attdetail[open] img")?.naturalWidth >
@@ -110,7 +113,8 @@ const fs = require("node:fs/promises"),
     await click("search");
   }
   try {
-    await launch();
+    const previous = process.env.SHIYE_PREVIOUS;
+    await launch(previous);
     await click("open");
     await click("search");
     await check("云杉溪谷", 1);
@@ -128,6 +132,24 @@ const fs = require("node:fs/promises"),
     await click("close");
     await click("search");
     await waitIndex(start);
+    if (previous) {
+      assert.ok(control);
+      for (const q of [
+        "华南农业大学",
+        "土地整治",
+        "土壤修复",
+        "研究中心",
+        "海洋科学技术协会",
+      ])
+        await missing(q);
+      await shot("旧版竖排未命中");
+      await check("东湖城市图书馆", 20, "OCR", false);
+      await app.close();
+      await launch();
+      await click("search");
+      await waitIndex(Date.now());
+      await check("云杉溪谷", 1);
+    }
     for (const [q, n, loc] of [
       ["落日灯塔", 2],
       ["古城书院", 3],
@@ -158,8 +180,10 @@ const fs = require("node:fs/promises"),
       await missing(q);
     if (real) {
       for (const q of ["华南农业大学", "土地整治", "土壤修复", "研究中心"])
-        await missing(q);
-      await shot("竖排未命中");
+        await check(q, 15, "OCR");
+      if (control)
+        for (const q of ["东湖城市图书馆", "海洋科学技术协会"])
+          await check(q, 20, "OCR");
       for (const [n, queries] of [
         [16, ["上海斯格威", "大酒店", "打浦路15号", "花园公寓"]],
         [17, ["纯臻营养护发素", "OEM ODM", "YM-X-3011", "220ml"]],
@@ -174,7 +198,7 @@ const fs = require("node:fs/promises"),
     await shot("异常");
     const issues = await w.innerText("#indexState");
     for (const expected of [
-      real ? "6 个附件" : "5 个附件",
+      "5 个附件",
       "密码",
       "损坏",
       "未识别到文字",
@@ -208,7 +232,10 @@ const fs = require("node:fs/promises"),
     await launch();
     await click("search");
     await check("北京大学", 9, "OCR", false);
-    if (real) await check("YM-X-3011", 17, "OCR", false);
+    if (real) {
+      await check("YM-X-3011", 17, "OCR", false);
+      await check("土地整治", 15, "OCR", false);
+    }
     console.log("缓存字节", before.size);
     await app.close();
     await fs.unlink(cache);
@@ -232,6 +259,7 @@ const fs = require("node:fs/promises"),
     await click("search");
     await waitIndex(Date.now());
     await check("Winter", 9, "OCR", false);
+    if (control) await check("海洋科学技术协会", 20, "OCR", false);
     for (const f of (await Library.open(base)).db.items.flatMap((r) => r.files))
       await lib.verify(f);
   } catch (e) {

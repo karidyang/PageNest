@@ -68,3 +68,12 @@ if len(sys.argv) > 2:
     c.showPage()
     c.save()
     assert PdfReader("19.pdf").pages[0].extract_text() == ""
+
+    # 独立对照用不同字体和字距，避免只适配单张实拍图。
+    image = Image.new("RGB", (480, 860), "#fdf6df")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.truetype("/System/Library/Fonts/Hiragino Sans GB.ttc", 52)
+    for x, line in [(165, "海洋科学技术协会"), (250, "东湖城市图书馆")]:
+        for y, char in enumerate(line):
+            draw.text((x, 104 + 73 * y), char, font=font, fill="#1d2530")
+    image.save("20.png")

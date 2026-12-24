@@ -51,6 +51,8 @@ function stamp(f) {
         f.name,
         String(stat.ino),
         String(stat.ctimeNs),
+        // 升级识别器后只刷新可能使用 OCR 的格式，包括旧版有部分结果的图片。
+        ...(/\.(?:png|jpe?g|pdf)$/i.test(f.name) ? ["ocr-2"] : []),
       ]);
   } catch {}
   return "";
