@@ -2,7 +2,58 @@
 
 本机单用户桌面资料库。界面沿用 v6，首版功能以需求 0.4 为基础。本版支持附件正文解析、离线 OCR、全文检索，以及逐次授权的附件内容分类。默认离线，不需要账号，未配置遥测。可选模型由用户主动启用。首次启动请选择可写的本地空目录，已有资料库请单独打开。**默认复制到库并保留原件。主动选择并确认移动后，原路径不再保留已成功移入的文件。试用请使用可丢弃的测试副本。**
 
-## 01 第三次隔离试用（2026-12-25）
+## 01 第四次隔离试用（2026-12-25）
+
+**仅用于独立合成库。** 本节取代以下三版及更早的迁移、恢复和复测步骤。仍禁原地升级和受控回滚。Gate-1 验收有待补项，未使用正式留出集，未做大库或性能校准，未进入 02。
+
+Mac arm64 归档在 `dist/phase1-r4-final/拾页-01-r4-mac-arm64.zip`，SHA-256 为 `0adeb9988762fa70fdd190a9a2455475edf28c2837a2d8bbc356250a69b759b9`。运行时 `9729f962497b007c65e45ced8b35c8badaffe584`，测试 `d21889990d5b90c54946fdf3c05b63100cfe76cc`。临时签名，未公证。压缩包完整性、解压后模块比对、严格验签和封包复核均通过。以下证据相对于 `dist/phase1-r4-final/`，总表见 `summary.log`，构建及指纹见 `build.log`、`runtime.commit`、`tests.commit`、`archive.sha`、`modules.sha`、`samples.sha`、`recheck.log`。旧包原样保留，旧两版严格签名问题仍在，不重签、不绕过系统限制。
+
+### 准备静态输入与恢复
+
+1. 在对应旧版完成未决事项，生成完整备份，退出旧版。保留原库和原备份。分别把备份和同版本的原库完整复制到两个**独立的新离线目录**。只在原库的离线副本里将 library.json 改名为 witness.json。两套材料必须来自独立路径，不能硬链接，不要把同一份备份改名充当原库。经核实无误后，预先对两个副本的每个文件和目录设置 macOS 用户不可变标志 uchg。不要对原件或日常库操作。隔离夹具示例见下节。
+2. 新版“恢复备份”依次选离线备份目录、库外启用所有权的本地 APFS/HFS+ 0700 私有空目录、含 witness.json 的离线见证目录。应用校验两份清单、历史、附件、身份和保护位后展示时点。时间取两套材料系统状态变更时间的最大值，代表本机封存证据的最后变更，不能证明旧库最后业务写入时间或鉴别同时伪造的双份材料。来源不确定时停止。后续旧版改动不合入新版，保留原路径和所有晚到写入。
+3. 仅以受保护的 `snapshot-<id>` 另建 `Shiye-<id>/library`。同卷 APFS 强制克隆，明确不支持或异卷须另行授权完整复制。保留整个目标和独立配置。发布前失败不自动继续，请保留现场另选新空目录。发布后登记前中断，恢复空间后在相同配置用“打开已有库”明确选择已发布的 library。已登记且解封中断会重新取得保护，核对阶段、对象、字节和解封次序后补完。日志冲突、意图缺失或第三摘要一律停机。禁止手动删意图、撤标志或调整顺序。
+4. 设置中“准备独立回退”先选保存 v2-backup 和 changes.json 的私有空目录，再选另一个给旧包的空目录。核对新增、修改、删除、关系变化和时点。确认后应用复核快照、新版、差异副本与目标容量。**保持新版冻结窗口打开**，在独立空 HOME 和 userData 用对应旧包“恢复备份”，按窗口所示选快照与新目录。旧版不合并增量。完成后才结束交接。关闭、重启、编辑后须重新准备，不得复用旧提示。失败保留新版和增量，隔离失败目标后重新选择空目录。旧包本身无法撤销用户已记住的路径或强制执行新版预算。
+
+### 实包对照
+
+| 项目 | 第四版实测 | 限制和待验 |
+|---|---|---|
+| M01 | `history.log` 两旧版各 9 键，19→20→23，撤销、改名冲突和重开。`r3-compare.log` 三版在改名并存坏历史或同长度错误摘要时漏检，`fourth-A/B.log` 均拒绝。另一成员真缺件或同长损坏两版原已拒绝 | 旧历史缺少可重算时点、冲突合并缺少独立证明时从严停迁，未穷举任意组合 |
+| M02 | `capacity.log`、`space-phases.log`。模拟 HFS+ 单件 24 MiB，分配块 4096，目标预算 1140957184 字节，配置卷另计。少一块拒绝、恰足和多一块通过，已写清单共 8192 字节按实际分配扣账。临发布提高测试报文所需余量，原生持锁进程实查拒绝，保留意图，无最终目标或登记。共享池合计、配额和查询失败另测。三版实窗失败见 `../phase1-m02-lab/m02jbvmlijk-h-*.jsonl` | 不同夹具按各自清单计算。模拟空间及注入 ENOSPC 不能证明真实耗尽。第四版真实限额卷、降至 960 MiB、跨卷和 10/50 GiB 待专项实测 |
+| M03 | 三版终检后杀助手仍写 retired，四版由持锁进程原子写证据、登记、逐件解封及把 intent 改名为 activated。`full-A/B.log` 每版 26 例，10 次实杀助手，含意图、发布、退役、登记前后、解封和激活前。每版 32 次实窗冷启（O 10、N 22）。`multi.log` 五附件在解封第一件、第三件后实杀，另 8 次冷启。24 次助手 SIGKILL 均记录调用方存活、前后锁状态及不变的磁盘摘要。发布后注入空间故障，缺意图及回滚意图拒绝，恢复合法意图后显式打开，新增项目在第二启保留。第三摘要连续拒绝两次 | 第三摘要及部分复制、刷盘故障用包内模块核验。未穷举真实掉电、介质故障及同账户恶意撤销标志。原地与受控回滚不适用 |
+| M04 | `entry-A3/B3.log` 与同名 jsonl 记录两个旧包实迁和真实恢复。第一次冻结修订 9，新增 3、修改 2、删除 1（均为资料 ID），关系变化为真。冻结期间编辑拒绝，解除后再编辑，第二次冻结修订 10，核验新增件字节哈希及两份差异。旧包拒绝占用目标，移走模拟占位后重试成功，新版两次重启保留修订 10。`handoff.log` 同字节换副本和目标争抢均不交接 | 旧包内部中途真实满盘未验。业主事项 350 暂缓独立系统账户下 Finder 默认配置回退 |
+| M05 | `offline-final.log` 两个真实旧包均保持空闲写者，新版各两启，直接开旧库、可写来源、stage 与 garbage 及 pending 并存均拒绝。recover、sweep 和有效索引启动计数为零，配置无新登记，源与备份树未变。`fourth-A/B.log` 验清单同字节替换及 A/B/A 句柄换入，`full-A/B.log` 验封存件替换和抢名 | 未覆盖所有未决组合的系统调用追踪。双封存仅核验本地独立对象、状态时间与内容一致性，无第三方来源认证 |
+| C01–C02 | `native-limits-2.log` 同页左栏可靠文字与右栏空白嵌图缺区、异页部分提示。`cache-replay-2.log` 打乱真实工作线程文件队列三建，SQLite 块指纹均为 `209e9c24b1356c1bfacd0ceec033dfbaa1a9a79c5e9cd242ffbcefb83001aaa9`，改失效指纹后重建。旋转金框仍见三版 rotation.json | 空白图不能覆盖任意有字整栏漏读。未穷举实际系统修订、归属切换及全部最终载荷 |
+| C03 | `native-budget-2.log` 抽取原生计数函数编译，3999999/4000000 通过、4000001 退出码 4。像素边界、Office 五类 ±1、正文和截止时间见 `native-limits-2.log`、`office-boundaries-2.log`、`limits-2.log`、`deadlines-2.log`。`legacy-offline-final.log` 无害 OLE 头和宏、外部引用标记样本零委托 | 未以真实 PDF 全链路产生精确 4 MB 正文，旧格式只使用无指令标记，不含真实宏或可访问链接 |
+| C04 | `cache-ui-final.log` 同长改件后旧查询、详情、摘录和发送前核验拒绝，缓存哈希未变。改件与清空中断各两次应用重启，检查清空后拒绝重建至显式续清。`cache-faults.log`、`cache-replay-2.log`、`ai-panel-final.log` 覆盖单件撤销、旁文件、临时件、原件及本机模拟接收 | 未穷举写入中的所有竞争或跨账户权限。业主事项 350 暂缓完整零外连监测，无真实推理 |
+| C05 | `new.log`、`ac6162a.log`、`5bfa434.log`、`qa/`。三路均经本版，首建、热启、两次冷建、中断恢复共 15 轮，20 件 SHA 一致，只有 10–14 五件预期失败，每轮通过 38+2 和 4 反例 | C05 采用独立 HOME 环境和 userData，系统 home 不一致已记入日志。M03/M04/M05 另验实际系统路径，均不等同独立账户 |
+
+`unit.log` 为 101/101，另有 e2e 通过。`checks` 保留首次失败。entry-A1 和 fault-A/B 的项目颜色参数类型错误，entry-A2/B2 使用普通数组传剪贴板字节，cache-ui 在进程退出后重新获取 Playwright 句柄失败。修正测试参数与句柄后分别以 entry-A3/B3、full-A/B 和 cache-ui-final 全跑通过。三版对照的 6 项失败为预期，开发阶段初始证据保存在 `../phase1-r4/`。
+
+### 第四版复跑入口
+
+从 code 目录独立子 shell 运行。先设置 lab 为本次全新的、启用所有权的 0700 隔离工作目录，origin 与 backup 为对应旧包生成的**合成**旧库与完整备份的绝对路径。不要在日常配置或旧证据目录运行。正式容量试验由专项在已验证的限额卷执行，预先核算离线副本空间。测试助手只给新离线副本设置保护，别把真实库作为参数。
+
+```bash
+set -eu
+export PATH="$HOME/.nvm/versions/node/v24.12.0/bin:$PATH"
+source dist/phase1-r4-final/env
+export HOME="${lab:?}"
+shasum -a 256 -c "$D/archive.sha" "$D/modules.sha"
+cd "$HOME"
+node -e 'require(process.env.REPO+"/tests/offline").offline(...process.argv.slice(1)).then(x=>console.log(JSON.stringify(x)))' "$origin" "$backup" > pair.json
+witness=$(node -p 'require("./pair.json").witness')
+sourceDir=$(node -p 'require("./pair.json").source')
+mkdir -m 700 dest delta restore
+node "$REPO/tests/migration-entry.js" ac6162a "$A" "$witness" "$sourceDir" "$PWD/dest" "$PWD/delta" "$PWD/restore"
+```
+
+另一版用 `5bfa434 "$B"`。首参数后的路径分别是旧包模块、离线见证、离线备份、独立目标、增量目录及恢复空目录。按需在不同卷预建后三个空目录并传绝对路径。小样本可用 `node "$REPO/tests/seal.js" "$A" "$B"` 取得 source、witness 两条路径，再给实窗驱动追加 `--delta` 复现非空差异（需两条在用资料）。默认不制造增量，以上命令已用合成库复跑，见 `default.log` 和 `default.jsonl`。日志按 signed_build_sha256、operation_id、launch_id 和 PID 关联。逐件相对路径清册见 K.json，日志见标准输出指向的 events.jsonl。
+
+`SHIYE_TEST_PAUSE=before_publish,after_publish` 在测试侧分别停于最终预算发送前与助手发布回执后。根据 pause 与 sequenceId 在 120 秒内创建 `<events.jsonl绝对路径>.<sequenceId>.continue` 继续，见 `pause.log`、`entry-Apause.jsonl`。preflight 含 paid、remaining_peak、floors，each_copy 为附件同步前，file_flush、directory_flush 为返回后，log、intent、registered、activated 为持锁写回执，before_retirement、before_release、before_activation 为对应指令发送前。handoff、restore 分别表示冻结交接和旧包入口，成功以标准输出为准。restart1/2 由外层记录，不暂停。事件不等同内核落盘追踪。使用 `node "$REPO/tests/phase1-faults.js" "$A" "$B"` 复跑主矩阵，追加 `--multi` 只跑五附件解封中断。不要直接执行归档内可能覆盖原日志的脚本。
+
+## 01 第三次隔离试用（历史记录，2026-12-25）
 
 **仅限隔离合成库，Gate-1 仍有未验项。** 三版可从两旧版的完整备份封存升级。下文二版和首包的操作说明只作历史记录。未进入 02，未使用正式留出集，未冻结性能阈值。
 
