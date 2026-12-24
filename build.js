@@ -13,6 +13,8 @@ const zip = path.join(
 const include = [
   "main.js",
   "content.js",
+  "read-text.js",
+  "ai-content.js",
   "index-worker.js",
   "providers.js",
   "model-cli.js",

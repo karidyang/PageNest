@@ -88,7 +88,7 @@ function fields(mode) {
         '<label for="modelName">模型名</label><input id="modelName" value="' +
         esc(c.model) +
         '">' +
-        '<p class="small">主动分析时发送当前标题、正文节选、备注、附件名及最多 24 个候选目录。不会附带历史资料或附件原件。请先移除敏感内容。' +
+        '<p class="small">主动分析时发送当前标题、正文节选、备注、附件名及最多 24 个候选目录。每次勾选后另发当前资料的附件正文和 OCR 摘录，不发送原件或历史资料。请先移除敏感内容。' +
         (mode === "ollama"
           ? "请确认本机服务使用离线模型。"
           : "服务或程序可能联网、保留输入并产生费用。") +
@@ -296,19 +296,32 @@ function stopAnalysis() {
 function modelButtons(v, x = "") {
   if (modelSettings.mode === "off") return "";
   const pending = analysisJob?.target === v && !!analysisJob;
+  const count = (v?.r?.files || draft).length;
+  const consent = count
+    ? '<label class="check shareText"><input id="share' +
+      x +
+      '" type="checkbox">本次包含附件正文和 OCR 摘录</label><small>将发送给所选模型，可能联网。最多 8 份、共 6000 字，请先核对敏感内容。</small><br>'
+    : "";
+
   return (
     '<div class="modelResult small">' +
     (pending
-      ? "正在分析… " + btn("cancelModel", "取消")
-      : btn(
+      ? (analysisJob.includeText ? "正在提取附件文字并分析… " : "正在分析… ") +
+        btn("cancelModel", "取消")
+      : consent +
+        btn(
           "analyze" + (x === "" ? "" : ":" + x),
           "用 " + providerLabel() + " 分析",
         ) +
         (v?.error ? "<p>" + esc(v.error) + " · 已回退到离线匹配</p>" : "") +
         (v?.result
           ? "<p>" +
+            esc(
+              [v.result.usage, v.result.network].filter(Boolean).join(" · "),
+            ) +
+            '</p><p class="modelTags">' +
             esc(v.result.tags.map((t) => "#" + t).join(" ")) +
-            "</p><p>" +
+            '</p><p class="modelSummary">' +
             esc(v.result.summary) +
             "</p>" +
             (x === "" ? btn("adopt", "填入标签和摘要（覆盖原值）") : "")
@@ -316,12 +329,19 @@ function modelButtons(v, x = "") {
     "</div>"
   );
 }
+const clipKeys = new WeakMap();
+let nextClip = 0;
 function currentInput() {
   return {
     title: $("title").value,
     text: $("text").value,
     note: $("note").value,
     names: draft.map((f) => f.name),
+    identities: draft.map((f) => {
+      if (f.key || f.ticket) return f.key || f.ticket;
+      if (!clipKeys.has(f)) clipKeys.set(f, ++nextClip);
+      return clipKeys.get(f);
+    }),
   };
 }
 function semantic(result) {
@@ -340,22 +360,36 @@ async function analyze(x) {
   const editing = x === undefined;
   const target = editing ? { input: currentInput() } : plan[x];
   if (editing) draftResult = target;
-  const job = (analysisJob = { target });
+  const includeText = $("share" + (x ?? ""))?.checked === true;
+  const job = (analysisJob = { target, includeText });
   const refresh = () => (editing ? draftHints() : renderReview());
   refresh();
   try {
     const r = target.r;
-    const result = await modelCall(
-      "suggest",
-      editing
-        ? target.input
-        : {
-            title: r.title,
-            text: r.text,
-            note: r.note,
-            names: r.files.map((f) => f.name),
-          },
-    );
+    const files = editing ? draft : r.files;
+    let byteBudget = 64000000;
+    const { title, text, note, names } = editing
+      ? target.input
+      : { ...r, names: files.map((f) => f.name) };
+    const result = await modelCall("suggest", {
+      title,
+      text,
+      note,
+      names,
+      includeText,
+      ...(includeText
+        ? {
+            itemId: editing ? working : r.id,
+            library: settings.id,
+            rev: settings.rev,
+            files: files.map(({ key, ticket, name, bytes }, i) => {
+              const send = i < 8 && bytes && bytes.length <= byteBudget;
+              if (send) byteBudget -= bytes.length;
+              return { key, ticket, name, bytes: send ? bytes : undefined };
+            }),
+          }
+        : {}),
+    });
     if (job !== analysisJob) return;
     target.result = result;
     target.error = "";

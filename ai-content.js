@@ -1,0 +1,145 @@
+const fs = require("node:fs/promises"),
+  { join, extname } = require("node:path"),
+  os = require("node:os");
+const { check, ModelError } = require("./model-cli"),
+  { readText } = require("./read-text");
+function redact(value) {
+  return String(value || "")
+    .replace(
+      /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+      "[已隐藏私钥]",
+    )
+    .replace(
+      /(?:bearer\s+|(?:api[_ -]?key|password|passwd|token|secret|密码|密钥)["']?\s*[:=：]\s*["']?)[^\s"',;]+|\b(?:sk-|ghp_|github_pat_)[A-Za-z0-9_-]{8,}/gi,
+      "[已隐藏凭据]",
+    )
+    .replace(
+      /(?:file:\/\/|[A-Za-z]:[\\/]|\\\\|~?\/)[^\r\n]*/gi,
+      "[已隐藏路径]",
+    );
+}
+function summarize(parts, budget) {
+  // 正文和扫描页分配独立额度，长首页不能挤掉后续 OCR。
+  const groups = [[], []];
+  let privateBlock = false;
+  for (const part of parts) {
+    if (privateBlock || /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(part.text)) {
+      privateBlock = !/-----END [A-Z ]*PRIVATE KEY-----/.test(part.text);
+      continue;
+    }
+    const text = redact(part.text).replace(/\s+/g, " ").trim();
+    if (!text) continue;
+    const ocr = /^(图片|第 [0-9]+ 页) · OCR$/.test(part.loc);
+    groups[Number(ocr)].push(
+      (part.loc === "正文" ? "" : redact(part.loc) + " ") + text,
+    );
+  }
+  const nonempty = groups.filter((g) => g.length);
+  if (!nonempty.length) return { error: "未识别到文字" };
+  const cap = Math.floor((budget - 1) / nonempty.length);
+  let truncated = false;
+  const text = nonempty
+    .map((g) => {
+      const value = g.join("\n");
+      if (value.length <= cap) return value;
+      truncated = true;
+      const tail = Math.floor(cap / 3);
+      return value.slice(0, cap - tail - 1) + "…" + value.slice(-tail);
+    })
+    .join("\n");
+  return { text, ocr: !!groups[1].length, body: !!groups[0].length, truncated };
+}
+async function fresh(lib, tickets, ref, signal) {
+  if (ref.ticket) {
+    const info = tickets.get(ref.ticket);
+    if (!info) return { error: "选择已失效" };
+    const valid = async () =>
+      tickets.get(ref.ticket) === info &&
+      (await lib.describe(info.source)).identity === info.identity;
+    if (!(await valid())) return { error: "来源已变化" };
+    const result = await readText(info, () => info.source, signal);
+    if (!(await valid())) return { error: "来源已变化" };
+    return result;
+  }
+  if (!(ref.bytes instanceof Uint8Array) || ref.bytes.length > 64000000)
+    return { error: "临时附件无效或过大" };
+  const dir = await fs.mkdtemp(join(os.tmpdir(), "shiye-text-"));
+  try {
+    return await readText(
+      { name: ref.name, size: ref.bytes.length },
+      async () => {
+        const path = join(dir, "input" + extname(ref.name));
+        await fs.writeFile(path, ref.bytes, { mode: 0o600, flag: "wx" });
+        return path;
+      },
+      signal,
+    );
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+}
+async function prepareAttachments(lib, index, tickets, item, signal) {
+  const db = lib.db;
+  check(
+    item.library === db.id && item.rev === db.rev,
+    "资料库已变化，请重新打开",
+  );
+  const record = db.items.find((r) => r.id === item.itemId && !r.deleted);
+  const refs = item.files.slice(0, 8),
+    budget = Math.floor(6000 / refs.length);
+  const attachments = [],
+    notes = [];
+  let truncated = item.files.length > refs.length;
+  for (const [i, ref] of refs.entries()) {
+    signal.throwIfAborted();
+    const f = ref.key && record?.files.find((f) => f.key === ref.key);
+    check(!ref.key || f, "附件不属于当前资料");
+    let result;
+    try {
+      if (f) result = await index.excerpt(f.key, budget, signal);
+      if (!f || result.failed) {
+        const raw = f
+          ? await readText(f, () => lib.verify(f), signal)
+          : await fresh(lib, tickets, ref, signal);
+        result = raw.error ? raw : summarize(raw.parts, budget);
+      }
+    } catch {
+      result = { error: "无法校验或读取" };
+    }
+    signal.throwIfAborted();
+    if (result.error) {
+      notes.push("附件 " + (i + 1) + " 失败：" + result.error);
+      continue;
+    }
+    truncated ||= result.truncated;
+    attachments.push({
+      index: i + 1,
+      text: result.text,
+      ocr: result.ocr,
+      body: result.body,
+    });
+  }
+  check(db === lib.db, "资料已变化，请重新分析");
+  if (!attachments.length)
+    throw new ModelError("未能读取附件文字，本次未发送。" + notes.join("；"));
+  const kinds = [
+    attachments.some((v) => v.body) && "正文",
+    attachments.some((v) => v.ocr) && "OCR",
+  ].filter(Boolean);
+  return {
+    attachments,
+    usage: [
+      "已使用附件" +
+        kinds.join("及") +
+        " · " +
+        attachments.length +
+        "/" +
+        item.files.length,
+      truncated && "已截断",
+      ...notes,
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  };
+}
+module.exports = { prepareAttachments, summarize, redact };

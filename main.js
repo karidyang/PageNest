@@ -29,6 +29,7 @@ const {
 } = require("./library");
 const { Providers, ModelError, validate } = require("./providers");
 const { detect } = require("./model-cli");
+const { prepareAttachments } = require("./ai-content");
 const { ContentIndex } = require("./content");
 let models, selectedCLI, content;
 let lib,
@@ -480,7 +481,7 @@ ipcMain.handle("models", async (e, cmd, a = {}) => {
             !(await confirm(
               "允许向此接口发送所选资料？",
               c.url +
-                "\n仅在主动请求时发送当前条目文本、附件名及候选目录，可能产生费用。",
+                "\n仅在主动请求时发送当前条目文本、附件名及候选目录。逐次勾选后还会发送附件正文和 OCR 摘录，可能产生费用。",
             ))
           )
             return { error: "已取消启用" };
@@ -494,8 +495,16 @@ ipcMain.handle("models", async (e, cmd, a = {}) => {
         return { data: true };
       case "list":
       case "test":
-      case "suggest":
-        return { data: await models.run(cmd, a, lib?.db) };
+      case "suggest": {
+        const current = lib,
+          db = current?.db;
+        const data = await models.run(cmd, a, db, (signal) =>
+          prepareAttachments(current, content, tickets, a, signal),
+        );
+        if (cmd === "suggest" && (lib !== current || lib.db !== db))
+          return { error: "资料已变化，请重新分析" };
+        return { data };
+      }
       default:
         return { error: "不支持的模型操作" };
     }

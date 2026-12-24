@@ -53,13 +53,26 @@ class ContentIndex {
     });
   }
   query(q) {
+    return this.request({ q: String(q).trim().toLowerCase().slice(0, 256) });
+  }
+  async excerpt(key, budget, signal) {
+    const worker = this.worker;
+    while (worker && worker === this.worker) {
+      signal.throwIfAborted();
+      const result = await this.request({ key, budget });
+      if (!result.pending) return result;
+      await require("node:timers/promises").setTimeout(120, null, { signal });
+    }
+    return offline;
+  }
+  request(message) {
     if (!this.worker) return Promise.resolve(offline);
     const id = ++this.seq;
     return new Promise((resolve) => {
       this.pending.set(id, resolve);
       this.worker.postMessage({
         id,
-        q: String(q).trim().toLowerCase().slice(0, 256),
+        ...message,
       });
     });
   }

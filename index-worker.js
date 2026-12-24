@@ -1,8 +1,9 @@
-const { parentPort, workerData, Worker } = require("node:worker_threads"),
+const { parentPort, workerData } = require("node:worker_threads"),
   { DatabaseSync } = require("node:sqlite");
 const fs = require("node:fs"),
-  { join, extname } = require("node:path"),
-  { execFile } = require("node:child_process");
+  { join } = require("node:path");
+const { readText } = require("./read-text"),
+  { summarize } = require("./ai-content");
 const { Library } = require("./library");
 const { cache, root } = workerData;
 const lib = new Library(root, {});
@@ -82,82 +83,27 @@ function reconcile(files, retry, reset) {
   queue = [...active.values()].filter((f) => !records.has(f.key));
   pump();
 }
-function native(file) {
-  if (process.platform !== "darwin")
-    return { error: "PDF 和图片识别仅支持 Mac" };
-  return new Promise((resolve) => {
-    const tool = join(
-      __dirname,
-      fs.existsSync(join(__dirname, "recognize"))
-        ? "recognize"
-        : "dist/recognize",
-    );
-    execFile(
-      tool,
-      [file],
-      { timeout: 90000, killSignal: "SIGKILL", maxBuffer: 8000000 },
-      (err, out) => {
-        if (err)
-          return resolve({
-            error: err.killed
-              ? "识别超时或输出过大"
-              : {
-                  2: "图片或 PDF 损坏",
-                  3: "需要密码或禁止复制",
-                  4: "超过页数、像素或正文上限",
-                  5: "系统文字识别失败",
-                  6: "识别内存超过上限",
-                  ENOENT: "识别组件未安装",
-                }[err.code] || "识别进程异常退出",
-          });
-        try {
-          resolve({ parts: JSON.parse(out) });
-        } catch {
-          resolve({ error: "识别输出异常" });
-        }
-      },
-    );
-  });
-}
-function documentText(file, ext) {
-  return new Promise((resolve) => {
-    const worker = new Worker(
-      join(
-        __dirname,
-        fs.existsSync(join(__dirname, "extract.bundle.js"))
-          ? "extract.bundle.js"
-          : "extract.js",
-      ),
-      {
-        workerData: { file, ext },
-        resourceLimits: { maxOldGenerationSizeMb: 160 },
-      },
-    );
-    const timer = setTimeout(() => {
-      resolve({ error: "解析超时" });
-      worker.terminate();
-    }, 20000);
-    worker
-      .on("message", resolve)
-      .on("error", () => resolve({ error: "解析失败或内存不足" }))
-      .on("exit", () => {
-        clearTimeout(timer);
-        resolve({ error: "解析进程异常退出" });
-      });
-  });
-}
 async function extract(f) {
-  const ext = extname(f.name).slice(1).toLowerCase();
   if (!f.stamp) return { error: "文件缺失或大小变化" };
-  if (
-    f.size > 64000000 ||
-    (["txt", "md", "markdown"].includes(ext) && f.size > 6000000)
-  )
-    return { error: "文件超过解析上限" };
-  if (!/^(pdf|jpe?g|png|docx|xlsx|txt|md|markdown)$/.test(ext))
-    return { error: "暂不支持该格式" };
-  const file = await lib.verify(f);
-  return /^(pdf|jpe?g|png)$/.test(ext) ? native(file) : documentText(file, ext);
+  return readText(f, (file) => lib.verify(file));
+}
+function excerpt(key, budget) {
+  const f = active.get(key);
+  if (!f || stamp(f) !== f.stamp) return { error: "附件已变化" };
+  const record = records.get(key);
+  if (!record) {
+    const pos = queue.findIndex((v) => v.key === key);
+    if (pos > 0) queue.unshift(...queue.splice(pos, 1));
+    return { pending: true };
+  }
+  if (record.error) return { error: record.error };
+  // 从当前附件的连续行号读取，在后台截取，完整正文不经过窗口。
+  const parts = db
+    .prepare(
+      "SELECT loc,body AS text FROM chunks WHERE rowid BETWEEN ? AND ? AND key=? ORDER BY rowid",
+    )
+    .all(record.firstId, record.lastId, key);
+  return summarize(parts, budget);
 }
 async function pump() {
   if (running) return;
@@ -243,7 +189,11 @@ function query(q) {
   }
   return { hits, errors, done: records.size, total: active.size };
 }
-parentPort.on("message", ({ files, retry, reset, id, q }) => {
+parentPort.on("message", ({ files, retry, reset, id, q, key, budget }) => {
   if (files) reconcile(files, retry, reset);
-  else parentPort.postMessage({ id, result: query(q) });
+  else
+    parentPort.postMessage({
+      id,
+      result: key ? excerpt(key, budget) : query(q),
+    });
 });

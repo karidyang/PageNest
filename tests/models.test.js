@@ -229,3 +229,41 @@ console.log(text)
       await assert.rejects(q.run("test"), /未找到/);
     },
   );
+test("附件逐次授权，候选使用正文，取消提取后不得联网", async (t) => {
+  const p = await setup(t),
+    s = await server(t);
+  await p.save("ollama", { url: s.url, model: "demo" });
+  const data = {
+    projects: [
+      ...Array.from({ length: 26 }, (_, i) => ({ n: "其他" + i })),
+      { n: "潜水训练" },
+    ],
+    folders: [],
+  };
+  let calls = 0;
+  const prepare = async () => {
+    calls++;
+    return {
+      attachments: [{ index: 2, ocr: true, text: "潜水训练 练习深度 35 米" }],
+      usage: "使用 OCR",
+    };
+  };
+  const item = { ...sample, attachments: ["伪造正文"] };
+  await p.run("suggest", item, data, prepare);
+  assert.equal(calls, 0);
+  assert.doesNotMatch(s.seen[0].body, /伪造正文|潜水训练/);
+  item.includeText = true;
+  const result = await p.run("suggest", item, data, prepare);
+  assert.equal(calls, 1);
+  assert.equal(result.usage, "使用 OCR");
+  const req = JSON.parse(JSON.parse(s.seen[1].body).messages[1].content);
+  assert.equal(req.data.attachments[0].text, "潜水训练 练习深度 35 米");
+  assert.ok(req.candidates.some((c) => c.name === "潜水训练"));
+  const pending = p.run("suggest", item, data, async (signal) => {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    return prepare();
+  });
+  p.cancel();
+  await assert.rejects(pending, /取消/);
+  assert.equal(s.seen.length, 2);
+});
