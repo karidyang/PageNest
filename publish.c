@@ -1,4 +1,5 @@
 #include <sys/mount.h>
+#include <sys/quota.h>
 #include <sys/stat.h>
 #include <sys/file.h>
 #include <sys/clonefile.h>
@@ -12,11 +13,43 @@
 #include <poll.h>
 #import <Foundation/Foundation.h>
 
+// f_bavail 只描述普通用户可用的文件系统块。另查用户和新文件继承组的配额，查询失败绝不按无限额处理。
+static int hfsQuota(int fd,const struct statfs *v,uint64_t *left) {
+  struct stat dir,mount;
+  if(fstat(fd,&dir)||stat(v->f_mntonname,&mount)||dir.st_dev!=mount.st_dev)return -1;
+  *left=UINT64_MAX;
+  int active=0;
+  for(int type=USRQUOTA;type<=GRPQUOTA;type++){
+    int enabled=-1;
+    int id=type==USRQUOTA?geteuid():dir.st_gid;
+    // Darwin 的主命令常量已在高字节，低字节携带用户或组类型。
+    if(quotactl(v->f_mntonname,Q_QUOTASTAT|type,id,(caddr_t)&enabled)||enabled<0)return -1;
+    if(!enabled)continue;
+    active=1;
+    struct dqblk q={0};
+    if(quotactl(v->f_mntonname,Q_GETQUOTA|type,id,(caddr_t)&q)||
+       q.dqb_id!=(uint32_t)id||q.dqb_ihardlimit||q.dqb_isoftlimit)return -1;
+    // 不借用软限额宽限期。独立的文件数限制无法从字节峰值证明，保守停止。
+    uint64_t cap=q.dqb_bhardlimit;
+    if(q.dqb_bsoftlimit&&(!cap||cap>q.dqb_bsoftlimit))cap=q.dqb_bsoftlimit;
+    if(cap){
+      uint64_t remaining=cap>q.dqb_curbytes?cap-q.dqb_curbytes:0;
+      if(remaining<*left)*left=remaining;
+    }
+  }
+  if(!active&&(v->f_flags&MNT_QUOTA))return -1;
+  return active;
+}
+
 // 预算在持锁进程里重新读取。两个卷共享容器时池下限已经包含对方的新增占用。
 static int budget(int fd,unsigned long long need,unsigned long long pool) {
   struct statfs v;
   if(fstatfs(fd,&v))return 0;
-  if(!strcmp(v.f_fstypename,"apfs")){
+  if(!strcmp(v.f_fstypename,"hfs")){
+    uint64_t left;
+    if(hfsQuota(fd,&v,&left)<0)return -1;
+    if(left<need)return 0;
+  }else if(!strcmp(v.f_fstypename,"apfs")){
     @autoreleasepool {
       NSTask *task=[NSTask new];
       task.launchPath=@"/usr/sbin/diskutil";
@@ -171,7 +204,9 @@ static int publishTree(int parent,int profile,const char *from,const char *to,
      fstat(library,&inner)||inner.st_ino!=root||!(inner.st_flags&UF_IMMUTABLE))return 73;
   char object[128];
   snprintf(object,sizeof(object),"/.vol/%u/%llu",(unsigned)s.st_dev,s.st_ino);
-  if(!budget(profile,l,lp)||!budget(parent,t,tp)){reply("insufficient");return 85;}
+  int logs=budget(profile,l,lp),target=budget(parent,t,tp);
+  if(logs<0||target<0){reply("unknown-hfs");return 85;}
+  if(!logs||!target){reply("insufficient");return 85;}
   // 较慢的容量探测期间暂存外层也不可改名。撤保护后只用已核验的对象号和目标目录句柄。
   if(!roots(parent,profile)||fstatat(parent,from,&current,AT_SYMLINK_NOFOLLOW)||
      current.st_dev!=s.st_dev||current.st_ino!=wrapper||!(current.st_flags&UF_IMMUTABLE)||
@@ -261,6 +296,17 @@ int main(int n,char **v) {
   int fd=checked(v[2],v[3],0);
   struct stat s;
   if(fstat(fd,&s))return 75;
+  if(!strcmp(v[1],"quota")){
+    struct statfs vol;
+    uint64_t left;
+    if(!S_ISDIR(s.st_mode)||!trusted(fd)||fstatfs(fd,&vol)||strcmp(vol.f_fstypename,"hfs"))return 104;
+    int active=hfsQuota(fd,&vol,&left);
+    if(active<0)return 105;
+    if(!active)puts("off");
+    else if(left==UINT64_MAX)puts("unlimited");
+    else printf("%llu\n",(unsigned long long)left);
+    return 0;
+  }
   if(!strcmp(v[1],"state")){
     printf("%d %lld.%09ld\n",!!(s.st_flags&UF_IMMUTABLE),(long long)s.st_ctimespec.tv_sec,s.st_ctimespec.tv_nsec);
     return 0;

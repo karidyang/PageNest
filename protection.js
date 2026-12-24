@@ -36,9 +36,10 @@ async function rootId(root) {
   );
   return [s.dev, s.ino, s.birthtimeNs].join(":");
 }
-async function load(p) {
+async function load(p, proof) {
   const file = registry(p);
   if (!(await exists(file))) return { roots: {} };
+  const before = await identity(file);
   const stat = await fs.lstat(file);
   ensure(
     stat.isFile() &&
@@ -47,7 +48,9 @@ async function load(p) {
       !(stat.mode & 0o077),
     "登记权限异常",
   );
-  const { data, checksum } = JSON.parse(await fixedBytes(file));
+  const { data, checksum } = JSON.parse(await fixedBytes(file, before));
+  ensure((await identity(file)) === before, "登记读取期间变化");
+  if (proof) proof.identity = before;
   ensure(data?.roots && digest(data) === checksum, "登记损坏，请独立恢复");
   return data;
 }
@@ -272,7 +275,8 @@ async function inspect(root, name = "backup.json", clean = true) {
   };
 }
 async function registered(p, root, confirm) {
-  const data = await load(p);
+  const proofBefore = {};
+  const data = await load(p, proofBefore);
   root ||= data.roots[data.id]?.root;
   if (!root) return null;
   const rid = await rootId(root),
@@ -383,6 +387,22 @@ async function registered(p, root, confirm) {
     "核验期间清单或目录变化",
   );
   const lib = await Library.open(root, old.secret, db.id);
+  // 自动重开 A 不能用等值改写破坏 B 的恢复基线。恢复动作若真正更新了清单，仍须登记。
+  const proofAfter = {};
+  ensure(
+    digest(await load(p, proofAfter)) === digest(data) &&
+      proofAfter.identity === proofBefore.identity &&
+      (await rootId(root)) === rid,
+    "核验期间登记或目录变化",
+  );
+  if (
+    data.id === db.id &&
+    lib.root === old.root &&
+    lib.secret === old.secret &&
+    lib.db.rev === old.rev &&
+    digest(lib.db) === old.checksum
+  )
+    lib.bound = true;
   lib.priorRoots = old.priorRoots || [];
   return lib;
 }

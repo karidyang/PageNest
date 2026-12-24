@@ -13,6 +13,29 @@ async function plist(...args) {
     ),
   );
 }
+const unknownHfs = "无法核实 HFS+ 用户或组配额，请改用可核实配额的本地 APFS 卷";
+async function hfsQuota(path, free) {
+  try {
+    const s = await fs.lstat(path, { bigint: true });
+    const { stdout } = await exec(
+      require("node:path").join(__dirname, "publish"),
+      ["quota", path, String(s.ino)],
+    );
+    const value = stdout.trim();
+    // off 必须有状态查询证据；启用但无上限时保留独立状态，不能把失败或空串解释成零。
+    if (["off", "unlimited"].includes(value))
+      return { quota: free, quotaState: value };
+    ensure(/^([0-9]+)$/.test(value), "配额格式不符");
+    return {
+      quota: Number(
+        BigInt(value) < BigInt(free) ? BigInt(value) : BigInt(free),
+      ),
+      quotaState: "limited",
+    };
+  } catch {
+    throw Error(unknownHfs);
+  }
+}
 async function volume(path) {
   try {
     const id = (await exec("/bin/df", ["-P", path])).stdout
@@ -27,12 +50,13 @@ async function volume(path) {
       "卷不可写",
     );
     const free = stat.bavail * stat.bsize;
+    ensure(Number.isSafeInteger(free) && free >= 0, "无法核对可用空间");
     if (info.FilesystemType === "hfs")
       return {
         id,
         block,
         free,
-        quota: free,
+        ...(await hfsQuota(path, free)),
         pool: id,
         available: free,
         apfs: false,
@@ -63,7 +87,8 @@ async function volume(path) {
       available: container.CapacityFree,
       apfs: true,
     };
-  } catch {
+  } catch (e) {
+    if (e.message === unknownHfs) throw e;
     throw Error("无法核实卷配额与空间池，已停止");
   }
 }
@@ -84,9 +109,9 @@ async function capacity(target, profile, db, count = 2, settled = {}) {
   const query = async () => {
     const [t, l] = await Promise.all([fs.stat(target), fs.stat(profile)]);
     if (t.dev !== l.dev) return Promise.all([volume(target), volume(profile)]);
-    // 同卷只取一次配额快照，避免把同一卷前后两个读数当成独立预算。
+    // APFS 共享卷配额。HFS+ 新建文件可能继承不同目录的组，两个位置都要查。
     const v = await volume(target);
-    return [v, v];
+    return [v, v.apfs || target === profile ? v : await volume(profile)];
   };
   const [v, p] = await query();
   const a = plan(db, v.block, count),
@@ -175,4 +200,4 @@ async function capacity(target, profile, db, count = 2, settled = {}) {
     },
   };
 }
-module.exports = { capacity, plan, volume };
+module.exports = { capacity, plan, volume, unknownHfs };

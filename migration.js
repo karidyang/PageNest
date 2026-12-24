@@ -16,7 +16,7 @@ const {
   mapping,
   envelope,
 } = require("./library");
-const { capacity } = require("./capacity");
+const { capacity, unknownHfs } = require("./capacity");
 const { inspect, rootId, bind, load } = require("./protection");
 const hash = (data) =>
   createHash("sha256").update(JSON.stringify(data)).digest("hex");
@@ -72,6 +72,7 @@ async function hold(parent, p, fn) {
         throw Object.assign(Error("不支持克隆"), {
           code: Number(result.split(" ")[1]),
         });
+      ensure(result !== "unknown-hfs", unknownHfs);
       ensure(result !== "insufficient", "临发布卷或共享池空间不足，未发布");
       ensure(result === expected, "失锁、目标已占用或持久化失败，请保留现场");
       await check();
