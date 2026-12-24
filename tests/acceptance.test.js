@@ -21,6 +21,7 @@ async function fixture(t, cross = false) {
   const save = (files = [], overrides = {}, progress) =>
     lib.save(
       {
+        transfer: "move",
         title: "",
         text: "",
         note: "备注",

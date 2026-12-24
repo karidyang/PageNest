@@ -224,6 +224,10 @@ async function dispatch(cmd, a) {
       }
       return { result, errors, db: lib.db };
     }
+    case "split": {
+      const ids = await lib.split(a.id, a.rev);
+      return { ids, db: lib.db };
+    }
     case "organize":
     case "undo": {
       const undo = cmd === "undo";

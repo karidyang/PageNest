@@ -16,6 +16,7 @@ async function fixture(t) {
   const save = (files = [], props = {}, progress) =>
     lib.save(
       {
+        transfer: "move",
         text: "按料抵扣\n正文",
         title: "",
         files,
@@ -192,4 +193,107 @@ test("拒绝软链接、越界名称、过期目标和无内容的条目", async
   await assert.rejects(save([f], { p: 2 }));
   await assert.rejects(save([], { title: "无内容", text: "  " }));
   await fs.access(f.source);
+});
+
+test("默认复制独立文件，取消、重试、重启均没有可清理来源", async (t) => {
+  const { lib, source, save, restart } = await fixture(t);
+  const files = [
+    await source("甲/附件.txt", "甲"),
+    await source("乙/附件.txt", "乙"),
+  ];
+  await assert.rejects(
+    save(files, { transfer: "copy" }, (_, n) => {
+      if (n) throw Error("取消");
+    }),
+    /取消/,
+  );
+  assert.equal(lib.db.items.length, 0);
+  await save(files, { transfer: undefined });
+  const next = await restart();
+  for (const [j, f] of next.db.items[0].files.entries()) {
+    assert.equal(f.pending, undefined);
+    await assert.rejects(next.clean(f.key));
+    assert.equal(await fs.readFile(files[j].source, "utf8"), "甲乙"[j]);
+    await fs.writeFile(files[j].source, "新内容");
+    assert.equal(await fs.readFile(await next.verify(f), "utf8"), "甲乙"[j]);
+  }
+});
+test("拆分原子复用同名附件，保留历史和共享信息，拦截过期或重复提交", async (t) => {
+  const { root, lib, source, save, restart } = await fixture(t);
+  const files = await Promise.all(
+    ["甲", "乙", "丙", "丁", "旧"].map((n) => source(n + "/同名.txt", n)),
+  );
+  await save(files, {
+    title: "资料标题",
+    tags: "标签",
+    summary: "摘要",
+    transfer: "copy",
+  });
+  await save(lib.db.items[0].files.slice(0, 4), { id: 1, title: "资料标题" });
+  await lib.commit((db) => {
+    db.items[0].fav = true;
+  });
+  const before = structuredClone(lib.db),
+    r = before.items[0],
+    rev = before.rev;
+  await assert.rejects(lib.split(1, rev - 1), /变化/);
+  const rename = fs.rename;
+  t.mock.method(fs, "rename", async (p, q) => {
+    if (q.endsWith("library.json")) throw Error("注入写入失败");
+    return rename(p, q);
+  });
+  await assert.rejects(lib.split(1, rev), /注入/);
+  t.mock.restoreAll();
+  assert.deepEqual((await restart()).db, before);
+  await lib.split(1, rev);
+  await assert.rejects(lib.split(1, rev));
+  await assert.rejects(lib.split(1, lib.db.rev));
+  const next = await restart();
+  assert.equal(next.db.items.length, 4);
+  assert.equal(next.db.items[0].title, r.title);
+  assert.equal(next.db.items[0].id, r.id);
+  assert.deepEqual(
+    next.db.items.flatMap((x) => x.removed),
+    r.removed,
+  );
+  for (const [j, a] of next.db.items.entries()) {
+    assert.deepEqual(a.files, [r.files[j]]);
+    for (const k of [
+      "p",
+      "dir",
+      "created",
+      "text",
+      "note",
+      "tags",
+      "summary",
+      "src",
+      "fav",
+    ])
+      assert.equal(a[k], r[k]);
+    assert.equal(
+      await fs.readFile(await next.verify(a.files[0]), "utf8"),
+      "甲乙丙丁"[j],
+    );
+  }
+  const b = join(root, "备份");
+  await fs.mkdir(b);
+  await next.backup(b);
+  const restored = await Library.restore(b, join(root, "还原"));
+  assert.deepEqual(restored.db.items, next.db.items);
+});
+test("待处理移动、回收中或缺失附件拒绝拆分", async (t) => {
+  const { lib, source, save } = await fixture(t);
+  t.mock.method(lib, "clean", async () => {
+    throw Error("待核对");
+  });
+  await save([await source("a"), await source("b")], { transfer: "move" });
+  await assert.rejects(lib.split(1, lib.db.rev), /核对/);
+  t.mock.restoreAll();
+  for (const f of lib.db.items[0].files) await lib.clean(f.key);
+  await lib.commit((db) => (db.items[0].deleted = 1));
+  await assert.rejects(lib.split(1, lib.db.rev));
+  await lib.commit((db) => (db.items[0].deleted = false));
+  await fs.unlink(await lib.file(lib.db.items[0].files[1]));
+  await assert.rejects(lib.split(1, lib.db.rev));
+  assert.equal(lib.db.items.length, 1);
 });

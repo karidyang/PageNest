@@ -365,7 +365,8 @@ let plan = [],
   initialForm = "",
   discarding = false,
   purgeIds = null,
-  multiMode = "combo",
+  multiMode = "split",
+  transfer = "copy",
   perFile = [];
 let suggestionCache;
 const suggestions = () => {
@@ -551,7 +552,12 @@ function formState() {
       .map((id) => $(id).value)
       .concat(
         draft.map((f) => [f.key || f.ticket, f.name, f.size]),
-        [multiMode, ...perFile.map((v) => v.to), !!$("syncName")?.checked],
+        [
+          transfer,
+          multiMode,
+          ...perFile.map((v) => v.to),
+          !!$("syncName")?.checked,
+        ],
       ),
   );
 }
@@ -663,18 +669,7 @@ function multiBox() {
     return;
   }
   const fs = draft;
-  let html =
-    '<div class="multimode"><span class="small">' +
-    fs.length +
-    ' 个文件保存方式</span><div class="seg" role="group" aria-label="多文件保存方式"><button data-a="mode:combo" aria-pressed="' +
-    (multiMode === "combo") +
-    '" class="' +
-    (multiMode === "combo" ? "sel" : "") +
-    '">合成一条组合资料</button><button data-a="mode:split" aria-pressed="' +
-    (multiMode === "split") +
-    '" class="' +
-    (multiMode === "split" ? "sel" : "") +
-    '">分别保存</button></div></div>';
+  let html = "";
   if (multiMode === "split") {
     perFile = fs.map((f) => {
       let old = perFile.find((v) => v.f === f);
@@ -691,7 +686,7 @@ function multiBox() {
           };
     });
     html +=
-      '<p class="small">每份文件各存为一条资料并单独分类；正文和备注会复制到每一条。</p>' +
+      '<p class="small">每个文件单独分类，标题留空时使用文件名。正文、备注、来源、标签和摘要将复制到各条。</p>' +
       perFile
         .map((v, j) => {
           const [cls, label] = LEVEL[v.rc.level];
@@ -1088,7 +1083,9 @@ function standardPreview(r) {
       ? "聊天摘录"
       : r.kind === "文件"
         ? "本地附件"
-        : "文字笔记") +
+        : r.kind === "组合资料"
+          ? "组合资料"
+          : "文字笔记") +
     "</div><p>" +
     (t || esc(r.files.map((f) => f.name).join("、")) || "暂无正文") +
     "</p></div></div>"
@@ -1204,6 +1201,13 @@ function detail(r) {
     '</small><p class="detailtext">' +
     esc(r.text) +
     "</p>" +
+    (!r.deleted && r.files.length > 1
+      ? '<div class="row split-action"><span class="grow">' +
+        r.files.length +
+        " 个附件</span>" +
+        btn("split:" + r.id, "一键拆分") +
+        "</div>"
+      : "") +
     attachmentList(r) +
     (r.tags || r.summary
       ? '<p class="detailtext">' +
@@ -1444,7 +1448,7 @@ function sourceBar() {
     tileIcon(2, "up") +
     '<div class="grow"><h3 class="q-title">收集资料</h3><p class="q-desc">把文件拖到这里，或按 ' +
     shortcut +
-    " 粘贴聊天和截图。移动原件前会再确认一次。</p></div></div>" +
+    " 粘贴聊天和截图。默认复制并保留原件，多文件默认分别保存。</p></div></div>" +
     '<div class="q-actions"><button class="btn accent" data-a="chooseFiles">' +
     i("up") +
     '选择文件</button><button class="btn" data-a="add">' +
@@ -1872,7 +1876,8 @@ function capture(
   autoFilled = false;
   draftModel = train(r?.id || 0);
   basePath = pathValue(r ? r.p : p, r ? r.dir : h);
-  multiMode = "combo";
+  multiMode = "split";
+  transfer = "copy";
   perFile = [];
   working = r?.id || 0;
   draft = r ? [...r.files] : [];
@@ -1894,7 +1899,7 @@ function capture(
         .join("") +
       '</select></div></div><label for="text">正文</label><textarea id="text" placeholder="粘贴聊天记录，或写下临时想法…"></textarea><button class="collect" data-a="pick">' +
       i("clip") +
-      '拖入或选择附件，可添加多个</button><div id="files"></div><div id="multiBox"></div><label for="src">来源</label><input id="src" placeholder="未知"><label for="note">备注</label><input id="note" placeholder="补充说明或下一步安排"><details id="metadata"><summary>标签与摘要</summary><label for="tags">标签</label><input id="tags" maxlength="200"><label for="summary">摘要</label><textarea id="summary" maxlength="400"></textarea></details></div><div id="moveNote" aria-live="polite"></div><div class="row actions"><small class="grow">仅保存在本机</small><button class="outline" data-a="cancel">取消</button><button class="primary" id="saveBtn" data-a="save">' +
+      '拖入或选择附件，可添加多个</button><div id="files"></div><div id="multiBox"></div><label for="src">来源</label><input id="src" placeholder="未知"><label for="note">备注</label><input id="note" placeholder="补充说明或下一步安排"><details id="metadata"><summary>标签与摘要</summary><label for="tags">标签</label><input id="tags" maxlength="200"><label for="summary">摘要</label><textarea id="summary" maxlength="400"></textarea></details></div><div id="importOptions"></div><div id="moveNote" aria-live="polite"></div><div class="row actions"><small class="grow">仅保存在本机</small><button class="outline" data-a="cancel">取消</button><button class="primary" id="saveBtn" data-a="save">' +
       (r ? "保存修改" : "保存资料") +
       "</button></div>",
   );
@@ -2113,6 +2118,19 @@ async function act(a) {
       $("dest").value = basePath;
       draftHints();
       renameUI();
+      break;
+    case "transfer":
+      transfer = x;
+      updateMove();
+      break;
+    case "split":
+      previewSplit(r);
+      break;
+    case "backDetail":
+      showDetail(x);
+      break;
+    case "splitConfirm":
+      await confirmSplit(r);
       break;
     case "mode":
       multiMode = x;

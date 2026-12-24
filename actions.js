@@ -495,10 +495,61 @@ async function addFiles(fs) {
     loading--;
   }
 }
+function importOptions(n) {
+  const group = (cmd, label, choices, current) =>
+    '<div class="seg ' +
+    (cmd === "mode" ? "multimode" : "") +
+    '" role="group" aria-label="' +
+    label +
+    '">' +
+    choices
+      .map(
+        ([key, name]) =>
+          '<button data-a="' +
+          cmd +
+          ":" +
+          key +
+          '" aria-pressed="' +
+          (current === key) +
+          '" class="' +
+          (current === key ? "sel" : "") +
+          '">' +
+          name +
+          "</button>",
+      )
+      .join("") +
+    "</div>";
+  $("importOptions").innerHTML =
+    (isMulti()
+      ? group(
+          "mode",
+          "多文件保存方式",
+          [
+            ["split", "分别保存"],
+            ["combo", "合成一条组合资料"],
+          ],
+          multiMode,
+        )
+      : "") +
+    (n
+      ? group(
+          "transfer",
+          "原件处理方式",
+          [
+            ["copy", "复制到库"],
+            ["move", "移动原件"],
+          ],
+          transfer,
+        )
+      : "");
+}
 function updateMove() {
   const fs = freshFiles(),
     n = fs.length,
+    moving = transfer === "move",
     split = isMulti() && multiMode === "split";
+  importOptions(n);
+  const count = split ? perFile.length : 1;
   const target = (f) =>
     pathName(
       ...(split
@@ -509,24 +560,39 @@ function updateMove() {
         : destParts()),
     );
   const copies = draft.filter((f) => f.clip).length;
-  const paths = [...new Set(fs.map(target))];
+  const paths = [...new Set(draft.filter((f) => !f.key).map(target))];
   const route = paths.length > 1 ? paths.length + " 个目标位置" : paths[0];
-  const details = fs
-    .map((f) => esc(f.source) + " → " + esc(target(f)))
+  const details = draft
+    .filter((f) => !f.key)
+    .map((f) => esc(f.source || f.name) + " → " + esc(target(f)))
     .join("<br>");
+  const how = working
+    ? "更新"
+    : split
+      ? "分别保存"
+      : isMulti()
+        ? "合成"
+        : "保存";
+  const label = how + " " + count + " 条";
   $("moveNote").innerHTML =
     (n
-      ? '<div class="movebox"><b>将移动 ' +
-        n +
-        ' 个原件，原位置不再保留</b><div class="routeLine" tabindex="0">移至 ' +
+      ? '<div class="movebox ' +
+        (moving ? "" : "copy-note") +
+        '"><b>' +
+        label +
+        " · " +
+        (moving
+          ? "移动 " + n + " 个原件，原位置不再保留"
+          : "复制 " + n + " 个文件，保留原件") +
+        '</b><div class="routeLine" tabindex="0">保存至 ' +
         esc(route) +
         "</div>" +
-        (n === 1
+        (n === 1 && !copies
           ? '<div class="origin" tabindex="0">来源 · ' +
             esc(fs[0].source) +
             "</div>"
           : '<details class="sources"><summary>核对 ' +
-            n +
+            (n + copies) +
             ' 份来源和完整目标路径</summary><div tabindex="0">' +
             details +
             "</div></details>") +
@@ -535,11 +601,23 @@ function updateMove() {
         "</small></div>"
       : "") +
     (copies
-      ? "<small>保存收到的副本 " + copies + " 份，不移除原件</small>"
+      ? "<small>" +
+        (n ? "另存" : label + " · 保存") +
+        "收到的副本 " +
+        copies +
+        " 份，不移除原件" +
+        (n ? "" : " · " + esc(route)) +
+        "</small>"
       : "");
-  $("saveBtn").textContent =
-    (split ? "分别保存 " + perFile.length + " 条 · " : "") +
-    (n ? "移动 " + n + " 个原件" : working ? "保存修改" : "保存资料");
+  $("saveBtn").textContent = n
+    ? label +
+      " · " +
+      (moving ? "移动 " + n + " 个原件" : "复制 " + n + " 个文件")
+    : working
+      ? "保存修改"
+      : isMulti()
+        ? label
+        : "保存资料";
   document.querySelector(".form-capture .actions small").textContent =
     "仅保存在本机";
 }
@@ -560,12 +638,17 @@ async function save() {
       ? newDiskName(get(working), title).name
       : null;
   const groups = split
-    ? perFile.map((v) => ({ files: [v.f], title: v.f.name, to: v.to }))
+    ? perFile.map((v) => ({
+        files: [v.f],
+        title: title ? title + " · " + v.f.name : v.f.name,
+        to: v.to,
+      }))
     : [{ files: draft, title, to: $("dest").value }];
   const inputs = groups.map((g) => {
     const [p, dir] = g.to.split("|").map(Number);
     return {
       id: working,
+      transfer,
       title: g.title,
       tags: $("tags").value.trim(),
       summary: $("summary").value.trim(),
@@ -584,7 +667,9 @@ async function save() {
       })),
     };
   });
-  const n = freshFiles().length;
+  const n = freshFiles().length,
+    copies = draft.filter((f) => f.clip).length,
+    moving = transfer === "move";
   saving = true;
   $("overlay").inert = true;
   $("guard").innerHTML =
@@ -602,6 +687,22 @@ async function save() {
   sync(db);
   const made = result.map((v) => get(v.id)),
     pending = result.flatMap((v) => v.errors);
+  const imported = result.flatMap((v) => inputs[v.index].files);
+  const processed = imported.filter((f) => f.ticket).length,
+    clips = imported.filter((f) => f.bytes).length;
+  const left = made
+    .flatMap((r) => r.files)
+    .filter((f) => f.pending && !imported.some((g) => g.key === f.key)).length;
+  const status =
+    "已保存 " +
+    made.length +
+    " 条" +
+    (processed
+      ? moving
+        ? " · 已移入 " + (processed - left) + " 个原件 · 未移除 " + left + " 个"
+        : " · 已复制 " + processed + " 个文件 · 原件保留"
+      : "") +
+    (clips ? " · 已存副本 " + clips + " 份" : "");
   const summary = made
     .map((r) => r.title + " → " + pathName(r.p, r.dir))
     .join("\n");
@@ -620,16 +721,26 @@ async function save() {
     }
     $("moveNote").insertAdjacentHTML(
       "afterbegin",
-      '<div class="liberr">已保存 ' +
-        made.length +
-        " 条，待处理 " +
+      '<div class="liberr">' +
+        status +
+        " · 待处理 " +
         failed.length +
-        ' 条。请检查文件或更改位置后重试。<div class="detailtext">' +
+        " 条（" +
+        failed.flatMap((g) => g.files).filter((f) => !f.key).length +
+        " 个文件）。" +
+        '未提交的来源不移除，请核对后重试。<div class="detailtext">' +
         esc(
           [
             summary,
             ...pending,
-            ...errors.map((v) => groups[v.index].title + " " + v.message),
+            ...errors.map(
+              (v) =>
+                groups[v.index].files.map((f) => f.name).join("、") +
+                " → " +
+                pathName(...groups[v.index].to.split("|").map(Number)) +
+                " · " +
+                v.message,
+            ),
           ].join("\n"),
         ) +
         "</div></div>",
@@ -645,46 +756,107 @@ async function save() {
     .querySelector('[data-id="' + selected + '"]')
     ?.scrollIntoView({ block: "nearest" });
   if (!n && !split && !pending.length)
-    return msg("已保存至 " + pathName(first.p, first.dir));
-  const left = made
-    .flatMap((r) => r.files)
-    .filter(
-      (f) =>
-        f.pending &&
-        inputs.some(
-          (g) =>
-            g.files.some((v) => v.ticket) &&
-            !g.files.some((v) => v.key === f.key),
-        ),
-    ).length;
+    return msg(
+      "已保存 1 条" +
+        (copies ? " · 已存副本 " + copies + " 份" : "") +
+        " · " +
+        pathName(first.p, first.dir),
+    );
+  showSaved(
+    made,
+    pending.length
+      ? "已保存，请核对原件"
+      : n
+        ? moving
+          ? "移动完成"
+          : "复制完成"
+        : "分别保存完成",
+    status,
+    pending,
+  );
+}
+function showSaved(rows, title, status, errors = []) {
   openDialog(
     "done",
-    pending.length ? "已保存，请核对原件" : n ? "移动完成" : "分别保存完成",
-    '<div class="movebox">已保存 ' +
-      made.length +
-      " 条 · 已移入 " +
-      Math.max(0, n - left) +
-      " 个原件 · 未移除 " +
-      left +
-      ' 个</div><p class="detailtext">' +
-      esc(pending.join("\n")) +
-      "</p>" +
-      made
+    title,
+    '<div class="movebox">' +
+      esc(status) +
+      "</div>" +
+      (errors.length
+        ? '<p class="detailtext">' + esc(errors.join("\n")) + "</p>"
+        : "") +
+      rows
         .map(
           (r) =>
-            '<div class="row route"><span class="grow">' +
+            '<div class="row route"><span class="grow"><b>' +
             esc(r.title) +
-            " → " +
+            "</b><br><small>" +
             esc(pathName(r.p, r.dir)) +
-            "</span>" +
+            "</small></span>" +
             btn("detail:" + r.id, "查看资料") +
-            "</div>",
+            "</div>" +
+            (r.files.length > 1 ||
+            (r.files[0]?.name !== r.title && r.files.length)
+              ? '<ol class="saved-files">' +
+                r.files.map((f) => "<li>" + esc(f.name) + "</li>").join("") +
+                "</ol>"
+              : ""),
         )
         .join("") +
       '<div class="row actions">' +
       btn("close", "完成", "primary") +
       "</div>",
   );
+}
+function previewSplit(r) {
+  if ([...r.files, ...r.removed].some((f) => f.pending))
+    return msg("请先核对待处理原件，已移除附件可先恢复再核对");
+  openDialog(
+    "split",
+    "拆分组合资料",
+    '<div class="movebox copy-note">将 1 条资料拆为 ' +
+      r.files.length +
+      " 条 · " +
+      esc(pathName(r.p, r.dir)) +
+      "</div>" +
+      '<p class="detailtext">' +
+      esc(r.title) +
+      '</p><ol class="saved-files">' +
+      r.files.map((f) => "<li>" + esc(f.name) + "</li>").join("") +
+      "</ol>" +
+      "<p>每条保留正文、备注、来源、标签、摘要、收藏和创建时间。第一条沿用原标题并保留已移除附件的恢复入口，其余以文件名命名。</p>" +
+      '<p class="small">原组合由这些条目替代。仅调整库内关联，不复制文件，不动外部原件。拆分无法直接撤销。</p>' +
+      '<div class="row actions"><div class="grow"></div>' +
+      btn("backDetail:" + r.id, "取消") +
+      btn(
+        "splitConfirm:" + r.id,
+        "确认拆分为 " + r.files.length + " 条",
+        "primary",
+      ) +
+      "</div>",
+  );
+}
+async function confirmSplit(r) {
+  if (saving || modal !== "split") return;
+  saving = true;
+  $("overlay").inert = true;
+  $("guard").innerHTML =
+    '<div class="cover"><section class="dialog">正在核对附件…</section></div>';
+  try {
+    const { ids, db } = await call("split", { id: r.id, rev: settings.rev });
+    sync(db);
+    selected = r.id;
+    go(r.p < 0 ? "inbox" : "p" + r.p, r.dir);
+    showSaved(
+      ids.map((id) => get(id)),
+      "拆分完成",
+      "已拆分为 " + ids.length + " 条 · 每条 1 个附件 · 原文件未移动",
+    );
+  } finally {
+    $("guard").innerHTML = "";
+    $("overlay").inert = false;
+    saving = false;
+  }
 }
 function lookup() {
   const q = $("q").value.trim().toLowerCase();

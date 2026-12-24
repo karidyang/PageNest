@@ -98,6 +98,7 @@ const fs = require("node:fs/promises"),
     await fs.writeFile(root + "/口径.md", "# 指标\n**口径**");
     await w.setInputFiles("#upload", root + "/口径.md");
     await w.waitForSelector(".movebox");
+    await click("transfer:move");
     await app.evaluate(({ BrowserWindow }) =>
       BrowserWindow.getAllWindows()[0].setSize(820, 640),
     );
@@ -160,6 +161,7 @@ const fs = require("node:fs/promises"),
     await fs.writeFile(root + "/甲.txt", "甲");
     await fs.writeFile(root + "/乙.txt", "乙");
     await w.setInputFiles("#upload", [root + "/甲.txt", root + "/乙.txt"]);
+    await click("transfer:move");
     await click("mode:split");
     await w.selectOption("#pf1", "0|1");
     await click("mode:combo");

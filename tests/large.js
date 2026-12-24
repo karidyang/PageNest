@@ -17,6 +17,7 @@ const { Library, exists } = require("../library");
     try {
       await lib.save(
         {
+          transfer: "move",
           p: -1,
           dir: 0,
           title: "",

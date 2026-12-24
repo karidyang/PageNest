@@ -2529,3 +2529,31 @@ summary::-webkit-details-marker {
   margin-top: 12px;
   font-size: 13px;
 }
+
+#importOptions:not(:empty) {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--stroke);
+}
+#importOptions .seg {
+  margin: 0;
+  gap: 2px;
+}
+#importOptions .sel {
+  color: var(--accent);
+}
+.movebox.copy-note {
+  background: var(--success-bg);
+}
+.split-action {
+  margin: 12px 0;
+}
+.saved-files {
+  margin: 8px 0 14px;
+  padding-left: 26px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}

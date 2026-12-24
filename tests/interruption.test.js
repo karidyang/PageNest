@@ -4,7 +4,13 @@ const fs = require("node:fs/promises"),
   path = require("node:path");
 const { spawn } = require("node:child_process");
 const { Library, exists } = require("../library");
-for (const phase of ["stage", "registered", "partial"]) {
+for (const phase of [
+  "stage",
+  "registered",
+  "partial",
+  "copy-stage",
+  "copy-registered",
+]) {
   test("导入期间强制结束子进程后打开资料库 · " + phase, async (t) => {
     const root = await fs.mkdtemp(path.resolve(".test-kill-"));
     t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -24,7 +30,10 @@ const {Library}=require('./library')
  const crash=()=>process.kill(process.pid,'SIGKILL')
  let i=0
  lib.clean=async key=>{if(phase==='registered'||phase==='partial'&&++i===2)crash();return clean(key)}
- await lib.save({title:'崩溃恢复',text:'',src:'',note:'',p:-1,dir:0,files},(name,n)=>{if(n&&phase==='stage')crash()})
+ const copy=phase.startsWith('copy-')
+ const commit=lib.commit.bind(lib)
+ lib.commit=async fn=>{const x=await commit(fn);if(phase==='copy-registered'&&lib.db.items.length)crash();return x}
+ await lib.save({transfer:copy?'copy':'move',title:'崩溃恢复',text:'',src:'',note:'',p:-1,dir:0,files},(name,n)=>{if(n&&phase.endsWith('stage'))crash()})
 })()
 `,
         phase,
@@ -39,12 +48,13 @@ const {Library}=require('./library')
       signal === "SIGKILL" || (process.platform === "win32" && code !== 0),
     );
     const next = await Library.open(library.root, "local");
-    assert.equal(next.db.items.length, phase === "stage" ? 0 : 1);
+    assert.equal(next.db.items.length, phase.endsWith("stage") ? 0 : 1);
     assert.equal(await exists(path.join(root, "a")), phase !== "partial");
     assert.equal(await exists(path.join(root, "b")), true);
-    if (phase !== "stage") {
+    if (!phase.endsWith("stage")) {
       for (const f of next.db.items[0].files) {
         assert.equal(await fs.readFile(await next.verify(f), "utf8"), f.name);
+        if (phase.startsWith("copy-")) assert.equal(f.pending, undefined);
         if (f.pending) await next.clean(f.key);
       }
       assert.equal(
@@ -91,7 +101,7 @@ fs.rename=async(from,to)=>{
 };
 fs.link=async(from,to)=>{await link(from,to);if(to===p&&phase==='恢复建链后')crash()};
 fs.unlink=async file=>{await unlink(file);if(file.endsWith('original')&&phase==='隔离清理后')crash()};
-await lib.save({title:'测试',text:'',note:'',src:'',p:-1,dir:0,files:[f]});
+await lib.save({transfer:'move',title:'测试',text:'',note:'',src:'',p:-1,dir:0,files:[f]});
 })()
 `,
         phase,
@@ -127,4 +137,64 @@ await lib.save({title:'测试',text:'',note:'',src:'',p:-1,dir:0,files:[f]});
     assert.equal(next.db.items.length, 1);
     assert.equal(await fs.readFile(await next.verify(f), "utf8"), "旧版本");
   });
+}
+
+for (const published of [false, true]) {
+  test(
+    "拆分清单替换" + (published ? "后" : "前") + "强制退出，重启只出现完整状态",
+    async (t) => {
+      const root = await fs.mkdtemp(path.resolve(".test-split-kill-"));
+      t.after(() => fs.rm(root, { recursive: true, force: true }));
+      const lib = await Library.create(path.join(root, "库"));
+      const files = ["甲", "乙", "丙", "丁"].map((name) => ({
+        name,
+        bytes: Buffer.from(name),
+        size: 3,
+      }));
+      await lib.save({
+        title: "旧组合",
+        text: "",
+        note: "",
+        src: "",
+        p: -1,
+        dir: 0,
+        files,
+      });
+      const child = spawn(
+        process.execPath,
+        [
+          "-e",
+          `
+const fs=require('node:fs/promises'),{Library}=require('./library')
+;(async()=>{
+const lib=await Library.open(process.argv[1]),rename=fs.rename
+fs.rename=async(p,q)=>{
+ if(!q.endsWith('library.json'))return rename(p,q)
+ if(process.argv[2]==="true")await rename(p,q)
+ process.kill(process.pid,'SIGKILL')
+}
+await lib.split(1,lib.db.rev)
+})()
+`,
+          lib.root,
+          String(published),
+        ],
+        { stdio: "inherit" },
+      );
+      const [code, signal] = await new Promise((resolve) =>
+        child.on("exit", (...args) => resolve(args)),
+      );
+      assert.ok(
+        signal === "SIGKILL" || (process.platform === "win32" && code !== 0),
+      );
+      const next = await Library.open(lib.root);
+      assert.equal(next.db.items.length, published ? 4 : 1);
+      assert.deepEqual(
+        next.db.items.flatMap((r) => r.files),
+        lib.db.items[0].files,
+      );
+      for (const f of next.db.items.flatMap((r) => r.files))
+        await next.verify(f);
+    },
+  );
 }

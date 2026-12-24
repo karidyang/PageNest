@@ -381,7 +381,7 @@ class Library {
     );
     return p;
   }
-  async describe(p) {
+  async describe(p, moving = false) {
     const id = await identity(p),
       real = await fs.realpath(p);
     const pending = this.db.items.find((r) =>
@@ -406,9 +406,15 @@ class Library {
       "请先在原资料详情核对隔离文件",
     );
     await outsideLibraries(dirname(real));
-    ensure((await fs.stat(real)).mode & 0o222, "文件只读，请先另存到可写位置");
-    await fs.access(real, constants.R_OK | constants.W_OK);
-    await fs.access(dirname(real), constants.W_OK);
+    await fs.access(real, constants.R_OK);
+    if (moving) {
+      ensure(
+        (await fs.stat(real)).mode & 0o222,
+        "文件只读，请先另存到可写位置",
+      );
+      await fs.access(real, constants.W_OK);
+      await fs.access(dirname(real), constants.W_OK);
+    }
     ensure(safeName(basename(real)), "文件名不兼容，请先另存");
     return {
       source: real,
@@ -604,12 +610,12 @@ class Library {
         const p = await this.file(f);
         if (await exists(p)) {
           // 进程外中断时来源可能已被移走，不能删除可能是唯一副本的暂存内容。
+          const origin = f.pending || f.copySource;
           const uncertain =
             afterCrash &&
-            (!f.pending ||
-              f.signature !== this.sign(f) ||
-              (await identity(f.pending.source).catch(() => null)) !==
-                f.pending.id);
+            (!origin ||
+              f.signature !== this.sign({ ...f, pending: origin }) ||
+              (await identity(origin.source).catch(() => null)) !== origin.id);
           if (uncertain) {
             const dir = await fs.mkdtemp(join(this.root, "待核对-"));
             await fs.rename(p, join(dir, f.name));
@@ -627,6 +633,8 @@ class Library {
     await this.commit((db) => delete db.stage);
   }
   async save(input, progress = () => {}) {
+    // 只有本次明确选择移动才登记清理任务，旧清单中待核对的移动仍沿用原签名。
+    const moving = input.transfer === "move";
     let { id, title, text, note, src, p, dir, kind, files, rename } = input;
     checkDest(this.db, p, dir);
     ensure(text.trim() || files.length, "请输入正文或添加附件");
@@ -717,8 +725,10 @@ class Library {
         db.stage = fresh.map(({ a, f }) => {
           const stage = { key: a.key, name: a.name };
           if (f.source && !f.copy) {
-            stage.pending = { source: f.source, id: f.identity };
-            stage.signature = this.sign(stage);
+            const origin = { source: f.source, id: f.identity };
+            if (moving) stage.pending = origin;
+            else stage.copySource = origin;
+            stage.signature = this.sign({ ...stage, pending: origin });
           }
           return stage;
         });
@@ -736,10 +746,10 @@ class Library {
             const source = f.copy ? await this.verify(f.copy) : f.source;
             if (!f.copy) {
               ensure(
-                (await this.describe(source)).identity === f.identity,
+                (await this.describe(source, moving)).identity === f.identity,
                 "原件发生变化，请重新添加",
               );
-              a.pending = { source, id: f.identity };
+              if (moving) a.pending = { source, id: f.identity };
             }
             a.hash = await stream(source, dest, (n) =>
               progress(a.name, n, a.size),
@@ -768,7 +778,7 @@ class Library {
         await syncDir(join(this.root, "files"));
         for (const { a, f } of fresh) {
           if (fresh.length > 1) await this.verify(a);
-          if (a.pending)
+          if (f.source && !f.copy)
             ensure(
               (await identity(f.source)) === f.identity,
               a.name + " 原件已变化，请重新添加",
@@ -802,6 +812,45 @@ class Library {
     if (this.db.garbage)
       await this.sweep().catch((e) => errors.push(e.message));
     return { id: r.id, errors };
+  }
+  async split(id, rev) {
+    const r = record(this.db, id);
+    ensure(
+      this.db.rev === rev && !r.deleted && r.files.length > 1,
+      "资料已变化，请重新打开",
+    );
+    ensure(
+      ![...r.files, ...r.removed].some((f) => f.pending),
+      "请先在资料详情核对待处理原件",
+    );
+    for (const f of r.files) await this.verify(f);
+    // 一次替换清单，每个附件只归属一条。保留原 ID 可让移除记录仍在第一条恢复。
+    return this.commit((db) => {
+      ensure(db.rev === rev, "资料已变化，请重新打开");
+      const index = db.items.findIndex((x) => x.id === id),
+        old = db.items[index],
+        updated = Date.now();
+      const rows = old.files.map((f, i) => ({
+        ...old,
+        id: i ? ++db.seq : id,
+        title: i ? f.name : old.title,
+        kind: classify([f], old.text, old.kind),
+        files: [f],
+        removed: i ? [] : old.removed,
+        updated,
+        moveRev: i ? 0 : (old.moveRev || 0) + 1,
+      }));
+      db.items = db.items
+        .slice(0, index)
+        .concat(rows, db.items.slice(index + 1));
+      // 原归档撤销不能只搬走拆分后的第一条。
+      if (db.undo) {
+        db.undo.moves = db.undo.moves.filter((m) => m.id !== id);
+        db.undo.count = db.undo.moves.length;
+        if (!db.undo.count) db.undo = null;
+      }
+      return rows.map((x) => x.id);
+    });
   }
   async organize(moves, undo = false) {
     const successes = [],

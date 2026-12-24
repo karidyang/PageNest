@@ -359,6 +359,7 @@ async function seed(root) {
     await size(820, 640);
     await drop(".drop-pad", [files[0]]);
     await wait(".movebox");
+    await click("transfer:move");
     assert.match(await text("#saveBtn"), /移动 1 个原件/);
     await key("Meta+Enter");
     await fs.access(files[0]);
@@ -369,6 +370,8 @@ async function seed(root) {
     await fs.access(files[0]);
     await size(1440, 900);
     await drop(".drop-pad", files);
+    await click("mode:combo");
+    await click("transfer:move");
     await w.waitForFunction(() =>
       $("saveBtn")?.textContent.includes("5 个原件"),
     );
@@ -392,6 +395,8 @@ async function seed(root) {
     await fill("note", "备注");
     await w.selectOption("#dest", "0|8");
     await w.setInputFiles("#upload", files.slice(0, 2));
+    await click("mode:combo");
+    await click("transfer:move");
     await wait(".movebox");
     for (const how of [
       esc,
@@ -670,6 +675,7 @@ async function seed(root) {
     await fs.mkdir(folder);
     await fs.writeFile(local, "原文");
     await w.setInputFiles("#upload", local);
+    await click("transfer:move");
     await wait(".movebox");
     if (process.platform !== "win32") {
       // 获取票据后撤销权限，确认失败不会丢弃草稿。
@@ -726,6 +732,8 @@ async function seed(root) {
       await fs.writeFile(file, "仅校验交接路径，不交给系统解析");
     await click("add");
     await w.setInputFiles("#upload", paths);
+    await click("mode:combo");
+    await click("transfer:move");
     await wait(".movebox");
     await click("save");
     await wait(".form-done");
@@ -765,6 +773,7 @@ async function seed(root) {
     await fill("text", "分别保存上下文");
     await w.setInputFiles("#upload", [one, two]);
     await wait(".multimode");
+    await click("transfer:move");
     await click("mode:split");
     await w.selectOption("#pf0", "0|0");
     await w.selectOption("#pf1", "-1|0");
