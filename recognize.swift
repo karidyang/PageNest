@@ -178,7 +178,23 @@ func verticalText(_ image: CGImage) -> [String] {
     return lines
 }
 
-func recognize(_ image: CGImage) -> [Line]? {
+// 由调用方明确持有输入缓冲，避免每页隐式转换另建长期驻留的像素副本。
+func inputBuffer(_ image: CGImage) -> CVPixelBuffer? {
+    var output: CVPixelBuffer?
+    let width = image.width, height = image.height
+    guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &output) == kCVReturnSuccess,
+          let pixels = output, CVPixelBufferLockBaseAddress(pixels, []) == kCVReturnSuccess else { return nil }
+    defer { CVPixelBufferUnlockBaseAddress(pixels, []) }
+    guard let address = CVPixelBufferGetBaseAddress(pixels),
+          let ctx = CGContext(data: address, width: width, height: height, bitsPerComponent: 8,
+                        bytesPerRow: CVPixelBufferGetBytesPerRow(pixels), space: CGColorSpaceCreateDeviceRGB(),
+                        bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue)
+    else { return nil }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return pixels
+}
+
+func recognize(_ image: CGImage, pdf: Bool = false) -> [Line]? {
     let request = VNRecognizeTextRequest()
     request.revision = VNRecognizeTextRequestRevision3
     request.recognitionLevel = .accurate
@@ -191,7 +207,13 @@ func recognize(_ image: CGImage) -> [Line]? {
     english.recognitionLevel = .accurate
     do {
         // 两种语言串行进入 Vision，避免两个请求同时初始化本机词典。
-        let handler = VNImageRequestHandler(cgImage: image)
+        let handler: VNImageRequestHandler
+        if pdf {
+            guard let pixels = inputBuffer(image) else { return nil }
+            handler = VNImageRequestHandler(cvPixelBuffer: pixels)
+        } else {
+            handler = VNImageRequestHandler(cgImage: image)
+        }
         try handler.perform([request])
         try handler.perform([english])
     } catch { return nil }
@@ -298,7 +320,7 @@ if url.pathExtension.lowercased() == "pdf" {
             for line in electronic {
                 add(loc, line.text, "text", index+1, inkBox(line.box, image: bitmap, rotation: rotation), line.box == nil)
             }
-            guard let observed = recognize(bitmap) else { missing(); return }
+            guard let observed = recognize(bitmap, pdf: true) else { missing(); return }
             var resources: CGPDFDictionaryRef?, objects: CGPDFDictionaryRef?
             let embedded = ref.dictionary.map { CGPDFDictionaryGetDictionary($0, "Resources", &resources) } == true &&
                 resources.map { CGPDFDictionaryGetDictionary($0, "XObject", &objects) } == true &&
