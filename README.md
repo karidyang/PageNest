@@ -2,7 +2,56 @@
 
 本机单用户桌面资料库。界面沿用 v6，首版功能以需求 0.4 为基础。本版支持附件正文解析、离线 OCR、全文检索，以及逐次授权的附件内容分类。默认离线，不需要账号，未配置遥测。可选模型由用户主动启用。首次启动请选择可写的本地空目录，已有资料库请单独打开。**默认复制到库并保留原件。主动选择并确认移动后，原路径不再保留已成功移入的文件。试用请使用可丢弃的测试副本。**
 
-## 01 第四次隔离试用（2026-12-25）
+## 01 第五次隔离试用（2026-12-25）
+
+**限独立合成库。原地升级和受控回滚仍禁用。** 用户操作沿用下方第四版“准备静态输入与恢复”。请使用第五版应用、对应旧包的独立配置和全新的目标。无法核实来源、身份、保护位、占用或空间时请停止，保留原件、备份、快照、未完成目录和配置。不要手动解除保护位。未发布时另选空目录重新开始，已发布而未登记时在同一配置中显式打开目标复核。回到旧版仍需先冻结并导出新版增量，再由旧包从受保护快照恢复到独立空目录。旧包无法自动合并增量。
+
+以下路径相对 `dist/phase1-r5-final/`。Mac arm64 试用包 `拾页-01-r5-mac-arm64.zip` 的 SHA-256 为 `6e4c54045353b252c2a2e4ad1c699f9235d75dc443e7bd1d585c4fe1c591f94c`。运行时 `a94ff1395da03cb3791dfccb1b33339ed30c4ba8`，测试 `fce9cb92bf7323baa14e0fa9e862bffb5b64af2d`。本机临时签名，未公证。见 `build.log`、`recheck.log`、`runtime.commit`、`tests.commit`、`archive.sha`、`modules.sha`。受验 `signed/拾页.app` 与解压副本严格验签通过，模块逐一相同。两旧包仅核对指纹，保留原有严格验签失败状态。
+
+### 修复与实测
+
+| 范围 | 四版复现与五版处理 | 五版证据 |
+| --- | --- | --- |
+| M01 拆分历史 | 四版在摘要吻合时放过原附件次序错位。五版按旧版拆分算法复原逐行摘要，并校验移除项顺序、成员归属及键。旧版恢复副本与升级副本分别实际撤销，保留合法改名冲突 | `history.log`、`fourth-A/B.log`、`fifth-A/B.log` 的 history |
+| M02 配置卷 | 四版首次和增长登记恰足时误拒。五版在预检前固定原登记，以本次增加的实占块抵扣一次。重启先核对登记所属代、根、摘要及退役记录。新建、同块更新、跨块增长各测少一块、恰足、多一块，后两种余量再分别于登记后终止持锁进程并恢复 | `profile.log` 的 15 组模拟、162 次逐步比对。配置卷夹具块为 4096 字节，初始恰足 1090572288 字节。首次、同块、增长分别新增 4096、0、4096 字节。另见 `phases.log`、`capacity.log` 和 `checkpoints.log` |
+| M03 暂存和发布 | 四版杀助手仍可新建目录，预算期间替换外层或父目录后仍能出现最终目标。五版由持锁助手建目录、克隆或复制、写清单、刷盘和封存。外层在预算期不可变，预算后复核目录句柄和路径、外层对象及时间、内层身份。解除外层保护后按卷和对象号取源，向固定父目录句柄排他发布，不回落为按暂存名发布。普通换名被系统拦截，强制换件和父目录替换均无错发、无登记，外来标记保留 | `fifth-A/B.log`，`full-A/B.log` 及 `extra-A/B.log`。共 88 组，36 次实际终止持锁助手，184 次独立实窗启动。每组含 keys、keyList、进程、退出状态、磁盘摘要和 `qa/` 内对应轨迹。缺正向意图、回滚意图及第三摘要逐案保留现场两启，均拒绝。发布后登记前中断可显式恢复，新增项目在第二启保留 |
+| M04 交接与快照 | 两旧版分别实际升级，新增、修改、删除和关系变化经两次冻结交接比对。旧包首件刷盘后强杀，保留不完整恢复目录，另选空目录重试成功。验证迁址、旧根重现拒绝、在用快照清索引前后不变及禁止直接删除其清单 | `entry-A1/B1.log`、同名 jsonl、`default.log`、`handoff.log`、`cache.log`、`fifth-A/B.log` |
+| M05 来源 | 两旧包分别保持空闲写者，直接打开、可写来源及未决组合均两启拒绝。关闭旧写者后用独立离线副本重新预检和升级成功 | `offline.log`、`pair.log` |
+| 设置页 | 四版漏记 bytes。五版将托管附件含已移除附件的逻辑大小和按文件系统 blocks × 512 统计的分配量分开显示，总分配含快照根、清单、目录与全部托管附件，不含外部日志和新版目标。共享克隆块可能重复计入，不能推算独占或可回收空间 | 两路创建后及重开均为逻辑 39、附件分配 16384、快照总分配 20480 字节，与独立遍历及登记一致。模拟缺字段及真实四版凭据均显示“占用未知”。见 `fifth-A/B.log`、`qa/A-settings-0.png` 至 `B-settings-4.png` |
+
+四版失败对照见 `../phase1-r5/red.log` 和 `../phase1-r5/space-red.log`。开发联调曾遇到克隆继承不可变位后重复改权失败、重启已在设置页却等待资料网格、退出后重新获取进程句柄失败，均在对应正式实测前修正。每项正式运行在启动前核对驱动及依赖。原始清单为 `drivers.sha`，其中两个初始复现脚本原样移存 `initial/tests/`，路径调整后见 `dependencies.sha`。新增驱动分批固定在 `faults.sha`、`entries.sha`、`settings.sha`、`budget.sha`，最终汇总见 `final-drivers.sha`。旧包模块与执行文件见 `old-modules.sha`，样本见 `samples.sha`。同名 .run 和 .verification 记录运行 ID、命令、进程、退出状态、日志指纹及复核。实窗入口另见 entry、default 日志。汇总检查区分快照克隆、新版克隆及旧包恢复三次附件写入。
+
+`unit.log` 为 101/101，`e2e.log` 为桌面验收，`new.log`、`ac6162a.log`、`5bfa434.log` 为三路实窗检索。新库首建或旧库实迁、热启、两次空缓存冷建、中断后重启共 15 轮，各轮通过 38+2 及 4 个反例。20 件指纹逐件一致，异常集合严格为 10–14。参见 `summary.log` 和 `evidence.sha`。检索日志中 macOS 将 /private/tmp 显示为 /tmp，实际 HOME 按路径解析后相同，userData 和执行文件按绝对路径校验。三路固定样本仅用于本机检索，未进入发行包。
+
+### 第五版复跑
+
+从 code 目录在独立子 shell 执行。仅将 lab 指向启用所有权的全新 0700 测试目录。不要直接重跑封存目录的包装脚本或写入原证据目录。
+
+```bash
+set -eu
+export PATH="$HOME/.nvm/versions/node/v24.12.0/bin:$PATH"
+source dist/phase1-r5-final/env
+export HOME="${lab:?}" CFFIXED_USER_HOME="$lab" RUN_ID="$(uuidgen)"
+export SHIYE_R4="$REPO/dist/phase1-r4-final/signed/拾页.app/Contents/Resources/app"
+shasum -a 256 -c "$D"/{archive,modules,old-modules,dependencies,final-drivers,settings,faults,entries,budget}.sha
+cd "$HOME"
+node "$REPO/tests/seal.js" "$A" "$B" > pair.log
+node "$REPO/tests/fifth-budget.js" "$A"
+node "$REPO/tests/fifth-next.js" "$A" size legacy history loss protected forced parent
+node "$REPO/tests/fifth-faults.js" "$A" "$B"
+CASES=mkdir:kill,manifest:kill node "$REPO/tests/fifth-faults.js" "$A" "$B"
+node "$REPO/tests/fifth-offline.js" "$A" "$B"
+```
+
+从 pair.log 的 ac6162a 成功行取 witness、source 绝对路径，或按第四版步骤在另一个新目录准备两套封存输入。独立配置建在当前工作目录下，dest、delta、restore 必须是不同的私有空目录。对应 5bfa434 时换成 `5bfa434 "$B"`。仅小型两条资料夹具可以追加 `--delta`，该模式会另做一次恢复中断。容量专项使用不带该参数的命令。
+
+```bash
+node "$REPO/tests/fifth-entry.js" ac6162a "$A" "$witness" "$sourceDir" "$dest" "$delta" "$restore"
+```
+
+测试侧 `SHIYE_TEST_PAUSE=before_publish,after_publish` 及继续文件沿用第四版约定。新增 before_mkdir、before_clone、before_copy、before_flush、before_manifest、before_seal。each_copy、file_flush 与 directory_flush 在新版持锁助手回执后记录，旧版恢复按原驱动记录。preflight 含 paid、remaining_peak、floors。可观察助手请求和应答，不能逐条观察内核写入。配置卷与目标卷分池、配额边界和 ENOSPC 为模拟，助手始终核实际宿主余量。物理复制故障由测试侧选择完整复制分支，实际执行复制。未在本轮制造真实满盘，未测 HFS+ 对象号发布或真实跨卷配额，交容量专项独立验证。350 暂缓独立账户 Finder 默认配置回退及完整零外连监测。未做性能校准、大库、正式留出集或 02。未实现快照删除功能。
+
+## 01 第四次隔离试用（历史记录，2026-12-25）
 
 **仅用于独立合成库。** 本节取代以下三版及更早的迁移、恢复和复测步骤。仍禁原地升级和受控回滚。Gate-1 验收有待补项，未使用正式留出集，未做大库或性能校准，未进入 02。
 
