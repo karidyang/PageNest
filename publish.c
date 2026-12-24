@@ -1,4 +1,5 @@
 #include <sys/mount.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <sys/quota.h>
 #include <sys/stat.h>
 #include <sys/file.h>
@@ -221,8 +222,53 @@ static int publishTree(int parent,int profile,const char *from,const char *to,
   return 0;
 }
 
+// 固定卷、文件号、长度及两个纳秒时间。相同内容也不能替代准备阶段读过的对象。
+static int registryStat(const struct stat *s,const char *expected){
+  char id[160];
+  snprintf(id,sizeof(id),"%u:%llu:%lld:%lld:%lld",(unsigned)s->st_dev,s->st_ino,s->st_size,
+           (long long)s->st_mtimespec.tv_sec*1000000000+s->st_mtimespec.tv_nsec,
+           (long long)s->st_ctimespec.tv_sec*1000000000+s->st_ctimespec.tv_nsec);
+  return S_ISREG(s->st_mode)&&s->st_nlink==1&&s->st_uid==getuid()&&!(s->st_mode&077)&&!strcmp(id,expected);
+}
+static int registryGuard(int parent,int profile,const char *guard,int *prior){
+  char id[37],wrapper[128],root[128],expected[160],digest[65],path[96];
+  if(sscanf(guard,"%36[0-9a-f-] %127s %127s %159s %64s",id,wrapper,root,expected,digest)!=5||strlen(id)!=36)return 0;
+  snprintf(path,sizeof(path),"Shiye-%s",id);
+  int outer=openat(parent,path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW_ANY);
+  int inner=openat(outer,"library",O_RDONLY|O_DIRECTORY|O_NOFOLLOW_ANY);
+  struct stat s;
+  int ok=1;
+  for(int i=0;i<2;i++){
+    char key[128];
+    if(fstat(i?inner:outer,&s)||s.st_uid!=getuid()||(s.st_mode&077)){ok=0;break;}
+    snprintf(key,sizeof(key),"%u:%llu:%lld",(unsigned)s.st_dev,s.st_ino,
+      (long long)s.st_birthtimespec.tv_sec*1000000000+s.st_birthtimespec.tv_nsec);
+    if(strcmp(key,i?root:wrapper))ok=0;
+  }
+  if(inner>=0)close(inner);
+  if(outer>=0)close(outer);
+  if(!ok||!roots(parent,profile))return 0;
+  *prior=-1;
+  const char *file="location-v2.json";
+  if(!strcmp(expected,"absent"))
+    return !strcmp(digest,"-")&&fstatat(profile,file,&s,AT_SYMLINK_NOFOLLOW)<0&&errno==ENOENT;
+  int fd=openat(profile,file,O_RDONLY|O_NOFOLLOW_ANY|O_NONBLOCK);
+  if(fd<0||flock(fd,LOCK_EX|LOCK_NB)||fstat(fd,&s)||!registryStat(&s,expected))return 0;
+  CC_SHA256_CTX hash;
+  unsigned char block[65536],bytes[CC_SHA256_DIGEST_LENGTH];
+  char hex[65];
+  ssize_t n;
+  CC_SHA256_Init(&hash);
+  while((n=read(fd,block,sizeof(block)))>0)CC_SHA256_Update(&hash,block,(CC_LONG)n);
+  CC_SHA256_Final(bytes,&hash);
+  for(int i=0;i<CC_SHA256_DIGEST_LENGTH;i++)snprintf(hex+2*i,3,"%02x",bytes[i]);
+  if(n<0||strcmp(hex,digest)||!roots(parent,profile)||fstatat(profile,file,&s,AT_SYMLINK_NOFOLLOW)||!registryStat(&s,expected))return 0;
+  *prior=fd;
+  return 1;
+}
+
 // 日志先写独占临时件再发布。即使持锁方被杀，也不会留下半份正式凭据。
-static int save(int profile,const char *file,size_t size) {
+static int save(int parent,int profile,const char *file,size_t size,const char *guard) {
   char tmp[96],buf[65536];
   int registry=!strcmp(file,"location-v2.json");
   if(!registry&&(strspn(file,"abcdef0123456789-")!=36||
@@ -236,7 +282,19 @@ static int save(int profile,const char *file,size_t size) {
     if(fread(buf,1,len,stdin)!=len||!alive()||write(fd,buf,len)!=(ssize_t)len)return 80;
     size-=len;
   }
-  if(!alive()||fsync(fd)||close(fd)||!alive()||renameatx_np(profile,tmp,profile,file,registry?0:RENAME_EXCL)||fsync(profile))return 81;
+  struct stat fresh,current,old;
+  if(!alive()||fsync(fd)||fstat(fd,&fresh)||close(fd)||!alive())return 81;
+  int prior=-1;
+  if(registry&&!registryGuard(parent,profile,guard,&prior)){reply("conflict");return 106;}
+  // 首次登记禁止覆盖。更新时用交换保留旧件，复核两侧后才移除本次确认过的旧件。
+  if(fstatat(profile,tmp,&current,AT_SYMLINK_NOFOLLOW)||current.st_ino!=fresh.st_ino||
+     !alive()||renameatx_np(profile,tmp,profile,file,prior<0?RENAME_EXCL:RENAME_SWAP)||fsync(profile))return 81;
+  if(prior>=0){
+    if(fstat(prior,&old)||fstatat(profile,tmp,&current,AT_SYMLINK_NOFOLLOW)||current.st_ino!=old.st_ino||
+       current.st_dev!=old.st_dev||fstatat(profile,file,&current,AT_SYMLINK_NOFOLLOW)||
+       current.st_ino!=fresh.st_ino||!roots(parent,profile)||unlinkat(profile,tmp,0)||fsync(profile))return 107;
+    close(prior);
+  }
   return 0;
 }
 static int locked(int parent,int profile) {
@@ -258,8 +316,8 @@ static int locked(int parent,int profile) {
        (!strcmp(op,"mkdir")||!strcmp(op,"copy")||!strcmp(op,"clone")||!strcmp(op,"flush")||!strcmp(op,"manifest")||!strcmp(op,"seal"))){
       int result=mutate(parent,profile,[NSString stringWithUTF8String:op],size);
       if(result)return result;
-    }else if(sscanf(line,"save %79s %zu",file,&size)==2){
-      int result=save(profile,file,size);
+    }else if(sscanf(line,"save %79s %zu %n",file,&size,&pos)==2){
+      int result=save(parent,profile,file,size,line+pos);
       if(result)return result;
       reply("saved");
     }else if(sscanf(line,"publish %36[0-9a-f-] %llu %llu %llu %llu %llu %llu",id,&wrapper,&root,&t,&l,&tp,&lp)==7&&strlen(id)==36){
@@ -277,11 +335,14 @@ static int locked(int parent,int profile) {
         (!S_ISDIR(s.st_mode)&&(!S_ISREG(s.st_mode)||s.st_nlink!=1))||
         fchflags(fd,s.st_flags&~UF_IMMUTABLE)||fsync(fd)||close(fd))return 83;
       reply("released");
-    }else if(sscanf(line,"activate %36[0-9a-f-] %llu",id,&root)==2&&strlen(id)==36){
+    }else if(sscanf(line,"activate %36[0-9a-f-] %llu %n",id,&root,&pos)==2&&strlen(id)==36){
+      int prior=-1;
+      if(!registryGuard(parent,profile,line+pos,&prior)||prior<0){reply("conflict");return 106;}
       snprintf(from,sizeof(from),"%s.intent",id);
       snprintf(to,sizeof(to),"%s.activated",id);
       if(fstatat(profile,from,&s,AT_SYMLINK_NOFOLLOW)||s.st_ino!=root||
          renameatx_np(profile,from,profile,to,RENAME_EXCL)||fsync(profile))return 84;
+      close(prior);
       reply("activated");
     }else return 64;
   }

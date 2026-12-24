@@ -72,6 +72,7 @@ async function hold(parent, p, fn) {
         throw Object.assign(Error("不支持克隆"), {
           code: Number(result.split(" ")[1]),
         });
+      ensure(result !== "conflict", "原登记变化或目录冲突，停止提交");
       ensure(result !== "unknown-hfs", unknownHfs);
       ensure(result !== "insufficient", "临发布卷或共享池空间不足，未发布");
       ensure(result === expected, "失锁、目标已占用或持久化失败，请保留现场");
@@ -88,13 +89,17 @@ async function hold(parent, p, fn) {
     };
     check.flush = async (file) =>
       check.mutate("flush", file, { ino: await ino(file) });
-    check.save = async (file, data) => {
+    check.save = async (file, data, guard = "") => {
       ensure(dirname(file) === p, "登记位置异常");
       const bytes = Buffer.isBuffer(data)
         ? data
         : Buffer.from(JSON.stringify(data));
       await check.command(
-        "save " + require("node:path").basename(file) + " " + bytes.length,
+        "save " +
+          require("node:path").basename(file) +
+          " " +
+          bytes.length +
+          guard,
         "saved",
         bytes,
       );
@@ -426,7 +431,14 @@ async function finish(p, r, db, check) {
   );
   await verify(resuming ? "partial" : "check");
   const lib = new Library(target, db, entry?.secret);
+  const guard = (state) =>
+    " " +
+    [id, r.wrapper, r.root, state?.id || "absent", state?.digest || "-"].join(
+      " ",
+    );
+  let bound = await registryState(p);
   if (!entry) {
+    const allocation = await usage(r, old);
     if (baseline)
       ensure(hash(await registryState(p)) === hash(baseline), "原登记变化");
     await bind(
@@ -437,19 +449,33 @@ async function finish(p, r, db, check) {
         N: r.N,
         rev: db.rev,
         snapshot: r.snapshot,
-        ...(await usage(r, old)),
+        ...allocation,
         time: r.time,
         protocol: 4,
       },
       false,
-      check.save,
+      async (file, data) => {
+        // bind 会重读登记，统计和组装期间发生的变化也必须在提交时拒绝。
+        ensure(
+          hash(await registryState(p)) === hash(baseline || { bytes: 0 }),
+          "原登记变化",
+        );
+        await check.save(file, data, guard(baseline));
+        bound = await registryState(p);
+        ensure(
+          bound.digest ===
+            createHash("sha256").update(JSON.stringify(data)).digest("hex"),
+          "登记写入不一致",
+        );
+      },
     );
     if (baseline) await space.account("logs", registry, baseline.bytes);
   }
   const registered = async () => {
     const rec = (await load(p)).roots[db.id];
     ensure(
-      rec?.secret === lib.secret &&
+      hash(await registryState(p)) === hash(bound) &&
+        rec?.secret === lib.secret &&
         rec.retired?.id === id &&
         rec.retired.protocol === 4 &&
         rec.root === target &&
@@ -478,7 +504,10 @@ async function finish(p, r, db, check) {
     "解封日志变化",
   );
   await space.verify(r.copied);
-  await check.command("activate " + id + " " + token, "activated");
+  await check.command(
+    "activate " + id + " " + token + guard(bound),
+    "activated",
+  );
   lib.bound = true;
   return lib;
 }
