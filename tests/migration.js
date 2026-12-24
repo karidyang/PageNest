@@ -3,8 +3,6 @@ const fs = require("node:fs/promises"),
   assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const { pkg: target, modules } = require("./package-bound");
-const fixture = modules(process.env.SHIYE_FIXTURE_MODULES);
-assert.notEqual(fixture, target);
 const { upgrade, registered, inspect } = require(join(target, "protection"));
 const { allFiles } = require(join(target, "library"));
 const digest = (v) =>
@@ -79,12 +77,24 @@ async function test(path) {
     await fs.writeFile(manifest, JSON.stringify(malformed));
     await assert.rejects(inspect(corrupt), /历史/);
     const dest = join(root, "empty");
-    await fs.mkdir(dest);
+    await fs.mkdir(dest, { mode: 0o700 });
     await assert.rejects(upgrade(backup, dest, profile), /静态|独占/);
     assert.deepEqual(await fs.readdir(dest), []);
-    // 首包仅负责生成已退役夹具，后续所有访问均由受验包验证。
-    await require(join(fixture, "protection")).upgrade(backup, dest, profile);
-    const lib = await registered(profile);
+    const lib = await upgrade(
+      backup,
+      dest,
+      profile,
+      async () => true,
+      old.root,
+    );
+    console.log(
+      JSON.stringify({
+        snapshot: (await fs.readdir(dest)).find((n) =>
+          n.startsWith("snapshot-"),
+        ),
+        target: lib.root,
+      }),
+    );
     const id = lib.db.migration.id,
       retired = join(profile, id + ".retired"),
       intent = join(profile, id + ".intent");
@@ -102,7 +112,7 @@ async function test(path) {
       await assert.rejects(registered(profile), /退役/);
     }
     await fs.writeFile(retired, raw);
-    await fs.writeFile(intent, JSON.stringify(doc));
+    await fs.writeFile(intent, JSON.stringify(doc), { mode: 0o600 });
     await assert.rejects(registered(profile), /退役中断/);
     await fs.unlink(intent);
     console.log(
@@ -150,7 +160,7 @@ async function test(path) {
       }),
     );
   } finally {
-    await fs.rm(root, { recursive: true, force: true });
+    console.log("保留合成夹具", root);
   }
 }
 (async () => {

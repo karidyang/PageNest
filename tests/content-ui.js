@@ -279,29 +279,60 @@ const fs = require("node:fs/promises"),
           n.endsWith(".sqlite"),
         ),
       );
-      // 当前包拒绝无持续独占证明的升级。兼容测试只使用首包在隔离目录中已完成退役的合成库。
-      const legacy = modules(process.env.SHIYE_FIXTURE_MODULES);
-      assert.notEqual(legacy, pkg);
-      await assert.rejects(
-        require(join(pkg, "protection")).upgrade(
-          backup,
-          parent,
-          join(root, "profile"),
-        ),
-        /静态|独占/,
-      );
-      const prepared = await require(join(legacy, "protection")).upgrade(
-        backup,
-        parent,
-        join(root, "profile"),
-      );
-      base = prepared.root;
-      phase = "retired";
+      // 两旧路必须经本版恢复入口验证，且旧缓存不能充当新库首建证据。
+      const profile = join(root, "profile");
+      const legacy = async () =>
+        Promise.all(
+          (await fs.readdir(profile))
+            .filter((n) => n.startsWith("content-v1-") && n.endsWith(".sqlite"))
+            .sort()
+            .map(async (n) => [
+              n,
+              require("node:crypto")
+                .createHash("sha256")
+                .update(await fs.readFile(join(profile, n)))
+                .digest("hex"),
+            ]),
+        );
+      const previousCache = await legacy();
+      assert(previousCache.length);
+      phase = "migrated";
       await launch();
+      await w.waitForSelector('[data-a="createLib"]');
+      await app.evaluate(
+        ({ dialog }, paths) => {
+          dialog.showOpenDialog = async () => ({ filePaths: [paths.shift()] });
+        },
+        [backup, parent, original],
+      );
+      const t = Date.now();
+      await click("recover");
+      await w.waitForSelector('[data-a="createLib"]', {
+        state: "detached",
+        timeout: 180000,
+      });
+      await w.waitForSelector('[data-a="search"]', { timeout: 150000 });
+      const data = JSON.parse(
+        await fs.readFile(join(profile, "location-v2.json")),
+      ).data;
+      base = data.roots[data.id].root;
+      const next = await Library.open(base);
+      assert.equal(next.db.migration.sourceId, old.db.id);
+      assert.equal(next.db.rev, old.db.rev + 1);
+      assert.deepEqual(await legacy(), previousCache);
+      console.log(
+        JSON.stringify({
+          upgradeMs: Date.now() - t,
+          base,
+          previousCache,
+          sourceId: old.db.id,
+          targetId: data.id,
+        }),
+      );
       await click("search");
       await waitIndex(Date.now());
       await status(Library);
-      console.log("首包已退役库兼容");
+      console.log("签名包实迁通过");
       await check("云杉溪谷", 1);
     }
     await runQueries();
@@ -369,10 +400,13 @@ const fs = require("node:fs/promises"),
     for (const f of (await Library.open(base)).db.items.flatMap((r) => r.files))
       await data.verify(f);
   } catch (e) {
+    console.error(e);
     if (w && !w.isClosed()) await shot("debug");
     throw e;
   } finally {
     await app?.close();
-    await fs.rm(root, { recursive: true, force: true });
+    if (!process.env.SHIYE_PREVIOUS)
+      await fs.rm(root, { recursive: true, force: true });
+    else console.log("保留封存夹具", root);
   }
 })();
