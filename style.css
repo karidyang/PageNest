@@ -2489,3 +2489,43 @@ summary::-webkit-details-marker {
 .form-capture .movebox small {
   max-height: 2lh;
 }
+.modelPanel small,
+.modelPanel .small,
+.modelResult,
+.settings small {
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+.modelPanel input[type="checkbox"] {
+  width: auto;
+  height: auto;
+  vertical-align: middle;
+}
+.modelPanel input.grow {
+  min-width: 0;
+}
+.modelPanel .outline,
+.modelResult button {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  height: auto;
+}
+.modelPanel .modelBtns {
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.modelPanel #modelState {
+  color: var(--accent);
+  min-height: 22px;
+}
+.modelPanel p {
+  margin: 12px 0;
+}
+.modelResult p {
+  margin: 4px 0;
+}
+#metadata {
+  margin-top: 12px;
+  font-size: 13px;
+}

@@ -216,6 +216,9 @@ function validate(db) {
         typeof r.title === "string" &&
         typeof r.text === "string" &&
         typeof r.note === "string" &&
+        [r.tags, r.summary].every(
+          (v) => v === undefined || typeof v === "string",
+        ) &&
         Array.isArray(r.files) &&
         Array.isArray(r.removed),
       "资料记录错误",
@@ -697,6 +700,8 @@ class Library {
       src,
       p,
       dir,
+      tags: input.tags ?? old?.tags ?? "",
+      summary: input.summary ?? old?.summary ?? "",
       kind: classify(prepared, text, kind),
       files: prepared,
       removed,

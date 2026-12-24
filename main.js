@@ -1,5 +1,6 @@
 const {
   app,
+  safeStorage,
   BrowserWindow,
   dialog,
   shell,
@@ -25,6 +26,9 @@ const {
   stream,
   exists,
 } = require("./library");
+const { Providers, ModelError, validate } = require("./providers");
+const { detect } = require("./model-cli");
+let models, selectedCLI;
 let lib,
   win,
   config,
@@ -78,6 +82,7 @@ async function activate(next) {
   };
   await atomic(config, updated);
   profile = updated;
+  models.cancel();
   tickets.clear();
   lib = next;
 }
@@ -403,6 +408,82 @@ async function dispatch(cmd, a) {
       return lib.db;
   }
 }
+ipcMain.handle("models", async (e, cmd, a = {}) => {
+  if (
+    !win ||
+    e.sender !== win.webContents ||
+    e.senderFrame !== win.webContents.mainFrame
+  )
+    return { error: "窗口无效" };
+  try {
+    switch (cmd) {
+      case "view":
+        return { data: models.view() };
+      case "detect":
+        return { data: await detect() };
+      case "pick":
+        selectedCLI = await select("选择信任的模型可执行文件", false);
+        return { data: selectedCLI };
+      case "save": {
+        const { mode, config, key } = a;
+        if (mode !== "off") {
+          const c = validate(mode, config);
+          if (mode === "cli") {
+            const detected = await detect();
+            if (
+              ![
+                selectedCLI,
+                models.config.cli.file,
+                detected[c.adapter],
+              ].includes(c.file)
+            )
+              return { error: "请通过文件选择器指定程序" };
+            if (
+              !(await confirm(
+                "信任并启用此程序？",
+                c.file +
+                  "\n" +
+                  (c.adapter === "custom"
+                    ? JSON.stringify(c.args)
+                    : c.adapter) +
+                  "\n程序将以当前用户权限运行，可能联网并产生费用。仅选择可信的纯文本模型程序。",
+              ))
+            )
+              return { error: "已取消启用" };
+          }
+          if (
+            mode === "api" &&
+            !(await confirm(
+              "允许向此接口发送所选资料？",
+              c.url +
+                "\n仅在主动请求时发送当前条目文本、附件名及候选目录，可能产生费用。",
+            ))
+          )
+            return { error: "已取消启用" };
+        }
+        return { data: await models.save(mode, config, key) };
+      }
+      case "clear":
+        return { data: await models.save("off", {}, "", true) };
+      case "cancel":
+        models.cancel();
+        return { data: true };
+      case "list":
+      case "test":
+      case "suggest":
+        return { data: await models.run(cmd, a, lib?.db) };
+      default:
+        return { error: "不支持的模型操作" };
+    }
+  } catch (err) {
+    return {
+      error:
+        err instanceof ModelError
+          ? err.message
+          : "模型操作失败，请检查配置和本机权限",
+    };
+  }
+});
 ipcMain.on("cancel", () => (cancelled = true));
 ipcMain.on("dirty", (_, v) => (dirty = v));
 ipcMain.handle("library", async (e, cmd, arg) => {
@@ -428,6 +509,11 @@ if (!app.requestSingleInstanceLock()) app.quit();
 else
   app.whenReady().then(async () => {
     config = join(app.getPath("userData"), "location.json");
+    models = new Providers(
+      join(app.getPath("userData"), "models.json"),
+      safeStorage,
+    );
+    await models.load();
     defaultPath = join(app.getPath("home"), "拾页资料库");
     protocol.handle("asset", async (req) => {
       try {
@@ -466,6 +552,8 @@ else
         nodeIntegration: false,
       },
     });
+    win.webContents.on("destroyed", () => models.cancel());
+    win.webContents.on("render-process-gone", () => models.cancel());
     win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     win.webContents.on("will-navigate", (e) => e.preventDefault());
     win.on("close", (e) => {

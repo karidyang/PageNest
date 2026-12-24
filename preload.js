@@ -1,5 +1,6 @@
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
 contextBridge.exposeInMainWorld("desktop", {
+  models: (cmd, arg) => ipcRenderer.invoke("models", cmd, arg),
   win: process.platform === "win32",
   request: (cmd, arg) =>
     cmd === "describe"

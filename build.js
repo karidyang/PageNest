@@ -12,6 +12,9 @@ const zip = path.join(
 // 只打包运行文件，防止本地测试资料和构建缓存随应用分发。
 const include = [
   "main.js",
+  "providers.js",
+  "model-cli.js",
+  "model-ui.js",
   "library.js",
   "preload.js",
   "index.html",

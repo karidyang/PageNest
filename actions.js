@@ -146,6 +146,7 @@ function train(id) {
   }
 }
 async function applyPlan() {
+  stopAnalysis();
   const moves = plan
     .filter((v) => v.to !== v.before)
     .map(({ r, to }) => {
@@ -466,6 +467,8 @@ async function addFiles(fs) {
             !$("title").value &&
             !$("note").value &&
             !$("src").value &&
+            !$("tags").value &&
+            !$("summary").value &&
             arr.length === 1
           ) {
             closeDialog();
@@ -551,6 +554,7 @@ async function save() {
     title = $("title").value.trim(),
     kind = $("kind").value;
   if (!text.trim() && !draft.length) return msg("写点内容或添加文件再保存");
+  stopAnalysis();
   const split = isMulti() && multiMode === "split",
     rename = $("syncName")?.checked
       ? newDiskName(get(working), title).name
@@ -563,6 +567,8 @@ async function save() {
     return {
       id: working,
       title: g.title,
+      tags: $("tags").value.trim(),
+      summary: $("summary").value.trim(),
       text,
       note,
       src,
@@ -687,6 +693,8 @@ function lookup() {
       r.title,
       r.text,
       r.note,
+      r.tags || "",
+      r.summary || "",
       r.kind,
       pathName(r.p, r.dir),
       ...r.files.flatMap((f) => [f.name, f.original]),
@@ -697,8 +705,8 @@ function lookup() {
       matches
         .slice(0, limit)
         .map((r) => {
-          const field = [r.text, r.note].find((t) =>
-              t.toLowerCase().includes(q),
+          const field = [r.text, r.note, r.tags || "", r.summary || ""].find(
+              (t) => t.toLowerCase().includes(q),
             ),
             pos = field?.toLowerCase().indexOf(q);
           return (
@@ -735,4 +743,9 @@ function lookup() {
     : '<div class="empty">没有找到相关资料，请调整关键词</div>';
 }
 let limit = 60;
-call("start").then(ready);
+modelCall("view")
+  .then((v) => {
+    modelSettings = v;
+    return call("start");
+  })
+  .then(ready);

@@ -381,13 +381,26 @@ const LEVEL = {
   none: ["", "线索不足"],
 };
 
+let reviewingOne;
 function batch(one = 0) {
+  reviewingOne = one;
   let predict = train(one);
   plan = (one ? [get(one)] : listed("inbox")).map((r) => {
     let rec = predict(corpus(r)),
       before = pathValue(r.p, r.dir || 0);
-    return { r, rec, before, to: rec.level === "good" ? rec.val : before };
+    return {
+      r,
+      rec,
+      offline: rec,
+      before,
+      to: rec.level === "good" ? rec.val : before,
+    };
   });
+  renderReview();
+}
+function renderReview() {
+  const one = reviewingOne,
+    scroll = document.querySelector(".review")?.scrollTop || 0;
   const review = plan
     .map((v, j) => {
       let { r, rec } = v,
@@ -413,7 +426,13 @@ function batch(one = 0) {
         (rec.unavailable ? "暂不可用" : label) +
         "</span></div>" +
         '<div class="small reason">' +
-        esc(pathName(r.p, r.dir) + " · " + rec.why) +
+        esc(
+          pathName(r.p, r.dir) +
+            " · " +
+            (v.result ? "" : "离线匹配 · ") +
+            rec.why,
+        ) +
+        modelButtons(v, j) +
         "</div>" +
         (cands.length
           ? '<div class="row cands">' +
@@ -464,14 +483,16 @@ function batch(one = 0) {
           " 条候选接近 · " +
           cnt("none") +
           " 条线索不足") +
-      '</b><p>根据标题、正文、备注和附件名在本机分类。仅强线索且首选领先时预选，归档前均可改选或跳过。</p></div></div><div class="review">' +
+      '</b><p>默认离线匹配，归档前可改选或跳过。模型仅分析点击的条目。</p></div></div><div class="review">' +
       (review ||
         '<div class="empty">收集箱已整理完。<p>粘贴一段聊天，或添加本地文件。</p><button data-a="add" class="outline">快速收集</button></div>') +
       '</div><div class="row actions batchactions"><small class="grow" id="batchStat"></small><button data-a="close" class="outline">取消</button><button class="forest" id="apply" data-a="apply">确认归档</button></div>',
     true,
   );
+  document.querySelector(".review").scrollTop = scroll;
   plan.forEach((v, j) => {
     $("choose" + j).onchange = () => {
+      v.pinned = true;
       v.to = $("choose" + j).value;
       batchCount();
     };
@@ -482,7 +503,7 @@ function batchCount() {
   let n = plan.filter((v) => v.before !== v.to).length;
   $("batchStat").textContent = "可撤销最近一次归档，重启后仍有效";
   $("apply").textContent = "确认归档 " + n + " 条";
-  $("apply").disabled = !n;
+  $("apply").disabled = !n || !!analysisJob;
 }
 const pad = (n) => String(n).padStart(2, "0");
 function fmtTime(t) {
@@ -526,7 +547,7 @@ function undoBar() {
 
 function formState() {
   return JSON.stringify(
-    ["title", "text", "kind", "note", "src", "dest"]
+    ["title", "text", "kind", "note", "src", "dest", "tags", "summary"]
       .map((id) => $(id).value)
       .concat(
         draft.map((f) => [f.key || f.ticket, f.name, f.size]),
@@ -551,6 +572,15 @@ function chipHTML(c, k, on) {
 function draftHints() {
   if (modal !== "capture") return;
   const split = isMulti() && multiMode === "split";
+  // 文本或附件变化后旧回答不能覆盖新草稿，也不能沿用已失效的推荐。
+  if (
+    draftResult &&
+    (split ||
+      JSON.stringify(currentInput()) !== JSON.stringify(draftResult.input))
+  ) {
+    stopAnalysis();
+    draftResult = null;
+  }
   $("destRow").hidden = split;
   $("aiHint").hidden = split;
   multiBox();
@@ -567,7 +597,7 @@ function draftHints() {
   ]
     .join(" ")
     .trim();
-  rec = draftModel(query);
+  rec = draftResult?.rec || draftModel(query);
   if (!pinned && !rec.unavailable) {
     let auto = mayPrefill() && rec.level === "good";
     $("dest").value = auto ? rec.val : basePath;
@@ -605,8 +635,12 @@ function draftHints() {
       ? "已手动选择"
       : !settings.prefill
         ? "预填已关闭"
-        : "本地分析";
+        : draftResult?.result
+          ? "模型建议"
+          : "离线匹配";
   if (autoFilled) state = "已预填";
+  if (!draftResult?.result && state !== "离线匹配")
+    state = "离线匹配 · " + state;
   $("aiHint").innerHTML =
     '<div class="row">' +
     i("spark") +
@@ -614,6 +648,7 @@ function draftHints() {
     state +
     "</span></div>" +
     body +
+    modelButtons(draftResult) +
     (rec.unavailable ? btn("retryAI", "重试分类") : "") +
     (autoFilled || (pinned && cur !== basePath)
       ? '<button class="resetdest" data-a="skipAI">不用预填，恢复原位置</button>'
@@ -1170,6 +1205,13 @@ function detail(r) {
     esc(r.text) +
     "</p>" +
     attachmentList(r) +
+    (r.tags || r.summary
+      ? '<p class="detailtext">' +
+        esc(r.tags) +
+        "<br>" +
+        esc(r.summary) +
+        "</p>"
+      : "") +
     (r.note
       ? '<div class="line"></div><small>我的备注</small><p class="detailtext">' +
         esc(r.note) +
@@ -1518,6 +1560,7 @@ function settingsPage() {
     '<div class="settings"><h2>设置</h2><p class="small">' +
     m.label +
     " 本机设置，不影响另一台电脑的资料库。</p>" +
+    modelCard() +
     '<section class="setcard" id="setLib"><div class="row"><span class="symbol">' +
     i("folder") +
     '</span><div class="grow"><h3>资料库位置</h3><div class="libpath">' +
@@ -1709,6 +1752,9 @@ function openDialog(kind, title, html, wide = false) {
   $("overlay").querySelector?.("button")?.focus({ preventScroll: true });
 }
 function closeDialog() {
+  stopAnalysis();
+  draftResult = null;
+  if (modal === "models") stopProbe();
   if (draft.length)
     call(
       "release",
@@ -1848,13 +1894,15 @@ function capture(
         .join("") +
       '</select></div></div><label for="text">正文</label><textarea id="text" placeholder="粘贴聊天记录，或写下临时想法…"></textarea><button class="collect" data-a="pick">' +
       i("clip") +
-      '拖入或选择附件，可添加多个</button><div id="files"></div><div id="multiBox"></div><label for="src">来源</label><input id="src" placeholder="未知"><label for="note">备注</label><input id="note" placeholder="补充说明或下一步安排"></div><div id="moveNote" aria-live="polite"></div><div class="row actions"><small class="grow">仅保存在本机</small><button class="outline" data-a="cancel">取消</button><button class="primary" id="saveBtn" data-a="save">' +
+      '拖入或选择附件，可添加多个</button><div id="files"></div><div id="multiBox"></div><label for="src">来源</label><input id="src" placeholder="未知"><label for="note">备注</label><input id="note" placeholder="补充说明或下一步安排"><details id="metadata"><summary>标签与摘要</summary><label for="tags">标签</label><input id="tags" maxlength="200"><label for="summary">摘要</label><textarea id="summary" maxlength="400"></textarea></details></div><div id="moveNote" aria-live="polite"></div><div class="row actions"><small class="grow">仅保存在本机</small><button class="outline" data-a="cancel">取消</button><button class="primary" id="saveBtn" data-a="save">' +
       (r ? "保存修改" : "保存资料") +
       "</button></div>",
   );
   $("title").value = r?.title || "";
   $("text").value = r?.text || content;
   $("note").value = r?.note || "";
+  $("tags").value = r?.tags || "";
+  $("summary").value = r?.summary || "";
   $("src").value = r?.src || "";
   desktop.dirty(true);
   $("text").oninput = () => {
@@ -2016,6 +2064,16 @@ async function act(a) {
     r = get(x),
     rest = a.slice(cmd.length + 1);
   switch (cmd) {
+    case "models":
+    case "modelTest":
+    case "modelList":
+    case "pickCLI":
+    case "clearModels":
+    case "saveModels":
+    case "cancelModel":
+    case "analyze":
+    case "adopt":
+      return modelAction(cmd, x);
     case "hit":
       showDetail(x, Number(a.split(":")[2]));
       break;
@@ -2025,6 +2083,7 @@ async function act(a) {
     case "candidate": {
       const v = plan[x],
         c = +a.split(":")[2] ? v.rec.alt : v.rec;
+      v.pinned = true;
       v.to = c.val;
       $("choose" + x).value = v.to;
       batchCount();
@@ -2032,6 +2091,7 @@ async function act(a) {
     }
     case "skip": {
       const v = plan[x];
+      v.pinned = true;
       v.to = v.before;
       $("choose" + x).value = v.to;
       batchCount();
@@ -2062,8 +2122,8 @@ async function act(a) {
     case "pfpick": {
       const v = perFile[+x],
         c = +a.split(":")[2] ? v.rc.alt : v.rc;
-      v.to = c.val;
       v.pinned = true;
+      v.to = c.val;
       draftHints();
       break;
     }
