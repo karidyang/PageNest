@@ -49,10 +49,7 @@ test("全文仅关联在用附件，重启、撤销和换库不会串库", async
   assert.equal((await index.query("751")).hits.length, 1);
   assert.equal((await index.query("峰")).hits.length, 1);
   await index.close();
-  const cache = join(
-    root,
-    (await fs.readdir(root)).find((n) => n.endsWith(".sqlite")),
-  );
+  const cache = index.paths(lib).cache;
   await fs.writeFile(cache, "damaged cache");
   index = new ContentIndex(root);
   await check(1);

@@ -93,6 +93,7 @@ test("混合页保留文字与 OCR，截断有提示，密钥与路径不进入�
       { loc: "第 1 页", text: "第一段" + "甲".repeat(20000) },
       {
         loc: "第 2 页 · OCR",
+        source: "ocr",
         text: "蓝湖码头 Bearer abcdefgh123456\nC:\\Users\\a\\secret",
       },
     ],
@@ -141,4 +142,25 @@ test("文档段落间的私钥和凭据不得暴露", () => {
     result.text,
     /demo-private-data|do-not-send|exampletoken/,
   );
+});
+test("发送前复核撤权，索引停用不能绕过重读", async () => {
+  const db = { id: "库", rev: 1, items: [{ id: 1, files: [{ key: "a" }] }] };
+  let allowed = true;
+  const index = {
+    excerpt: async () => ({ text: "内部资料", body: true }),
+    validate: async () => allowed,
+  };
+  const read = () =>
+    prepareAttachments(
+      { db },
+      index,
+      new Map(),
+      { library: "库", rev: 1, itemId: 1, files: [{ key: "a" }] },
+      new AbortController().signal,
+    );
+  const prepared = await read();
+  allowed = false;
+  await assert.rejects(prepared.revalidate(), /失效/);
+  index.excerpt = async () => ({ failed: true });
+  await assert.rejects(read(), /未发送/);
 });

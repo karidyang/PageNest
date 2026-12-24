@@ -21,7 +21,8 @@ function redact(value) {
 function summarize(parts, budget) {
   // 正文和扫描页分配独立额度，长首页不能挤掉后续 OCR。
   const groups = [[], []];
-  let privateBlock = false;
+  let privateBlock = false,
+    dual = false;
   for (const part of parts) {
     if (privateBlock || /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(part.text)) {
       privateBlock = !/-----END [A-Z ]*PRIVATE KEY-----/.test(part.text);
@@ -29,7 +30,8 @@ function summarize(parts, budget) {
     }
     const text = redact(part.text).replace(/\s+/g, " ").trim();
     if (!text) continue;
-    const ocr = /^(图片|第 [0-9]+ 页) · OCR$/.test(part.loc);
+    const ocr = part.source === "ocr";
+    dual ||= !!part.sources?.includes("ocr");
     groups[Number(ocr)].push(
       (part.loc === "正文" ? "" : redact(part.loc) + " ") + text,
     );
@@ -44,10 +46,19 @@ function summarize(parts, budget) {
       if (value.length <= cap) return value;
       truncated = true;
       const tail = Math.floor(cap / 3);
-      return value.slice(0, cap - tail - 1) + "…" + value.slice(-tail);
+      return (
+        value.slice(0, cap - tail - 1).replace(/[\uD800-\uDBFF]$/, "") +
+        "…" +
+        value.slice(-tail).replace(/^[\uDC00-\uDFFF]/, "")
+      );
     })
     .join("\n");
-  return { text, ocr: !!groups[1].length, body: !!groups[0].length, truncated };
+  return {
+    text,
+    ocr: dual || !!groups[1].length,
+    body: !!groups[0].length,
+    truncated,
+  };
 }
 async function fresh(lib, tickets, ref, signal) {
   if (ref.ticket) {
@@ -86,7 +97,7 @@ async function prepareAttachments(lib, index, tickets, item, signal) {
   );
   const record = db.items.find((r) => r.id === item.itemId && !r.deleted);
   const refs = item.files.slice(0, 8),
-    budget = Math.floor(6000 / refs.length);
+    budget = Math.floor((6001 - refs.length) / refs.length);
   const attachments = [],
     notes = [];
   let truncated = item.files.length > refs.length;
@@ -97,10 +108,9 @@ async function prepareAttachments(lib, index, tickets, item, signal) {
     let result;
     try {
       if (f) result = await index.excerpt(f.key, budget, signal);
-      if (!f || result.failed) {
-        const raw = f
-          ? await readText(f, () => lib.verify(f), signal)
-          : await fresh(lib, tickets, ref, signal);
+      if (result?.failed) throw new ModelError("索引已停用");
+      if (!f) {
+        const raw = await fresh(lib, tickets, ref, signal);
         result = raw.error ? raw : summarize(raw.parts, budget);
       }
     } catch {
@@ -119,7 +129,23 @@ async function prepareAttachments(lib, index, tickets, item, signal) {
       body: result.body,
     });
   }
-  check(db === lib.db, "资料已变化，请重新分析");
+  async function revalidate() {
+    for (const { index: i } of attachments) {
+      const ref = refs[i - 1];
+      if (ref.key && index.validate)
+        check(await index.validate(ref.key), "附件已失效，本次未发送");
+      if (ref.ticket) {
+        const info = tickets.get(ref.ticket);
+        check(
+          info && (await lib.describe(info.source)).identity === info.identity,
+          "来源已失效",
+        );
+      }
+    }
+    signal.throwIfAborted();
+    check(db === lib.db, "资料已变化，请重新分析");
+  }
+  await revalidate();
   if (!attachments.length)
     throw new ModelError("未能读取附件文字，本次未发送。" + notes.join("；"));
   const kinds = [
@@ -128,6 +154,7 @@ async function prepareAttachments(lib, index, tickets, item, signal) {
   ].filter(Boolean);
   return {
     attachments,
+    revalidate,
     usage: [
       "已使用附件" +
         kinds.join("及") +

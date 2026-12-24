@@ -33,6 +33,8 @@ IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
     outfile: join(dir, "extract.bundle.js"),
   });
   if (platform === "darwin")
+    execFileSync("swiftc", ["publish.swift", "-o", join(dir, "publish")]);
+  if (platform === "darwin")
     execFileSync("swiftc", [
       "-O",
       "-target",

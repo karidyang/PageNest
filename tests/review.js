@@ -151,12 +151,7 @@ async function seed(root) {
   };
   async function launch(lib) {
     await fs.mkdir(profile, { recursive: true });
-    if (lib)
-      await atomic(join(profile, "location.json"), {
-        root: lib.root,
-        id: lib.db.id,
-        secret: lib.secret,
-      });
+    if (lib) await require("../protection").bind(profile, lib);
     app = await _electron.launch({
       executablePath: process.env.SHIYE_EXECUTABLE,
       args: [

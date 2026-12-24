@@ -143,11 +143,7 @@ const fs = require("node:fs/promises"),
         ),
       });
     await fs.mkdir(profile);
-    await atomic(path.join(profile, "location.json"), {
-      root: lib.root,
-      id: lib.db.id,
-      secret: lib.secret,
-    });
+    await require("../protection").bind(profile, lib);
     await launch();
     await click("go:settings");
     await click("models");

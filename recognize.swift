@@ -6,6 +6,18 @@ import ImageIO
 struct Part: Codable {
     let loc: String
     let text: String
+    let source: String
+    let page: Int?
+    let box: [CGFloat]?
+    let partial: Bool
+}
+struct Line {
+    let text: String
+    let box: [CGFloat]?
+}
+func displayBox(_ r: CGRect) -> [CGFloat]? {
+    guard r.width > 0, r.height > 0, r.minX >= 0, r.maxX <= 1, r.minY >= 0, r.maxY <= 1 else { return nil }
+    return [r.minX, 1-r.maxY, r.maxX, 1-r.minY]
 }
 
 func fail(_ code: Int32) -> Never { exit(code) }
@@ -121,7 +133,7 @@ func verticalText(_ image: CGImage) -> [String] {
     return lines
 }
 
-func recognize(_ image: CGImage) -> String {
+func recognize(_ image: CGImage) -> [Line] {
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.recognitionLanguages = ["zh-Hans", "en-US"]
@@ -135,26 +147,26 @@ func recognize(_ image: CGImage) -> String {
     } catch { fail(5) }
     let observations = request.results ?? []
     var lines = observations.compactMap {
-        line -> String? in
+        line -> Line? in
         guard let value = line.topCandidates(1).first?.string else { return nil }
         if value.unicodeScalars.allSatisfy({ $0.isASCII }), value.rangeOfCharacter(from: .letters) != nil,
            let match = english.results?.first(where: {
                let overlap = line.boundingBox.intersection($0.boundingBox)
                return !overlap.isNull && overlap.width * overlap.height > 0.7 * line.boundingBox.width * line.boundingBox.height
            }) {
-            return match.topCandidates(1).first?.string ?? value
+            return Line(text: match.topCandidates(1).first?.string ?? value, box: displayBox(line.boundingBox))
         }
-        return value
+        return Line(text: value, box: displayBox(line.boundingBox))
     }
     // 仅在无文字或所有已有行都呈竖排时补识别，横排不增加请求，也不替换已有结果。
     if observations.allSatisfy({
         $0.boundingBox.height * CGFloat(image.height) > 3 * $0.boundingBox.width * CGFloat(image.width)
     }) {
-        for text in verticalText(image) where !lines.contains(text) {
-            lines.append(text)
+        for text in verticalText(image) where !lines.contains(where: { $0.text == text }) {
+            lines.append(Line(text: text, box: nil))
         }
     }
-    return lines.joined(separator: "\n")
+    return lines
 }
 
 // 系统解码器的缓存不受 JS 堆限制，单独监测峰值并在宿主退出后停止。
@@ -171,31 +183,41 @@ watchdog.resume()
 let url = URL(fileURLWithPath: CommandLine.arguments[1])
 var parts = [Part]()
 var bytes = 0
-func add(_ loc: String, _ text: String) {
+func add(_ loc: String, _ text: String, _ source: String, _ page: Int?, _ box: [CGFloat]?, _ partial: Bool = false) {
     bytes += text.utf8.count
     if bytes > 4000000 { fail(4) }
-    parts.append(Part(loc: loc, text: text))
+    parts.append(Part(loc: loc, text: text, source: source, page: page, box: box, partial: partial))
 }
 if url.pathExtension.lowercased() == "pdf" {
     guard let doc = PDFDocument(url: url) else { fail(2) }
     if doc.isLocked || !doc.allowsCopying { fail(3) }
-    if doc.pageCount > 100 { fail(4) }
+    if doc.pageCount > 100 { fail(7) }
     for index in 0..<doc.pageCount {
         // 每页释放渲染缓存，避免扫描件随页数累积位图。
         autoreleasepool {
             guard let page = doc.page(at: index) else { fail(2) }
             let loc = "第 \(index + 1) 页"
-            let text = page.string ?? ""
-            if text.rangeOfCharacter(from: .alphanumerics) != nil {
-                add(loc, text)
-                return
+            guard let ref = page.pageRef else { fail(2) }
+            let crop = ref.getBoxRect(.cropBox)
+            let rotated = page.rotation % 180 != 0
+            let size = rotated ? CGSize(width: crop.height, height: crop.width) : crop.size
+            let transform = ref.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: size), rotate: 0, preserveAspectRatio: true)
+            if page.numberOfCharacters > 0, let selection = page.selection(for: NSRange(location: 0, length: page.numberOfCharacters)) {
+                for line in selection.selectionsByLine() {
+                    guard let text = line.string, !text.isEmpty else { continue }
+                    let rect = line.bounds(for: page).applying(transform)
+                    let box = displayBox(CGRect(x: rect.minX/size.width, y: rect.minY/size.height, width: rect.width/size.width, height: rect.height/size.height))
+                    add(loc, text, "text", index+1, box, box == nil)
+                }
             }
-            let size = page.bounds(for: .cropBox).size
+            // 文字层可能仅有页码或水印，整页补识别才能覆盖内联图像与嵌套表单。
             let scale = 3200 / max(size.width, size.height)
             guard scale.isFinite, size.width > 0, size.height > 0,
                   let bitmap = page.thumbnail(of: CGSize(width: size.width * scale, height: size.height * scale), for: .cropBox).cgImage(forProposedRect: nil, context: nil, hints: nil)
             else { fail(2) }
-            add(loc + " · OCR", recognize(bitmap))
+            for line in recognize(bitmap) {
+                add(loc + " · OCR", line.text, "ocr", index+1, line.box)
+            }
         }
     }
 } else {
@@ -204,10 +226,10 @@ if url.pathExtension.lowercased() == "pdf" {
           let meta = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
           let w = meta[kCGImagePropertyPixelWidth] as? Double,
           let h = meta[kCGImagePropertyPixelHeight] as? Double else { fail(2) }
-    if w * h > 60000000 { fail(4) }
+    if w * h > 60000000 { fail(8) }
     let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
         kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 3200]
     guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { fail(2) }
-    add("图片 · OCR", recognize(image))
+    for line in recognize(image) { add("图片 · OCR", line.text, "ocr", nil, line.box) }
 }
 FileHandle.standardOutput.write(try JSONEncoder().encode(parts))

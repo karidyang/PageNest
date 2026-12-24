@@ -375,6 +375,9 @@ class Providers {
       const c = this.config[mode];
       if (mode === "cli" && c.adapter !== "custom")
         network = await cliNetwork(c, this.resolveProxy, ctl.signal);
+      // CLI 代理解析也可能等待授权，直到实际交付前都要允许撤回。
+      await prepared?.revalidate?.();
+      ctl.signal.throwIfAborted();
       const result = await generate(
         mode,
         network ? { ...c, network } : c,

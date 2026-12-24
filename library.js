@@ -266,9 +266,28 @@ function composeRows(rows, id, title, p, dir) {
     removed: rows.flatMap((r) => r.removed),
   };
 }
+function mapping(db) {
+  return Object.fromEntries(
+    db.items.flatMap((r) =>
+      [...r.files, ...r.removed].map((f) => [
+        f.key,
+        {
+          fileId: f.key,
+          versionId: hash(f.key + ":" + f.hash),
+          docId: r.id,
+          state: r.removed.includes(f)
+            ? "removed"
+            : r.deleted
+              ? "trash"
+              : "active",
+        },
+      ]),
+    ),
+  );
+}
 function validate(db) {
   ensure(
-    db?.version === 1 &&
+    [1, 2].includes(db?.version) &&
       validId(db.id) &&
       Array.isArray(db.projects) &&
       Array.isArray(db.items) &&
@@ -339,6 +358,11 @@ function validate(db) {
     );
     ids.add(f.key);
   }
+  if (db.version === 2)
+    ensure(
+      JSON.stringify(db.mapping) === JSON.stringify(mapping(db)),
+      "附件映射与清单不符",
+    );
   if (db.mergeHistory !== undefined) {
     ensure(Array.isArray(db.mergeHistory), "合并记录错误");
     const keys = new Set(),
@@ -471,7 +495,8 @@ class Library {
   static async create(root, secret) {
     root = await empty(root);
     const db = {
-      version: 1,
+      version: 2,
+      mapping: {},
       id: uuid(),
       rev: 0,
       seq: 0,
@@ -488,7 +513,12 @@ class Library {
   static async open(root, secret, expectedId) {
     root = await fs.realpath(root);
     await local(root);
-    const lib = new Library(root, await read(root), secret);
+    const db = await read(root);
+    ensure(
+      db.version === 2,
+      "旧版库禁止原地写入，请从已封存的旧版备份独立升级",
+    );
+    const lib = new Library(root, db, secret);
     ensure(
       !expectedId || lib.db.id === expectedId,
       "资料库已被替换，请重新核对",
@@ -520,6 +550,7 @@ class Library {
     )
       pruneHistories(db);
     db.rev++;
+    db.mapping = mapping(db);
     await atomic(join(this.root, "library.json"), envelope(db));
     this.db = db;
     return result;
@@ -1305,7 +1336,10 @@ class Library {
         await syncDir(dirname(dest));
       }
       await syncDir(join(root, "files"));
-      if (restore) db.id = uuid();
+      if (restore) {
+        db.id = uuid();
+        delete db.migration;
+      }
       if (!restore) await this.check();
       ensure(!(await exists(manifest)), "目标已有清单，拒绝覆盖");
       await atomic(manifest, envelope(db));
@@ -1329,6 +1363,7 @@ class Library {
   }
   static async restore(source, target) {
     const db = await read(source, "backup.json");
+    ensure(db.version === 2, "旧版备份请独立升级");
     const lib = new Library(await fs.realpath(source), db);
 
     await lib.backup(target, true);
@@ -1336,6 +1371,12 @@ class Library {
   }
 }
 module.exports = {
+  mapping,
+  envelope,
+  local,
+  syncDir,
+  identity,
+  outsideLibraries,
   Library,
   atomic,
   free,

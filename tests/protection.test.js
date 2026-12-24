@@ -1,0 +1,294 @@
+const test = require("node:test"),
+  assert = require("node:assert/strict");
+test("M03 新代缺意图、回滚意图、失锁不得补提交或回滚", () => {
+  const { decision } = require("../protection");
+  for (const stage of ["prepared", "rollback", undefined])
+    assert.equal(decision("N", stage), "stop");
+  assert.equal(decision("N", "intent"), "verify");
+  assert.equal(decision("O", "rollback"), "verifyOld");
+  assert.equal(decision("other", "intent"), "stop");
+});
+const fs = require("node:fs/promises"),
+  { join, resolve } = require("node:path"),
+  { Library } = require("../library");
+test("M01 M05 旧清单不可直接激活，备份向独立新目标升一次", async (t) => {
+  const base = await fs.mkdtemp(resolve(".test-up-"));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const src = join(base, "old"),
+    backup = join(base, "backup"),
+    profile = join(base, "profile");
+  const lib = await Library.create(src);
+  await lib.backup(backup);
+  const db = { ...lib.db, version: 1 };
+  delete db.mapping;
+  const bytes = JSON.stringify({
+    db,
+    checksum: require("node:crypto")
+      .createHash("sha256")
+      .update(JSON.stringify(db))
+      .digest("hex"),
+  });
+  await fs.writeFile(join(src, "library.json"), bytes);
+  await fs.writeFile(join(backup, "backup.json"), bytes);
+  await assert.rejects(Library.open(src), /旧版/);
+  await fs.mkdir(profile, { mode: 0o700 });
+  const { upgrade, registered } = require("../protection");
+  const next = await upgrade(backup, base, profile);
+  assert.notEqual(next.db.id, db.id);
+  assert.equal(next.db.version, 2);
+  for (let n = 0; n < 2; n++)
+    assert.equal((await registered(profile, next.root)).db.rev, db.rev + 1);
+  assert.equal(await fs.readFile(join(src, "library.json"), "utf8"), bytes);
+  await assert.rejects(upgrade(src, base, profile));
+});
+test("C01 C02 码点区间、归一化与跨栏去重", () => {
+  const { matches, merge } = require("../chunks");
+  const text = "甲😀  乙甲";
+  assert.deepEqual(
+    matches(text, "甲").map((m) => m.range),
+    [
+      [0, 1],
+      [5, 6],
+    ],
+  );
+  assert.deepEqual(matches(text, "😀 乙")[0].range, [1, 5]);
+  assert.deepEqual(matches("e\u0301", "É")[0].range, [0, 2]);
+  const a = { source: "text", page: 1, text: "甲", box: [0, 0, 0.4, 1] };
+  for (const x of [0.79, 0.8, 0.81])
+    assert.equal(
+      merge([a, { ...a, source: "ocr", box: [0, 0, 0.4 * x, 1] }]).length,
+      x < 0.8 ? 2 : 1,
+    );
+  assert.equal(
+    merge([a, { ...a, source: "ocr", box: [0.6, 0, 1, 1] }]).length,
+    2,
+  );
+});
+test("C03 旧格式仅提示转换，伪装拒绝", async () => {
+  const { readText } = require("../read-text");
+  const root = await fs.mkdtemp(resolve(".test-format-"));
+  try {
+    const p = join(root, "old.doc");
+    await fs.writeFile(p, Buffer.from("d0cf11e0a1b11ae1", "hex"));
+    const read = (name) => readText({ name, size: 8 }, () => p);
+    assert.match((await read("a.doc")).error, /DOCX/);
+    assert.match((await read("a.docx")).error, /不符/);
+    await fs.writeFile(p, "other");
+    assert.match((await read("a.xls")).error, /不符/);
+  } finally {
+    await fs.rm(root, { recursive: true });
+  }
+});
+test("C04 清理后重启停建，显式重建恢复笔记多命中", async (t) => {
+  const base = await fs.mkdtemp(resolve(".test-clear-"));
+  const lib = await Library.create(join(base, "lib"));
+  await lib.save({
+    title: "测试",
+    text: "甲😀  乙甲",
+    src: "",
+    p: -1,
+    dir: 0,
+    files: [],
+    note: "",
+    transfer: "copy",
+  });
+  const { ContentIndex } = require("../content");
+  let index = new ContentIndex(base);
+  t.after(async () => {
+    await index.close();
+    await fs.rm(base, { recursive: true, force: true });
+  });
+  index.sync(lib);
+  const marks = async () => {
+    for (let n = 0; n < 100; n++) {
+      const q = await index.query("甲");
+      if (q.done === q.total) return q.hits;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  };
+  const first = await marks();
+  assert.deepEqual(
+    first.map((h) => h.range),
+    [
+      [0, 1],
+      [5, 6],
+    ],
+  );
+  await index.stop(lib, true);
+  for (let i = 0; i < 2; i++) {
+    index = new ContentIndex(base);
+    index.sync(lib);
+    assert.deepEqual(await marks(), []);
+    await index.close();
+  }
+  index.sync(lib, "rebuild");
+  assert.deepEqual(await marks(), first);
+});
+test("M04 同 ID 冲突、迁址及旧登记重写隔离", async (t) => {
+  const base = await fs.mkdtemp(resolve(".test-location-"));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const { bind, registered } = require("../protection"),
+    a = join(base, "a"),
+    b = join(base, "b");
+  const lib = await Library.create(a);
+  await bind(base, lib);
+  await fs.cp(a, b, { recursive: true });
+  await fs.writeFile(join(base, "location.json"), "{}");
+  await assert.rejects(registered(base, b, async () => true));
+  assert.equal((await registered(base)).root, a);
+  await fs.rename(a, join(base, "hidden"));
+  await assert.rejects(registered(base, b, async () => false));
+  const moved = await registered(base, b, async () => true);
+  assert.notEqual(moved.secret, lib.secret);
+  await fs.rename(join(base, "hidden"), a);
+  await assert.rejects(registered(base, a, async () => true));
+});
+test("C04 清理只删除可信派生件，遗留链接阻止恢复建索引", async (t) => {
+  const base = await fs.mkdtemp(resolve(".test-residue-"));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const lib = await Library.create(join(base, "lib"));
+  const index = new (require("../content").ContentIndex)(base);
+  t.after(() => index.close());
+  const { cache, dir } = index.paths(lib);
+  await fs.mkdir(dir, { mode: 0o700 });
+  await fs.writeFile(cache + "-unknown", "keep");
+  await fs.symlink(join(lib.root, "library.json"), cache + "-wal");
+  await assert.rejects(index.stop(lib, true), /残留/);
+  assert.throws(() => index.sync(lib, "rebuild"));
+  assert.equal((await index.query("")).paused, true);
+  await fs.unlink(cache + "-wal");
+  await index.stop(lib, true);
+  assert.equal(await fs.readFile(cache + "-unknown", "utf8"), "keep");
+  await Library.open(lib.root);
+});
+test("M03 退役凭据遗失不能凭旧日志重新绑定", async (t) => {
+  const root = await fs.mkdtemp(resolve(".test-retire-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const { upgrade, registered } = require("../protection");
+  const old = await Library.create(join(root, "seed"));
+  const snapshot = join(root, "snapshot");
+  await old.backup(snapshot);
+  const db = { ...old.db, version: 1 };
+  delete db.mapping;
+  await fs.writeFile(
+    join(snapshot, "backup.json"),
+    JSON.stringify(require("../library").envelope(db)),
+  );
+  const next = await upgrade(snapshot, root, root);
+  await fs.unlink(join(root, "location-v2.json"));
+  await assert.rejects(registered(root, next.root));
+});
+test("C04 单件回收后重开核对派生库、旁文件及原件", async (t) => {
+  const base = await fs.mkdtemp(resolve(".test-single-"));
+  const lib = await Library.create(join(base, "lib"));
+  const marker = "DawnCoral874311";
+  const input = join(base, "a.txt");
+  await fs.writeFile(input, marker);
+  await lib.save({
+    title: "示例",
+    text: "",
+    src: "",
+    p: -1,
+    dir: 0,
+    files: [await lib.describe(input)],
+    note: "",
+    transfer: "copy",
+  });
+  await lib.backup(join(base, "backup"));
+  const { ContentIndex } = require(
+    process.env.SHIYE_MODULES
+      ? join(process.env.SHIYE_MODULES, "content")
+      : "../content",
+  );
+  const index = new ContentIndex(base);
+  t.after(async () => {
+    await index.close();
+    await fs.rm(base, { recursive: true, force: true });
+  });
+  const { dir, cache } = index.paths(lib);
+  index.sync(lib);
+  let result;
+  for (let i = 0; i < 100; i++) {
+    result = await index.query(marker);
+    if (result.done === 1) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(result.hits.length, 1);
+  assert.equal((await fs.stat(dir)).mode & 0o777, 0o700);
+  assert.equal((await fs.stat(cache)).mode & 0o777, 0o600);
+  assert((await fs.readFile(cache)).includes(marker));
+  await lib.commit((db) => (db.items[0].deleted = Date.now()));
+  await index.close();
+  index.sync(lib);
+  assert.equal((await index.query(marker)).hits.length, 0);
+  await index.close();
+  for (const n of await fs.readdir(dir))
+    assert(!(await fs.readFile(join(dir, n))).includes(marker));
+  const f = lib.db.items[0].files[0];
+  await lib.verify(f);
+  await index.stop(lib, true);
+  assert.deepEqual(await fs.readdir(dir), []);
+  await lib.verify(f);
+  assert.equal(
+    await fs.readFile(join(base, "backup", "files", f.key, f.name), "utf8"),
+    marker,
+  );
+});
+test("M05 未决项、未知版本、额外隔离件均在写入前拦截", async (t) => {
+  const base = await fs.mkdtemp(resolve(".test-preflight-"));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const lib = await Library.create(join(base, "old"));
+  const file = join(base, "a.txt");
+  await fs.writeFile(file, "测试");
+  await lib.save({
+    title: "示例",
+    text: "",
+    src: "",
+    p: -1,
+    dir: 0,
+    files: [await lib.describe(file)],
+    note: "",
+    transfer: "copy",
+  });
+  const backup = join(base, "backup"),
+    target = join(base, "target");
+  await lib.backup(backup);
+  await fs.mkdir(target);
+  const { upgrade } = require("../protection");
+  for (const scenario of [
+    "stage",
+    "garbage",
+    "pending",
+    "removed",
+    "unknown",
+    "foreign",
+    "both",
+  ]) {
+    const db = structuredClone(lib.db);
+    delete db.mapping;
+    db.version = scenario === "unknown" ? 99 : 1;
+    if (["stage", "garbage"].includes(scenario)) db[scenario] = [];
+    if (["pending", "both"].includes(scenario))
+      db.items[0].files[0].pending = {};
+    if (scenario === "removed") {
+      const row = db.items[0];
+      row.removed.push({ ...row.files.pop(), pending: {} });
+    }
+    if (scenario === "both") db.stage = [];
+    if (scenario === "foreign")
+      await fs.writeFile(join(backup, "hold"), "keep");
+    const bytes = JSON.stringify({
+      db,
+      checksum: require("node:crypto")
+        .createHash("sha256")
+        .update(JSON.stringify(db))
+        .digest("hex"),
+    });
+    await fs.writeFile(join(backup, "backup.json"), bytes);
+    for (let i = 0; i < 2; i++)
+      await assert.rejects(upgrade(backup, target, target));
+    assert.deepEqual(await fs.readdir(target), []);
+    assert.equal(await fs.readFile(join(backup, "backup.json"), "utf8"), bytes);
+    if (scenario === "foreign") await fs.unlink(join(backup, "hold"));
+  }
+});

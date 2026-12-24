@@ -37,14 +37,41 @@ const fs = require("node:fs/promises"),
     });
     const profile = root + "/profile";
     await fs.mkdir(profile);
-    await atomic(profile + "/location.json", {
-      root: lib.root,
-      id: lib.db.id,
-      secret: lib.secret,
+    await require("../protection").bind(profile, lib);
+    const executablePath = process.env.SHIYE_EXECUTABLE;
+    app = await _electron.launch({
+      executablePath,
+      args: [...(executablePath ? [] : ["."]), "--user-data-dir=" + profile],
+      env: { ...process.env, HOME: root },
     });
-    app = await _electron.launch({ args: [".", "--user-data-dir=" + profile] });
     const w = await app.firstWindow();
     await w.waitForSelector(".tiles", { timeout: 30000 });
+    const times = await w.evaluate(async () => {
+      search();
+      while (!$("indexState").innerText.includes("10000/10000"))
+        await new Promise((r) => setTimeout(r, 100));
+      const samples = [];
+      for (let i = 0; i < 101; i++) {
+        const q = ["销售", "REPORT", "看板", "产品 / 销售报表", "核对9"][i % 5];
+        const input = $("q"),
+          start = performance.now();
+        input.value = q;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        while ($("matches").getAttribute("aria-busy") !== "false")
+          await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+        samples.push(performance.now() - start);
+      }
+      closeDialog();
+      return samples;
+    });
+    console.log(
+      JSON.stringify({
+        first: times[0],
+        hot: times.slice(1),
+        p95: times.slice(1).sort((a, b) => a - b)[94],
+      }),
+    );
     const timing = await w.evaluate(() => {
       const samples = (n, fn) => {
         const times = [];

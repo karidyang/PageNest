@@ -1624,6 +1624,7 @@ function settingsPage() {
     m.label +
     " 本机设置，不影响另一台电脑的资料库。</p>" +
     modelCard() +
+    '<section class="setcard"><h3>隐私与索引缓存</h3><p class="small" id="privacyStatus">正在核对…</p><p class="small">本机明文索引仅用于检索。模型摘录须逐次授权。清空保留原件和备份，不擦除系统快照。旧 DOC、XLS 仅按文件名搜索，请用可信软件另存为 DOCX、XLSX。图片仅 PNG、JPEG 支持识别，其他格式可保存，预览取决于系统。</p><div class="row"><button class="outline" data-a="pauseIndex">暂停</button><button class="outline" data-a="clearIndex">清空缓存</button><button class="primary" data-a="rebuildIndex">重建索引</button></div></section>' +
     '<section class="setcard" id="setLib"><div class="row"><span class="symbol">' +
     i("folder") +
     '</span><div class="grow"><h3>资料库位置</h3><div class="libpath">' +
@@ -1694,6 +1695,32 @@ function render(reset = false) {
   head();
   if (page === "settings") {
     $("body").innerHTML = settingsPage();
+    const status = $("privacyStatus");
+    call("indexStatus")
+      .then(
+        (r) =>
+          (status.textContent = [
+            r.paused
+              ? "已停建"
+              : r.failed
+                ? "不可用"
+                : r.done + "/" + r.total + " · " + r.errors.length + " 项异常",
+            r.cache,
+            r.size + " 字节",
+            r.snapshot &&
+              "升级快照 " +
+                r.time +
+                " " +
+                r.snapshot +
+                " · 附件分配 " +
+                r.snapshotBytes +
+                " 字节" +
+                "。降级前请另存新增及变更资料，使用独立旧版配置恢复至空目录。",
+          ]
+            .filter(Boolean)
+            .join(" · ")),
+      )
+      .catch(() => (status.textContent = "状态不可用"));
     $("body").scrollTop = y;
     persist();
     return;
@@ -2104,18 +2131,37 @@ function syncKind() {
 function freshFiles() {
   return draft.filter((f) => f.ticket);
 }
-function showDetail(id, attach = -1) {
+async function showDetail(id, attach = -1, occurrence = 0) {
   const matched =
     modal === "search"
       ? $("matches").querySelector('.contentHit[data-a^="hit:' + id + ':"]')
       : null;
   if (attach < 0 && matched) attach = Number(matched.dataset.a.split(":")[2]);
-  const snippet =
+  let snippet =
     modal === "search"
       ? $("matches").querySelector(
-          '.contentHit[data-a="hit:' + id + ":" + attach + '"]',
+          '.contentHit[data-a="hit:' +
+            id +
+            ":" +
+            attach +
+            (occurrence ? ":" + occurrence : "") +
+            '"]',
         )
       : null;
+  if (snippet) {
+    const result = await call("contentQuery", $("q").value);
+    if (
+      !snippet.isConnected ||
+      !result.hits.some(
+        (h) =>
+          h.chunk_id === snippet.dataset.chunk &&
+          String(h.range[0]) === snippet.dataset.start,
+      )
+    ) {
+      if (modal === "search") lookup();
+      return;
+    }
+  }
   const r = get(id);
   working = r.id;
   selected = r.id;
@@ -2175,14 +2221,21 @@ async function act(a) {
     case "analyze":
     case "adopt":
       return modelAction(cmd, x);
+    case "pauseIndex":
+    case "clearIndex":
     case "retryIndex":
     case "rebuildIndex":
-      $("indexState").textContent = "正在准备索引…";
+      if ($("indexState")) $("indexState").textContent = "正在准备索引…";
       await call(cmd);
       if (modal === "search") lookup();
+      else if (page === "settings") render();
       break;
     case "hit":
-      showDetail(x, Number(a.split(":")[2]));
+      await showDetail(
+        x,
+        Number(a.split(":")[2]),
+        Number(a.split(":")[3] || 0),
+      );
       break;
     case "batch":
       batch(+x || 0);
@@ -2412,6 +2465,7 @@ async function act(a) {
       await change("fav", { id: r.id });
       render();
       if (modal === "search") lookup();
+      else if (page === "settings") render();
       if (modal === "detail") showDetail(x);
       break;
     case "del":

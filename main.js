@@ -31,11 +31,11 @@ const { Providers, ModelError, validate } = require("./providers");
 const { detect } = require("./model-cli");
 const { prepareAttachments } = require("./ai-content");
 const { ContentIndex } = require("./content");
+const protection = require("./protection");
 let models, selectedCLI, content;
 let lib,
   win,
   config,
-  profile,
   dirty = false,
   busy = false,
   cancelled = false,
@@ -73,18 +73,8 @@ async function confirm(message, detail) {
   );
 }
 async function activate(next) {
-  // 每个库分别保留来源校验密钥，切换库不会让之前的待清理项失去重试能力。
-  const keys = { ...profile?.keys };
-  if (profile?.id && profile.secret) keys[profile.id] = profile.secret;
-  keys[next.db.id] = next.secret;
-  const updated = {
-    root: next.root,
-    id: next.db.id,
-    secret: next.secret,
-    keys,
-  };
-  await atomic(config, updated);
-  profile = updated;
+  await protection.bind(config, next);
+  await content.close();
   models.cancel();
   tickets.clear();
   lib = next;
@@ -107,15 +97,9 @@ async function dispatch(cmd, a) {
     case "start": {
       let error = "";
       try {
-        if (await exists(config)) {
-          profile = JSON.parse(await fs.readFile(config, "utf8"));
-          const next = await Library.open(
-            profile.root,
-            profile.secret,
-            profile.id,
-          );
-          ensure(next.db.id === profile.id, "资料库已被替换，请重新核对");
-          lib = next;
+        const next = await protection.registered(config);
+        if (next) {
+          await activate(next);
           return await state();
         }
       } catch (e) {
@@ -140,9 +124,9 @@ async function dispatch(cmd, a) {
       const root = await select("打开已有的拾页资料库");
       if (!root) return null;
       if (lib && !(await confirm("切换资料库？", root))) return null;
-      const { id } = await read(root);
-      const key = id === profile?.id ? profile.secret : profile?.keys?.[id];
-      await activate(await Library.open(root, key, id));
+      await activate(
+        await protection.registered(config, await fs.realpath(root), confirm),
+      );
       return state();
     }
     case "recover": {
@@ -155,6 +139,30 @@ async function dispatch(cmd, a) {
         !lib || !(dest === lib.root || dest.startsWith(lib.root + sep)),
         "请选择原库之外的独立空目录",
       );
+      const backup = await read(source, "backup.json");
+      if (backup.version === 1) {
+        const time = (
+          await fs.stat(join(source, "backup.json"))
+        ).mtime.toLocaleString();
+        if (
+          !(await confirm(
+            "从已封存的可信旧版备份独立升级？",
+            "请确认备份已离线封存且来源可信。清单修改时间 " +
+              time +
+              "，之后的变更不会合入。将新建库及独立快照，不修改旧库。",
+          ))
+        )
+          return null;
+        await activate(
+          await protection.upgrade(
+            await fs.realpath(source),
+            dest,
+            config,
+            confirm,
+          ),
+        );
+        return state();
+      }
       const next = await Library.restore(source, dir);
       if (
         !(await confirm(
@@ -328,13 +336,22 @@ async function dispatch(cmd, a) {
         "为安全起见，该类型请在文件管理器中核对",
       );
       if (
-        /\.(doc|xls|ppt|csv)$/i.test(f.name) &&
+        /\.(ppt|csv)$/i.test(f.name) &&
         !(await confirm(
           "请确认文档来源可信",
           "外部程序可能处理宏或公式，请勿启用不明内容。",
         ))
       )
         return;
+      ensure(!/\.(doc|xls)$/i.test(f.name), "请用可信软件另存为 DOCX 或 XLSX");
+      const header = await fs.open(p, "r");
+      try {
+        const buf = Buffer.alloc(8);
+        await header.read(buf);
+        ensure(buf.toString("hex") !== "d0cf11e0a1b11ae1", "旧版文档请先转换");
+      } finally {
+        await header.close();
+      }
       const error = await shell.openPath(p);
       ensure(!error, "无法打开文件，请检查默认应用或在文件管理器中显示");
       return;
@@ -525,6 +542,17 @@ ipcMain.handle("library", async (e, cmd, arg) => {
     "窗口无效",
   );
   if (cmd === "contentQuery") return { data: await content.query(arg) };
+  if (cmd === "indexStatus") {
+    const rec = (await protection.load(config)).roots[lib.db.id]?.retired;
+    return {
+      data: {
+        ...(await content.query("")),
+        snapshot: rec?.snapshot,
+        snapshotBytes: rec?.bytes,
+        time: rec?.time,
+      },
+    };
+  }
   const readOnly = ["preview", "describe", "release"].includes(cmd);
   if (busy && !readOnly) return { error: "请等待当前任务结束" };
   if (!readOnly) {
@@ -532,11 +560,27 @@ ipcMain.handle("library", async (e, cmd, arg) => {
     cancelled = false;
   }
   try {
+    if (["clearIndex", "pauseIndex"].includes(cmd)) {
+      if (
+        cmd === "clearIndex" &&
+        !(await confirm(
+          "清空本库索引并停止建索引？",
+          "原件与备份保留。显式重建后才恢复。",
+        ))
+      )
+        return { data: false };
+      models.cancel();
+      await content.stop(lib, cmd === "clearIndex");
+      return { data: true };
+    }
     if (cmd === "rebuildIndex" || cmd === "retryIndex") {
       content.sync(lib, cmd === "rebuildIndex" ? "rebuild" : "retry");
       return { data: true };
     }
-    return { data: await dispatch(cmd, arg) };
+    const before = lib?.db;
+    const data = await dispatch(cmd, arg);
+    if (lib && before !== lib.db) await protection.bind(config, lib);
+    return { data };
   } catch (error) {
     return { error: message(error) };
   } finally {
@@ -551,11 +595,12 @@ ipcMain.handle("library", async (e, cmd, arg) => {
     }
   }
 });
+app.commandLine.appendSwitch("disable-background-networking");
 if (!app.requestSingleInstanceLock()) app.quit();
 else
   app.whenReady().then(async () => {
     content = new ContentIndex(app.getPath("userData"));
-    config = join(app.getPath("userData"), "location.json");
+    config = app.getPath("userData");
     models = new Providers(
       join(app.getPath("userData"), "models.json"),
       safeStorage,

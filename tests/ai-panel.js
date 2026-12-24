@@ -59,11 +59,7 @@ const fs = require("node:fs/promises"),
       files: paths,
     });
     await fs.mkdir(profile);
-    await atomic(join(profile, "location.json"), {
-      root: lib.root,
-      id: lib.db.id,
-      secret: lib.secret,
-    });
+    await require("../protection").bind(profile, lib);
     await atomic(join(profile, "models.json"), {
       mode: "api",
       api: {

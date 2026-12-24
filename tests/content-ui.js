@@ -5,7 +5,7 @@ const fs = require("node:fs/promises"),
   { resolve, join } = require("node:path");
 (async () => {
   const root = await fs.mkdtemp(resolve(".test-pack-")),
-    base = join(root, "资料库"),
+    original = join(root, "资料库"),
     shots = resolve(process.env.SHIYE_SHOTS || "dist/content-check");
   await fs.mkdir(shots, { recursive: true });
   const src = resolve(process.argv[2]),
@@ -13,7 +13,11 @@ const fs = require("node:fs/promises"),
   const control = names.length === 20,
     real = control || names.length === 19;
   assert.ok(real || names.length === 14);
-  const lib = await Library.create(base);
+  let base = original;
+  const Source = process.env.SHIYE_SOURCE
+    ? require(resolve(process.env.SHIYE_SOURCE, "library.js")).Library
+    : Library;
+  const lib = await Source.create(base);
   await lib.save({
     transfer: "copy",
     title: "历史记录",
@@ -42,6 +46,7 @@ const fs = require("node:fs/promises"),
     w.setDefaultTimeout(7000);
     await app.evaluate(({ dialog }, base) => {
       dialog.showOpenDialog = async () => ({ filePaths: [base] });
+      dialog.showMessageBox = async () => ({ response: 1 });
     }, base);
     await w.waitForSelector("#head button");
   }
@@ -132,101 +137,122 @@ const fs = require("node:fs/promises"),
     await click("close");
     await click("search");
     await waitIndex(start);
-    if (previous) {
-      assert.ok(control);
-      for (const q of [
-        "华南农业大学",
-        "土地整治",
-        "土壤修复",
-        "研究中心",
-        "海洋科学技术协会",
+    async function runQueries() {
+      for (const [q, n, loc] of [
+        ["落日灯塔", 2],
+        ["古城书院", 3],
+        ["山谷回声", 3],
+        ["星河航线", 4],
+        ["北极观测", 4],
+        ["深蓝海港", 4, "南岸"],
+        ["7854123", 4],
+        ["春风明月", 5],
+        ["forest", 5],
+        ["阳光大道", 6],
+        ["Ocean", 6],
+        ["金色麦田", 7, "第 2 页"],
+        ["蓝天白云", 8, "OCR"],
+        ["Silver", 8],
+        ["白色雪山", 9, "第 1 页"],
+        ["北京大学", 9, "第 2 页"],
+        ["Winter", 9],
       ])
+        await check(q, n, loc);
+      async function missing(q) {
+        await w.fill("#q", q);
+        await w.waitForSelector('#matches[aria-busy="false"] .empty');
+        assert.doesNotMatch(await w.innerText("#indexState"), /不可用/);
+        assert.equal(await w.locator("#matches .entry").count(), 0);
+      }
+      for (const q of ["冬日灯塔", "7854124", "Ocean Ocean", "不会命中Q93"])
         await missing(q);
-      await shot("旧版竖排未命中");
-      await check("东湖城市图书馆", 20, "OCR", false);
+      if (real) {
+        for (const q of ["华南农业大学", "土地整治", "土壤修复", "研究中心"])
+          await check(q, 15, "OCR");
+        if (control)
+          for (const q of ["东湖城市图书馆", "海洋科学技术协会"])
+            await check(q, 20, "OCR");
+        for (const [n, queries] of [
+          [16, ["上海斯格威", "大酒店", "打浦路15号", "花园公寓"]],
+          [17, ["纯臻营养护发素", "OEM ODM", "YM-X-3011", "220ml"]],
+          [18, ["segmentation", "markers", "pixels", "histogram"]],
+          [19, ["segmentation", "markers", "pixels", "histogram"]],
+        ])
+          for (const q of queries)
+            await check(q, n, n === 19 ? "第 1 页" : "OCR");
+      }
+      await w.fill("#q", "");
+      await w.locator("#indexState summary").click();
+      await shot("异常");
+      const issues = await w.innerText("#indexState");
+      for (const expected of [
+        "5 个附件",
+        "密码",
+        "损坏",
+        "未识别到文字",
+        "超过解压",
+        "结构不受支持",
+      ])
+        assert.ok(issues.includes(expected));
+    }
+    if (previous) {
+      console.log("旧包");
+      await runQueries();
       await app.close();
+      const old = await Source.open(original);
+      const backup = join(root, "封存"),
+        parent = join(root, "新目标");
+      await fs.mkdir(parent, { mode: 0o700 });
+      await old.backup(backup);
+      console.log(
+        "旧缓存",
+        (await fs.readdir(join(root, "profile"))).filter((n) =>
+          n.endsWith(".sqlite"),
+        ),
+      );
       await launch();
+      await app.evaluate(
+        ({ dialog }, paths) => {
+          dialog.showOpenDialog = async () => ({ filePaths: [paths.shift()] });
+        },
+        [backup, parent],
+      );
+      await click("recover");
       await click("search");
       await waitIndex(Date.now());
+      base = join(
+        parent,
+        (await fs.readdir(parent)).find((n) => n.startsWith("拾页-")),
+      );
+      console.log("升级后");
       await check("云杉溪谷", 1);
     }
-    for (const [q, n, loc] of [
-      ["落日灯塔", 2],
-      ["古城书院", 3],
-      ["山谷回声", 3],
-      ["星河航线", 4],
-      ["北极观测", 4],
-      ["深蓝海港", 4, "南岸"],
-      ["7854123", 4],
-      ["春风明月", 5],
-      ["forest", 5],
-      ["阳光大道", 6],
-      ["Ocean", 6],
-      ["金色麦田", 7, "第 2 页"],
-      ["蓝天白云", 8, "OCR"],
-      ["Silver", 8],
-      ["白色雪山", 9, "第 1 页"],
-      ["北京大学", 9, "第 2 页"],
-      ["Winter", 9],
-    ])
-      await check(q, n, loc);
-    async function missing(q) {
-      await w.fill("#q", q);
-      await w.waitForSelector('#matches[aria-busy="false"] .empty');
-      assert.doesNotMatch(await w.innerText("#indexState"), /不可用/);
-      assert.equal(await w.locator("#matches .entry").count(), 0);
-    }
-    for (const q of ["冬日灯塔", "7854124", "Ocean Ocean", "不会命中Q93"])
-      await missing(q);
-    if (real) {
-      for (const q of ["华南农业大学", "土地整治", "土壤修复", "研究中心"])
-        await check(q, 15, "OCR");
-      if (control)
-        for (const q of ["东湖城市图书馆", "海洋科学技术协会"])
-          await check(q, 20, "OCR");
-      for (const [n, queries] of [
-        [16, ["上海斯格威", "大酒店", "打浦路15号", "花园公寓"]],
-        [17, ["纯臻营养护发素", "OEM ODM", "YM-X-3011", "220ml"]],
-        [18, ["segmentation", "markers", "pixels", "histogram"]],
-        [19, ["segmentation", "markers", "pixels", "histogram"]],
-      ])
-        for (const q of queries)
-          await check(q, n, n === 19 ? "第 1 页" : "OCR");
-    }
-    await w.fill("#q", "");
-    await w.locator("#indexState summary").click();
-    await shot("异常");
-    const issues = await w.innerText("#indexState");
-    for (const expected of [
-      "5 个附件",
-      "密码",
-      "损坏",
-      "未识别到文字",
-      "超过解压",
-      "结构不受支持",
-    ])
-      assert.ok(issues.includes(expected));
+    await runQueries();
     await click("retryIndex");
     await waitIndex(Date.now());
     await app.close();
     const profile = join(root, "profile");
-    const cache = join(
-      profile,
-      (await fs.readdir(profile)).find(
-        (n) => n.endsWith(".sqlite") && n.startsWith("content-"),
-      ),
-    );
+    const cache = new (require("../content").ContentIndex)(profile).paths(
+      await Library.open(base),
+    ).cache;
     const before = await fs.stat(cache);
     const { DatabaseSync } = require("node:sqlite");
     const db = new DatabaseSync(cache, { readOnly: true });
-    const rows = db.prepare("SELECT key,loc FROM chunks").all();
+    const rows = db.prepare("SELECT key,loc,meta FROM chunks").all();
     const data = await Library.open(base);
     const mixed = data.db.items
       .flatMap((r) => r.files)
       .find((f) => f.name === "09.pdf");
     assert.deepEqual(
-      rows.filter((r) => r.key === mixed.key).map((r) => r.loc),
-      ["第 1 页", "第 2 页 · OCR"],
+      [
+        ...new Set(
+          rows
+            .filter((r) => r.key === mixed.key)
+            .map((r) => JSON.parse(r.meta))
+            .map((m) => m.page + ":" + m.source),
+        ),
+      ].filter((x) => x !== "1:ocr"),
+      ["1:text", "2:ocr"],
     );
     db.close();
     await launch();
@@ -261,7 +287,7 @@ const fs = require("node:fs/promises"),
     await check("Winter", 9, "OCR", false);
     if (control) await check("海洋科学技术协会", 20, "OCR", false);
     for (const f of (await Library.open(base)).db.items.flatMap((r) => r.files))
-      await lib.verify(f);
+      await data.verify(f);
   } catch (e) {
     if (!w?.isClosed()) await shot("debug");
     throw e;

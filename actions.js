@@ -1043,7 +1043,11 @@ function lookup() {
     const expanded = state.querySelector("details")?.open;
     state.innerHTML =
       '<div class="row"><small class="grow">' +
-      (failed ? "全文索引不可用" : "本机全文索引 · " + done + "/" + total) +
+      (result.paused
+        ? "已暂停，重建后恢复"
+        : failed
+          ? "全文索引不可用"
+          : "本机全文索引 · " + done + "/" + total) +
       (done < total ? " · 处理中…" : "") +
       "</small>" +
       btn("rebuildIndex", "重建索引", "indexAction") +
@@ -1068,7 +1072,14 @@ function lookup() {
           btn("retryIndex", "重试失败项", "indexAction") +
           "</details>"
         : "");
-    if (q) renderMatches(q, new Map(hits.map((hit) => [hit.key, hit])));
+    if (q) {
+      const grouped = new Map();
+      for (const hit of hits) {
+        if (!grouped.has(hit.key)) grouped.set(hit.key, []);
+        grouped.get(hit.key).push(hit);
+      }
+      renderMatches(q, grouped);
+    }
     $("matches").setAttribute("aria-busy", "false");
     if (done < total) lookupTimer = setTimeout(refresh, 450);
   }
@@ -1091,6 +1102,7 @@ function renderMatches(q, hits, pending = false) {
         pathName(r.p, r.dir),
         ...r.files.flatMap((f) => [f.name, f.original]),
       ].some((t) => t.toLowerCase().includes(q)) ||
+      hits.has("note-" + r.id) ||
       r.files.some((f) => hits.has(f.key)),
   );
   $("matches").innerHTML = matches.length
@@ -1117,17 +1129,29 @@ function renderMatches(q, hits, pending = false) {
               ? r.files
                   .map((f, j) =>
                     hits.has(f.key)
-                      ? '<button class="filematch contentHit" data-a="hit:' +
-                        r.id +
-                        ":" +
-                        j +
-                        '"><b>' +
-                        esc(f.name) +
-                        " · " +
-                        esc(hits.get(f.key).loc) +
-                        "</b><span>" +
-                        highlight(hits.get(f.key)) +
-                        "</span></button>"
+                      ? hits
+                          .get(f.key)
+                          .map(
+                            (h, k) =>
+                              '<button class="filematch contentHit" data-chunk="' +
+                              esc(h.chunk_id) +
+                              '" data-start="' +
+                              h.range[0] +
+                              '" data-a="hit:' +
+                              r.id +
+                              ":" +
+                              j +
+                              (k ? ":" + k : "") +
+                              '"><b>' +
+                              esc(f.name) +
+                              " · " +
+                              esc(h.loc) +
+                              (h.conflict ? " · 待核" : "") +
+                              "</b><span>" +
+                              highlight(h) +
+                              "</span></button>",
+                          )
+                          .join("")
                       : [f.name, f.original].some((t) =>
                             t.toLowerCase().includes(q),
                           )

@@ -3,6 +3,7 @@ const { Worker } = require("node:worker_threads"),
   { join, extname } = require("node:path"),
   { execFile } = require("node:child_process");
 function native(file, signal) {
+  const deadline = performance.now() + 90000;
   if (process.platform !== "darwin")
     return { error: "PDF 和图片识别仅支持 Mac" };
   return new Promise((resolve) => {
@@ -17,6 +18,8 @@ function native(file, signal) {
       [file],
       { signal, timeout: 90000, killSignal: "SIGKILL", maxBuffer: 8000000 },
       (err, out) => {
+        if (performance.now() >= deadline)
+          return resolve({ error: "识别超时" });
         if (err)
           return resolve({
             error: err.killed
@@ -24,14 +27,16 @@ function native(file, signal) {
               : {
                   2: "图片或 PDF 损坏",
                   3: "需要密码或禁止复制",
-                  4: "超过页数、像素或正文上限",
+                  4: "超过 4000000 字节正文上限",
+                  7: "超过 100 页，请拆分 PDF",
+                  8: "超过 6000 万像素，请缩小图片",
                   5: "系统文字识别失败",
                   6: "识别内存超过上限",
                   ENOENT: "识别组件未安装",
                 }[err.code] || "识别进程异常退出",
           });
         try {
-          resolve({ parts: JSON.parse(out) });
+          resolve({ parts: require("./chunks").merge(JSON.parse(out)) });
         } catch {
           resolve({ error: "识别输出异常" });
         }
@@ -40,6 +45,7 @@ function native(file, signal) {
   });
 }
 function documentText(file, ext, signal) {
+  const deadline = performance.now() + 20000;
   return new Promise((resolve) => {
     const worker = new Worker(
       join(
@@ -60,7 +66,9 @@ function documentText(file, ext, signal) {
       worker.terminate();
     }, 20000);
     worker
-      .on("message", resolve)
+      .on("message", (result) =>
+        resolve(performance.now() >= deadline ? { error: "解析超时" } : result),
+      )
       .on("error", () => resolve({ error: "解析失败或内存不足" }))
       .on("exit", () => {
         clearTimeout(timer);
@@ -76,11 +84,29 @@ async function readText(f, resolveFile, signal) {
     f.size > 64000000 ||
     (["txt", "md", "markdown"].includes(ext) && f.size > 6000000)
   )
-    return { error: "文件超过解析上限" };
-  if (!/^(pdf|jpe?g|png|docx|xlsx|txt|md|markdown)$/.test(ext))
+    return {
+      error:
+        f.size > 64000000 ? "文件超过 64 MB，请拆分" : "文本超过 6 MB，请拆分",
+    };
+  if (!/^(pdf|jpe?g|png|docx?|xlsx?|txt|md|markdown)$/.test(ext))
     return { error: "暂不支持该格式" };
   const file = await resolveFile(f);
   signal?.throwIfAborted();
+  const header = Buffer.alloc(8),
+    handle = await fs.promises.open(file, "r");
+  try {
+    await handle.read(header, 0, 8, 0);
+  } finally {
+    await handle.close();
+  }
+  const old = header.toString("hex") === "d0cf11e0a1b11ae1";
+  if (ext === "doc" || ext === "xls")
+    return {
+      error: old
+        ? "仅可按文件名搜索，请用可信软件另存为 " + ext.toUpperCase() + "X"
+        : "扩展名与文件格式不符",
+    };
+  if (old) return { error: "扩展名与旧文件格式不符" };
   return /^(pdf|jpe?g|png)$/.test(ext)
     ? native(file, signal)
     : documentText(file, ext, signal);
