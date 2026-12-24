@@ -2,7 +2,49 @@
 
 本机单用户桌面资料库。界面沿用 v6，首版功能以需求 0.4 为基础。本版支持附件正文解析、离线 OCR、全文检索，以及逐次授权的附件内容分类。默认离线，不需要账号，未配置遥测。可选模型由用户主动启用。首次启动请选择可写的本地空目录，已有资料库请单独打开。**默认复制到库并保留原件。主动选择并确认移动后，原路径不再保留已成功移入的文件。试用请使用可丢弃的测试副本。**
 
-## 01 第五次隔离试用（2026-12-25）
+## 01 第六次隔离试用（2026-12-25）
+
+**只使用隔离合成库。** 将第五版复测命令中的环境文件改为 `dist/phase1-r6-final/env`。用户升级、独立恢复及静态输入要求沿用第五版和第四版步骤。仍禁原地升级、受控回滚和失锁自动回滚。若已发布 B、登记前中断，重启仍打开上一个有效库 A。保持原配置，显式“打开已有库”选择 `Shiye-<id>/library`。A 已有真实更改或登记对象发生变化时停止，不要删除或替换登记、凭据、原件和快照。
+
+封存目录 `dist/phase1-r6-final/` 内，Mac arm64 试用包 `拾页-01-r6-mac-arm64.zip` 的 SHA-256 为 `6fd3ed6630f1e1ac52338993e0bae0d8f63934bf3180167c0190e233e363a17b`。运行时 `d4f9daa861a34f42da1ce5d5dbb5912144b0aaad`，首批驱动 `b9a275f634b284747f96a16f649200587e715e4b`，独立补充交接测试 `32970b7ced5c610e2fc31f5e108e925e8a5738e6`。本地临时签名，未公证。签名副本及解压副本严格验签、模块比对和五版指纹复查通过。见 `build.log`、`recheck.log`、`runtime.commit`、`archive.sha`、`modules.sha`、`old-modules.sha`。各次启动前固定脚本与依赖，见 `drivers.sha`、`entry.sha`、`restore.sha`、各 .run 及 .verification。汇总见 `summary.log`、`evidence.sha`。
+
+### 活动登记与中断恢复
+
+五版在自动载入 A 时再次原子写入相同登记。两旧版输入对应的文件号分别由 65558556 变为 65558716、65558555 变为 65558714，各自摘要未变，B 均报“原登记变化”。见 `red/A3.log`、`red/B3.log` 和同前缀的 resume.jsonl。最初驱动还发现 macOS 的 Electron 临时目录不会随 TMPDIR 自动切换，保留首次隔离检查失败。对照和正式恢复驱动在执行迁移前仅在测试进程设置并复核独立 temp、TMPDIR、HOME、userData 及包路径。应用启动阶段的系统临时套接字由 macOS 管理。
+
+六版在核实登记文件身份和内容、库根和活动条目后，仅对完全等价的有效登记跳过重写。两路自动重开 A 的文件号分别保持 65560955、65560947，读出 A 并完整备份后，B 各补登记一次、解封五个对象并激活一次。新增项目后独立重启两次仍存在，原库、备份、封存输入和快照复验一致。真正编辑 A 以及同内容换登记文件均拒绝恢复，未知根未经确认、同路径替换根、复核中换登记也拒绝。见 `resume-A.log`、`resume-B.log`、对应的 resume、change、replace 轨迹及 `registry.log`。轨迹记录相对路径、文件身份、摘要、助手指令与回执和目录事件，不含登记密钥。
+
+### HFS+ 额度和可验证范围
+
+本机 `statfs(2)` 的 f_bavail 是普通用户可用块数。与 f_bfree 相等不能证明个人额度。专项五版样本 `../phase1-m02-lab/r5/m021iy2zo0u.jsonl` 中两者均折合 1425969152 字节，但 Q_GETQUOTA 返回 EPERM。五版模拟实测未查询配额即放行，见 `red/quota.log` 和 `red/native.log`。接口依据见 `interfaces.log`。本轮真实临时卷为 APFS，传统配额调用返回 ENOTSUP，见 `probe.log`。APFS 继续独立核对卷配额、实际余量与共享容器。
+
+六版用 Q_QUOTASTAT 分别核实用户和父目录继承组。两者明确关闭且挂载标志无矛盾才走关闭路径。已启用时需读取对应 Q_GETQUOTA，按字节软硬限额中较紧者扣已用量，再与实际余量取较小值，不借宽限期。明确启用而字节上限均为零时按已核实无字节上限处理。读取失败、状态冲突、身份不符或另有无法按字节证明的文件数限制时提示无法核实，建议改用可核实配额的本地 APFS 卷。额度确实不足另报空间不足。升级、恢复、交接复核和持锁发布均保留余量要求。
+
+- `quota.log` 的 16 组准入与重检、`native-quota.log` 的 10 组持锁预算函数、`restore.log` 的交接中途权限失败及额度归零均为模拟。原生测试用相同源码和模拟系统读数，未修改签名包。旧包自身的恢复过程仍由旧版执行。
+- `profile.log` 为配置分池模拟 15 组、162 次逐步核对，`phases.log` 为目标卷四组边界。测试侧提供明确关闭的 HFS+ 状态，持锁助手仍检查真实 APFS。真实 HFS+ 状态、配额耗尽、对象号发布、跨卷和大库待专项实测，本轮未挂载镜像或更改配额。
+- 两旧版实迁、旧包恢复中断重试、冻结交接、历史撤销、迁址及缓存回归见 `entry-A/B.log`、`handoff.log`、`migration.log`、`cache.log`。另有 `faults.log` 七组中断与冲突共 18 次实窗启动，`unit.log` 101/101、`e2e.log` 桌面验收通过。未重复检索样本、性能及正式留出测试。350 两项继续暂缓，未进入 02。
+
+在 code 目录的独立子 shell 内以全新 0700 合成工作目录 lab 复跑，勿写回封存目录。容量专项仍可按第五版说明使用 fifth-entry.js。
+
+```bash
+set -eu
+export PATH="$HOME/.nvm/versions/node/v24.12.0/bin:$PATH"
+source dist/phase1-r6-final/env
+shasum -a 256 -c "$D"/{archive,modules,old-modules,drivers,restore,entry}.sha
+export HOME="${lab:?}" CFFIXED_USER_HOME="$lab" TMPDIR="$lab/tmp/" RUN_ID="$(uuidgen)"
+mkdir -m 700 "$TMPDIR"
+cd "$HOME"
+for old in "$A" "$B"; do node "$REPO/tests/sixth-resume.js" "$old" resume change replace; done
+node "$REPO/tests/sixth-registry.js"
+node "$REPO/tests/sixth-quota.js"
+"$D/native"
+node -r "$REPO/tests/sixth-hfs-fixture.js" "$REPO/tests/fifth-budget.js" "$A"
+node -r "$REPO/tests/sixth-hfs-fixture.js" "$REPO/tests/space-phases.js" "$A"
+node "$REPO/tests/seal.js" "$B" > pair.log
+node "$REPO/tests/sixth-restore.js" "$(tail -1 pair.log)"
+```
+
+## 01 第五次隔离试用（历史记录，2026-12-25）
 
 **限独立合成库。原地升级和受控回滚仍禁用。** 用户操作沿用下方第四版“准备静态输入与恢复”。请使用第五版应用、对应旧包的独立配置和全新的目标。无法核实来源、身份、保护位、占用或空间时请停止，保留原件、备份、快照、未完成目录和配置。不要手动解除保护位。未发布时另选空目录重新开始，已发布而未登记时在同一配置中显式打开目标复核。回到旧版仍需先冻结并导出新版增量，再由旧包从受保护快照恢复到独立空目录。旧包无法自动合并增量。
 
