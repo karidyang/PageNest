@@ -1,0 +1,698 @@
+const execFile = require("node:util").promisify(
+  require("node:child_process").execFile,
+);
+const fs = require("node:fs/promises"),
+  { createReadStream, constants } = require("node:fs");
+const path = require("node:path"),
+  { join, dirname, basename } = path;
+const { randomUUID: uuid, createHash, createHmac } = require("node:crypto");
+const ensure = (ok, why) => {
+  if (!ok) throw Error(why);
+};
+const exists = async (p) =>
+  fs.lstat(p).then(
+    () => true,
+    (e) => {
+      if (e.code === "ENOENT") return false;
+      throw e;
+    },
+  );
+const hash = (data) => createHash("sha256").update(data).digest("hex");
+const safeName = (n) =>
+  typeof n === "string" &&
+  n.length &&
+  !/[\\/:*?"<>|\x00-\x1f]|[. ]$|^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(
+    n,
+  ) &&
+  Buffer.byteLength(n) <= 255;
+const validId = (id) => typeof id === "string" && /^[a-f0-9-]{36}$/.test(id);
+const unsafe = (p) =>
+  /^(\\\\|\/\/)|[\\/](CloudStorage|Mobile Documents|OneDrive[^\\/]*|Dropbox|iCloud Drive|Google Drive|Nutstore|坚果云|百度网盘)([\\/]|$)/i.test(
+    p,
+  );
+async function local(p) {
+  ensure(
+    !unsafe(p) && !unsafe(await fs.realpath(p)),
+    "共享或同步位置可能传播删除，请另存到本地普通目录",
+  );
+  if (process.platform === "darwin") {
+    const { stdout } = await execFile("/bin/df", ["-P", p]);
+    ensure(
+      stdout.split("\n")[1]?.startsWith("/dev/"),
+      "无法确认本地磁盘，请另存到本地普通目录",
+    );
+  }
+  if (process.platform === "win32") {
+    const drive = path.parse(p).root[0];
+    ensure(/^[A-Z]$/i.test(drive), "仅支持本地磁盘");
+    const { stdout } = await execFile(
+      join(
+        process.env.SystemRoot,
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+      ),
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[System.IO.DriveInfo]::new('" + drive + "').DriveType",
+      ],
+      { windowsHide: true },
+    );
+    ensure(["Fixed", "Removable"].includes(stdout.trim()), "不支持网络驱动器");
+  }
+  const { type } = await fs.statfs(p);
+  ensure(
+    ![0x6969, 0xff534d42, 0xfe534d42, 0x517b].includes(type >>> 0),
+    "不支持网络共享目录",
+  );
+}
+async function syncDir(p) {
+  if (process.platform === "win32") return;
+  const h = await fs.open(p, "r");
+  try {
+    await h.sync();
+  } finally {
+    await h.close();
+  }
+}
+async function atomic(p, data) {
+  const t = p + "." + uuid() + ".tmp";
+  try {
+    await fs.writeFile(t, JSON.stringify(data), {
+      flag: "wx",
+      mode: 0o600,
+      flush: true,
+    });
+    await fs.rename(t, p);
+    await syncDir(dirname(p));
+  } finally {
+    await fs.unlink(t).catch(() => {});
+  }
+}
+async function stream(src, dest, progress = () => {}) {
+  const sha = createHash("sha256");
+  const out = dest && (await fs.open(dest, "wx", 0o600));
+  let n = 0;
+  try {
+    for await (const chunk of createReadStream(src, {
+      highWaterMark: 1024 * 1024,
+    })) {
+      sha.update(chunk);
+      if (out) await out.writeFile(chunk);
+      n += chunk.length;
+      progress(n);
+    }
+    if (out) await out.sync();
+    return sha.digest("hex");
+  } finally {
+    await out?.close();
+  }
+}
+async function identity(p) {
+  const s = await fs.lstat(p, { bigint: true });
+  ensure(s.isFile() && s.nlink === 1n, "只支持普通本地文件，请先另存副本");
+  return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":");
+}
+async function free(p) {
+  let s = await fs.statfs(p);
+  return s.bavail * s.bsize;
+}
+const allFiles = (db) => db.items.flatMap((r) => [...r.files, ...r.removed]);
+const validDest = (db, p, h) =>
+  Number.isInteger(p) &&
+  (p === -1
+    ? h === 0
+    : !!db.projects[p] &&
+      (h === 0 || db.folders.some((f) => f.id === h && f.p === p)));
+const checkDest = (db, p, h) =>
+  ensure(validDest(db, p, h), "目标已失效，请重新选择位置");
+const record = (db, id) => {
+  const r = db.items.find((r) => r.id === id);
+  ensure(r, "资料不存在");
+  return r;
+};
+function validate(db) {
+  ensure(
+    db?.version === 1 &&
+      validId(db.id) &&
+      Array.isArray(db.projects) &&
+      Array.isArray(db.items) &&
+      Array.isArray(db.folders),
+    "资料库版本或清单错误",
+  );
+  const ids = new Set([0]);
+  db.projects.forEach((p) =>
+    ensure(
+      safeName(p.n) && Number.isInteger(p.k) && p.k >= 0 && p.k < 5,
+      "项目无效",
+    ),
+  );
+  for (const f of db.folders) {
+    ensure(
+      Number.isSafeInteger(f.id) &&
+        !ids.has(f.id) &&
+        ids.has(f.parent) &&
+        safeName(f.n) &&
+        f.p >= 0 &&
+        validDest(db, f.p, f.parent),
+      "文件夹无效",
+    );
+    ids.add(f.id);
+  }
+  ids.clear();
+  for (const r of db.items) {
+    ensure(
+      Number.isSafeInteger(r.id) &&
+        r.id > 0 &&
+        !ids.has(r.id) &&
+        typeof r.title === "string" &&
+        typeof r.text === "string" &&
+        typeof r.note === "string" &&
+        Array.isArray(r.files) &&
+        Array.isArray(r.removed),
+      "资料记录错误",
+    );
+    ids.add(r.id);
+    if (!r.deleted) checkDest(db, r.p, r.dir);
+  }
+  for (const f of allFiles(db)) {
+    ensure(
+      validId(f.key) &&
+        !ids.has(f.key) &&
+        safeName(f.name) &&
+        safeName(f.original) &&
+        /^[a-f0-9]{64}$/.test(f.hash) &&
+        Number.isSafeInteger(f.size) &&
+        f.size >= 0,
+      "附件清单错误",
+    );
+    ids.add(f.key);
+  }
+  ensure(
+    Number.isSafeInteger(db.seq) &&
+      db.items.every((r) => r.id <= db.seq) &&
+      Number.isSafeInteger(db.rev),
+    "清单序号错误",
+  );
+  for (const f of [...(db.stage || []), ...(db.garbage || [])]) {
+    ensure(
+      validId(f.key) && safeName(f.name) && !ids.has(f.key),
+      "操作记录与资料冲突",
+    );
+    ids.add(f.key);
+  }
+  if (db.undo)
+    ensure(
+      Number.isInteger(db.undo.count) && Array.isArray(db.undo.moves),
+      "撤销记录错误",
+    );
+}
+function envelope(db) {
+  validate(db);
+  return { db, checksum: hash(JSON.stringify(db)) };
+}
+async function read(root, name = "library.json") {
+  const p = join(root, name);
+  ensure((await fs.lstat(p)).isFile(), "清单不可用");
+  const { db, checksum } = JSON.parse(await fs.readFile(p, "utf8"));
+  ensure(hash(JSON.stringify(db)) === checksum, "清单校验失败，请从备份恢复");
+  validate(db);
+  return db;
+}
+async function empty(root) {
+  if (!(await exists(root))) await fs.mkdir(root, { mode: 0o700 });
+  await local(root);
+  ensure(
+    !(await fs.readdir(root)).length,
+    "请选择空目录，已有库请使用打开功能",
+  );
+  await fs.access(root, constants.W_OK);
+  return fs.realpath(root);
+}
+function classify(files, text, kind) {
+  return files.length > 1 || (files.length && text.trim())
+    ? "组合资料"
+    : files.length
+      ? /\.(png|jpg|jpeg|gif|webp|bmp|avif|heic)$/i.test(files[0].name)
+        ? "图片"
+        : "文件"
+      : kind === "聊天"
+        ? "聊天"
+        : "笔记";
+}
+class Library {
+  constructor(root, db, secret) {
+    this.root = root;
+    this.db = db;
+    this.secret = secret || uuid();
+    this.warnings = [];
+  }
+  static async create(root, secret) {
+    root = await empty(root);
+    const db = {
+      version: 1,
+      id: uuid(),
+      rev: 0,
+      seq: 0,
+      projects: [],
+      folders: [],
+      items: [],
+      prefill: true,
+      undo: null,
+    };
+    await fs.mkdir(join(root, "files"));
+    await atomic(join(root, "library.json"), envelope(db));
+    return new Library(root, db, secret);
+  }
+  static async open(root, secret) {
+    root = await fs.realpath(root);
+    await local(root);
+    const lib = new Library(root, await read(root), secret);
+    ensure(
+      (await fs.lstat(join(root, "files"))).isDirectory(),
+      "附件目录不可用，请检查磁盘连接",
+    );
+    await lib.recover();
+    return lib;
+  }
+  async check() {
+    const actual = await read(this.root);
+    ensure(
+      actual.id === this.db.id &&
+        actual.rev === this.db.rev &&
+        hash(JSON.stringify(actual)) === hash(JSON.stringify(this.db)),
+      "资料库已切换或外部修改，请重新打开",
+    );
+    await fs.access(this.root, constants.W_OK);
+  }
+  async commit(edit) {
+    await this.check();
+    const db = structuredClone(this.db);
+    const result = edit(db);
+    db.rev++;
+    await atomic(join(this.root, "library.json"), envelope(db));
+    this.db = db;
+    return result;
+  }
+  async file(f, create = false) {
+    ensure(validId(f.key) && safeName(f.name), "附件路径无效");
+    const base = join(this.root, "files"),
+      dir = join(base, f.key);
+    ensure((await fs.lstat(base)).isDirectory(), "附件根目录异常");
+    if (create) await fs.mkdir(dir);
+    ensure((await fs.lstat(dir)).isDirectory(), "附件目录异常");
+    const p = join(dir, f.name);
+    if (await exists(p)) ensure((await fs.lstat(p)).isFile(), "附件已被替换");
+    return p;
+  }
+  async verify(f) {
+    const p = await this.file(f);
+    ensure(
+      (await fs.stat(p)).size === f.size && (await stream(p)) === f.hash,
+      f.name + " 校验失败，内容已变化或损坏",
+    );
+    return p;
+  }
+  async describe(p) {
+    const id = await identity(p),
+      real = await fs.realpath(p);
+    const pending = this.db.items.find((r) =>
+      r.files.some((f) => f.pending?.source === real && f.pending.id === id),
+    );
+    if (pending) return { owner: pending.id };
+    const rel = path.relative(this.root, real);
+    if (!rel.startsWith(".." + path.sep) && !path.isAbsolute(rel)) {
+      const owner = this.db.items.find((r) =>
+        [...r.files, ...r.removed].some(
+          (f) => rel === join("files", f.key, f.name),
+        ),
+      );
+      ensure(owner, "不能再次导入资料库内部文件");
+      return { owner: owner.id };
+    }
+    await local(p);
+    for (let d = dirname(real); ; d = dirname(d)) {
+      if (
+        basename(d) === "files" &&
+        (await exists(join(dirname(d), "library.json")))
+      )
+        throw Error("文件属于其他资料库，请先另存副本");
+      if (dirname(d) === d) break;
+    }
+    ensure((await fs.stat(real)).mode & 0o222, "文件只读，请先另存到可写位置");
+    await fs.access(real, constants.R_OK | constants.W_OK);
+    await fs.access(dirname(real), constants.W_OK);
+    ensure(safeName(basename(real)), "文件名不兼容，请先另存");
+    return {
+      source: real,
+      identity: id,
+      name: basename(real),
+      size: (await fs.stat(real)).size,
+    };
+  }
+  sign(f) {
+    return createHmac("sha256", this.secret)
+      .update(JSON.stringify([this.db.id, f.key, f.hash, f.pending]))
+      .digest("hex");
+  }
+  async clean(key) {
+    const f = allFiles(this.db).find((f) => f.key === key);
+    ensure(
+      f?.pending && f.signature === this.sign(f),
+      "来源无法验证，请手动核对",
+    );
+    const { source, id } = f.pending;
+    await this.check();
+    await this.verify(f);
+    await local(source);
+    ensure(
+      (await identity(source)) === id && (await stream(source)) === f.hash,
+      "原件已变化，保留原件",
+    );
+    await this.verify(f);
+    await this.check();
+    ensure((await identity(source)) === id, "原件已变化，保留原件");
+    await fs.unlink(source);
+    await this.commit((db) => {
+      const a = allFiles(db).find((a) => a.key === key);
+      delete a.pending;
+      delete a.signature;
+    });
+  }
+  async recover() {
+    // 中断后只自动核对，不根据磁盘清单主动删除库外文件。
+    for (const f of allFiles(this.db)) {
+      try {
+        const p = await this.file(f);
+        if ((await fs.stat(p)).size !== f.size) throw Error();
+        if (f.pending) await this.verify(f);
+      } catch {
+        this.warnings.push(f.name + " 缺失或已变化，请在详情重新定位");
+        continue;
+      }
+      if (f.pending) {
+        if (this.sign(f) === f.signature && !(await exists(f.pending.source))) {
+          await this.commit((db) => {
+            const a = allFiles(db).find((a) => a.key === f.key);
+            delete a.pending;
+            delete a.signature;
+          });
+          this.warnings.push(f.name + " 已入库，来源已不在原处");
+        } else this.warnings.push(f.name + " 已保存，原件待核对");
+      }
+    }
+    if (this.db.stage) {
+      this.warnings.push("上次导入未提交，原件未移动。请重新选择文件。");
+      await this.clearStage();
+    }
+    if (this.db.garbage)
+      await this.sweep().catch(() =>
+        this.warnings.push(
+          "永久清理未完成，请核对权限和附件内容后重新打开资料库",
+        ),
+      );
+  }
+  async sweep() {
+    await this.check();
+    for (const f of this.db.garbage || []) {
+      try {
+        const p = await this.file(f);
+        if (await exists(p)) {
+          await this.verify(f);
+          await fs.unlink(p);
+        }
+        await fs.rmdir(dirname(p)).catch(() => {});
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
+    }
+    await this.commit((db) => delete db.garbage);
+  }
+  async clearStage() {
+    await this.check();
+    for (const f of this.db.stage || []) {
+      try {
+        const p = await this.file(f);
+        await fs.unlink(p);
+        await fs.rmdir(dirname(p)).catch(() => {});
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
+    }
+    await this.commit((db) => delete db.stage);
+  }
+  async save(input, progress = () => {}) {
+    let { id, title, text, note, src, p, dir, kind, files, rename } = input;
+    checkDest(this.db, p, dir);
+    ensure(text.trim() || files.length, "请输入正文或添加附件");
+    const old = id ? record(this.db, id) : null;
+    ensure(!old?.deleted, "资料已回收");
+    if (this.db.stage) await this.clearStage();
+    if (this.db.garbage) await this.sweep();
+    const fresh = [],
+      seen = new Set();
+    const prepared = files.map((f) => {
+      if (f.key) {
+        const a = old?.files.find((a) => a.key === f.key);
+        ensure(a && !seen.has(a.key), "附件无效");
+        seen.add(a.key);
+        if (!rename || rename === a.name) return a;
+        ensure(
+          files.length === 1 &&
+            !text.trim() &&
+            old.files.length === 1 &&
+            safeName(rename) &&
+            path.extname(rename).toLowerCase() ===
+              path.extname(a.name).toLowerCase() &&
+            !a.pending,
+          "请检查新文件名或待清理原件",
+        );
+        ensure(
+          !this.db.items.some(
+            (r) =>
+              r.id !== id &&
+              r.p === p &&
+              r.dir === dir &&
+              r.files.some(
+                (x) => x.name.toLowerCase() === rename.toLowerCase(),
+              ),
+          ),
+          "目标目录存在同名文件",
+        );
+        f = { ...a, name: rename, copy: a };
+      }
+      ensure(
+        safeName(f.name) && !seen.has(f.source || f),
+        "重复来源或文件名无效",
+      );
+      seen.add(f.source || f);
+      const a = {
+        key: uuid(),
+        name: f.name,
+        original: f.copy?.original || f.name,
+        size: f.size,
+      };
+      fresh.push({ a, f });
+      return a;
+    });
+    ensure(
+      (await free(this.root)) >
+        fresh.reduce((n, v) => n + v.a.size, 0) + 1048576,
+      "空间不足，请释放空间或更改位置",
+    );
+    const removed = [
+      ...(old?.removed || []),
+      ...(old?.files || []).filter((a) => !seen.has(a.key)),
+    ];
+    const r = {
+      id: id || this.db.seq + 1,
+      title:
+        title.trim() ||
+        text.trim().split("\n")[0].slice(0, 40) ||
+        files[0].name,
+      text,
+      note,
+      src,
+      p,
+      dir,
+      kind: classify(prepared, text, kind),
+      files: prepared,
+      removed,
+      created: old?.created || Date.now(),
+      updated: Date.now(),
+      fav: old?.fav || false,
+      moveRev: (old?.moveRev || 0) + Number(old?.p !== p || old?.dir !== dir),
+      deleted: false,
+    };
+    // 暂存目录以独立标识隔离重名文件，只有整条记录落盘才允许清理来源。
+    if (fresh.length)
+      await this.commit((db) => {
+        db.stage = fresh.map(({ a }) => ({ key: a.key, name: a.name }));
+      });
+    try {
+      for (const { a, f } of fresh) {
+        try {
+          const dest = await this.file(a, true);
+          progress(a.name, 0, a.size);
+          if (f.bytes) {
+            ensure(f.bytes.length === a.size, "剪贴板内容不完整");
+            await fs.writeFile(dest, f.bytes, { flag: "wx", flush: true });
+            a.hash = hash(f.bytes);
+          } else {
+            const source = f.copy ? await this.verify(f.copy) : f.source;
+            if (!f.copy) {
+              ensure(
+                (await this.describe(source)).identity === f.identity,
+                "原件发生变化，请重新添加",
+              );
+              a.pending = { source, id: f.identity };
+            }
+            a.hash = await stream(source, dest, (n) =>
+              progress(a.name, n, a.size),
+            );
+            if (a.pending) a.signature = this.sign(a);
+          }
+          await this.verify(a);
+          if (/\.(txt|md|markdown)$/i.test(a.name)) {
+            const h = await fs.open(dest);
+            try {
+              const bytes = Buffer.alloc(1200);
+              const { bytesRead } = await h.read(bytes);
+              a.content = bytes.toString("utf8", 0, bytesRead);
+            } finally {
+              await h.close();
+            }
+          }
+          await syncDir(dirname(dest));
+          progress(a.name, a.size, a.size);
+        } catch (e) {
+          throw Error(a.name + " · " + e.message);
+        }
+      }
+      if (fresh.length) await syncDir(join(this.root, "files"));
+      await this.commit((db) => {
+        delete db.stage;
+        if (id) db.items[db.items.findIndex((a) => a.id === id)] = r;
+        else {
+          db.items.unshift(r);
+          db.seq = r.id;
+        }
+        const copies = fresh.filter((v) => v.f.copy).map((v) => v.f.copy);
+        if (copies.length) db.garbage = copies;
+      });
+    } catch (e) {
+      if (this.db.stage) await this.clearStage().catch(() => {});
+      throw e;
+    }
+    const errors = [];
+    for (const { a } of fresh)
+      if (a.pending)
+        try {
+          await this.clean(a.key);
+        } catch (e) {
+          errors.push(a.name + " · " + e.message);
+        }
+    if (this.db.garbage)
+      await this.sweep().catch((e) => errors.push(e.message));
+    return { id: r.id, errors };
+  }
+  async organize(moves, undo = false) {
+    const successes = [],
+      errors = [],
+      batch = uuid();
+    for (const m of moves) {
+      try {
+        await this.commit((db) => {
+          const r = record(db, m.id);
+          ensure(
+            !r.deleted && r.moveRev === m.rev && r.p === m.fp && r.dir === m.fh,
+            "资料已移动或回收",
+          );
+          checkDest(db, m.tp, m.th);
+          ensure(m.tp !== m.fp || m.th !== m.fh, "位置未改变");
+          r.p = m.tp;
+          r.dir = m.th;
+          r.moveRev++;
+          r.updated = Date.now();
+          const inverse = {
+            id: r.id,
+            rev: r.moveRev,
+            fp: r.p,
+            fh: r.dir,
+            tp: m.fp,
+            th: m.fh,
+          };
+          if (!undo) {
+            const list = [...successes, inverse];
+            db.undo = {
+              batch,
+              at: Date.now(),
+              count: list.length,
+              moves: list,
+            };
+          } else db.undo.moves = db.undo.moves.filter((v) => v.id !== m.id);
+          return inverse;
+        }).then((v) => successes.push(v));
+      } catch (e) {
+        errors.push({ id: m.id, message: e.message });
+      }
+    }
+    if (undo) await this.commit((db) => (db.undo = null));
+    return { count: successes.length, errors };
+  }
+  async backup(target, restore = false) {
+    if (!restore) await this.check();
+    else for (const f of allFiles(this.db)) await this.verify(f);
+    const root = await empty(target);
+    ensure(
+      !root.startsWith(this.root + path.sep) && root !== this.root,
+      "请选择库外目录",
+    );
+    const db = structuredClone(this.db);
+    delete db.stage;
+    delete db.garbage;
+    await fs.mkdir(join(root, "files"));
+    const copy = new Library(root, db);
+    for (const f of allFiles(db)) {
+      delete f.pending;
+      delete f.signature;
+      const dest = await copy.file(f, true);
+      ensure(
+        (await stream(await this.file(f), dest)) === f.hash,
+        f.name + " 校验失败",
+      );
+      await copy.verify(f);
+      await syncDir(dirname(dest));
+    }
+    await syncDir(join(root, "files"));
+    if (restore) db.id = uuid();
+    await atomic(
+      join(root, restore ? "library.json" : "backup.json"),
+      envelope(db),
+    );
+    return db.items.length;
+  }
+  static async restore(source, target) {
+    const db = await read(source, "backup.json");
+    const lib = new Library(await fs.realpath(source), db);
+
+    await lib.backup(target, true);
+    return Library.open(target);
+  }
+}
+module.exports = {
+  Library,
+  atomic,
+  free,
+  safeName,
+  validDest,
+  classify,
+  allFiles,
+  stream,
+  exists,
+  ensure,
+  read,
+};

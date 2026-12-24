@@ -1,0 +1,29 @@
+{
+  "name": "shiye",
+  "version": "1.0.0",
+  "main": "main.js",
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "start": "electron .",
+    "e2e": "node tests/e2e.js",
+    "build": "node build.js",
+    "win": "node build.js win32",
+    "large": "node tests/large.js",
+    "perf": "node tests/performance.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "UNLICENSED",
+  "description": "",
+  "devDependencies": {
+    "@electron/packager": "^18.4.4",
+    "electron": "^45.8.2",
+    "playwright-core": "^1.66.1",
+    "prettier": "^3.10.3"
+  },
+  "productName": "拾页",
+  "private": true,
+  "engines": {
+    "node": ">=22.12"
+  }
+}

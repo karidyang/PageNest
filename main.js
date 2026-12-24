@@ -1,0 +1,436 @@
+const {
+  app,
+  BrowserWindow,
+  dialog,
+  shell,
+  ipcMain,
+  Menu,
+  net,
+  protocol,
+} = require("electron");
+const { join, dirname, sep } = require("node:path");
+const { pathToFileURL } = require("node:url");
+const fs = require("node:fs/promises"),
+  { randomUUID } = require("node:crypto");
+const {
+  Library,
+  free,
+  atomic,
+  ensure,
+  allFiles,
+  safeName,
+  validDest,
+  classify,
+  stream,
+  exists,
+} = require("./library");
+let lib,
+  win,
+  config,
+  profile,
+  dirty = false,
+  busy = false,
+  cancelled = false,
+  chosen,
+  defaultPath;
+const tickets = new Map();
+const message = (e) =>
+  ({
+    ENOENT: "未找到文件，请检查磁盘连接及原位置",
+    ENOSPC: "磁盘空间不足",
+    EPERM: "没有权限，请检查文件是否被占用",
+    EACCES: "没有访问权限",
+    EROFS: "磁盘只读",
+    EBUSY: "文件正在使用",
+    EEXIST: "已有同名文件，请更换位置",
+  })[e.code] || e.message;
+async function select(title, folder = true) {
+  const res = await dialog.showOpenDialog(win, {
+    title,
+    properties: folder ? ["openDirectory", "createDirectory"] : ["openFile"],
+  });
+  return res.filePaths[0];
+}
+async function confirm(message, detail) {
+  return (
+    (
+      await dialog.showMessageBox(win, {
+        message,
+        detail,
+        buttons: ["取消", "确认"],
+        defaultId: 0,
+        cancelId: 0,
+      })
+    ).response === 1
+  );
+}
+async function activate(next) {
+  profile = { root: next.root, id: next.db.id, secret: next.secret };
+  await atomic(config, profile);
+  tickets.clear();
+  lib = next;
+}
+async function state() {
+  return {
+    db: lib.db,
+    root: lib.root,
+    free: await free(lib.root),
+    warnings: lib.warnings.splice(0),
+  };
+}
+const findFile = (k) => {
+  const f = allFiles(lib.db).find((f) => f.key === k);
+  ensure(f, "附件不存在");
+  return f;
+};
+async function dispatch(cmd, a) {
+  switch (cmd) {
+    case "start": {
+      let error = "";
+      try {
+        if (await exists(config)) {
+          profile = JSON.parse(await fs.readFile(config, "utf8"));
+          const next = await Library.open(profile.root, profile.secret);
+          ensure(next.db.id === profile.id, "资料库已被替换，请重新核对");
+          lib = next;
+          return await state();
+        }
+      } catch (e) {
+        error = "无法载入上次的资料库，请重连或重新定位。" + message(e);
+      }
+      return {
+        error,
+        path: defaultPath,
+        free: await free(dirname(defaultPath)),
+      };
+    }
+    case "choose": {
+      chosen = await select("选择可写的本地空目录");
+      return chosen ? { path: chosen, free: await free(chosen) } : null;
+    }
+    case "create":
+      await activate(await Library.create(a ? chosen : defaultPath));
+      return state();
+    case "open": {
+      const root = await select("打开已有的拾页资料库");
+      if (!root) return null;
+      if (lib && !(await confirm("切换资料库？", root))) return null;
+      await activate(await Library.open(root, profile?.secret));
+      return state();
+    }
+    case "recover": {
+      const source = await select("选择完整备份所在目录");
+      if (!source) return null;
+      const dir = await select("选择独立的空目录用于恢复");
+      if (!dir) return null;
+      const next = await Library.restore(source, dir);
+      if (
+        !(await confirm(
+          "已校验恢复 " + next.db.items.length + " 条资料，切换到恢复库？",
+          dir + "\n原库保持不变。",
+        ))
+      )
+        return null;
+      await activate(next);
+      return state();
+    }
+    case "backup": {
+      const dir = await select("选择资料库外的空目录");
+      if (!dir) return;
+      if (
+        (await fs.stat(dir)).dev === (await fs.stat(lib.root)).dev &&
+        !(await confirm("同盘备份无法抵御整盘故障，仍要继续？", dir))
+      )
+        return;
+      return (await lib.backup(dir)) + " 条资料已完整备份至 " + dir;
+    }
+    case "release":
+      for (const ticket of a) tickets.delete(ticket);
+      return;
+    case "describe": {
+      if (!a) return null;
+      const real = await fs.realpath(a);
+      if (real.startsWith((await fs.realpath(app.getPath("temp"))) + sep))
+        return null;
+      const info = await lib.describe(a);
+      if (info.owner) return info;
+      const ticket = randomUUID();
+      tickets.set(ticket, info);
+      return { ...info, ticket };
+    }
+    case "save": {
+      const result = [],
+        errors = [];
+      let last;
+      for (const [index, input] of a.entries()) {
+        if (cancelled) {
+          errors.push({ index, message: "已取消，其余文件未处理" });
+          break;
+        }
+        try {
+          const original = input.files;
+          input.files = input.files.map((f) => {
+            if (f.key) return { key: f.key };
+            if (f.bytes)
+              return { name: f.name, size: f.bytes.length, bytes: f.bytes };
+            const info = tickets.get(f.ticket);
+            ensure(info, "请重新选择文件");
+            return info;
+          });
+          const saved = await lib.save(input, (n, x, total) => {
+            if (cancelled) throw Error("已取消");
+            const status =
+              n + " · " + Math.floor((x * 100) / (total || 1)) + "%";
+            if (status !== last) {
+              win.webContents.send("progress", status);
+              last = status;
+            }
+          });
+          for (const f of original) if (f.ticket) tickets.delete(f.ticket);
+          result.push({ ...saved, index });
+        } catch (e) {
+          errors.push({ index, message: message(e) });
+        }
+      }
+      return { result, errors, db: lib.db };
+    }
+    case "organize":
+    case "undo": {
+      const undo = cmd === "undo";
+      const result = await lib.organize(undo ? lib.db.undo.moves : a, undo);
+      return { ...result, db: lib.db };
+    }
+    case "revealLib":
+      shell.showItemInFolder(lib.root);
+      return;
+    case "retry":
+      await lib.clean(a);
+      return lib.db;
+    case "source": {
+      const f = findFile(a);
+      ensure(f.pending && lib.sign(f) === f.signature, "原件来源无法核对");
+      shell.showItemInFolder(f.pending.source);
+      return;
+    }
+    case "preview":
+    case "reveal":
+    case "openFile":
+    case "export":
+    case "relink": {
+      const f = findFile(a);
+      if (cmd === "relink") {
+        const src = await select("选择内容与原件一致的文件", false);
+        if (!src) return;
+        ensure((await stream(src)) === f.hash, "文件内容不一致，无法关联");
+        const dest = await lib.file(f).catch(async (e) => {
+          if (e.code !== "ENOENT") throw e;
+          return lib.file(f, true);
+        });
+        ensure(
+          !(await exists(dest)),
+          "库内文件仍然存在，请先在文件管理器核对并移开异常文件",
+        );
+        await fs.copyFile(src, dest, 1);
+        await lib.verify(f);
+        return;
+      }
+      const p = await lib.file(f);
+      if (cmd === "reveal") {
+        shell.showItemInFolder(p);
+        return;
+      }
+      await lib.verify(f);
+      if (cmd === "preview") {
+        if (/\.(txt|md|markdown)$/i.test(f.name)) {
+          const h = await fs.open(p);
+          try {
+            const b = Buffer.alloc(2097152);
+            const { bytesRead } = await h.read(b);
+            return (
+              b.toString("utf8", 0, bytesRead) +
+              (bytesRead < f.size ? "\n… 内容较长，请另存查看全文" : "")
+            );
+          } finally {
+            await h.close();
+          }
+        }
+        return null;
+      }
+      if (cmd === "export") {
+        const { filePath } = await dialog.showSaveDialog(win, {
+          defaultPath: f.name,
+        });
+        if (filePath) await fs.copyFile(p, filePath, 1);
+        return;
+      }
+      ensure(
+        /\.(pdf|docx?|xlsx?|pptx?|csv|txt|md|markdown|png|gif|jpe?g|webp|bmp|avif|heic|rtf|odt|ods|odp|zip|mp4|mp3|mov|wav)$/i.test(
+          f.name,
+        ),
+        "为安全起见，该类型请在文件管理器中核对",
+      );
+      if (
+        /\.(doc|xls|ppt|csv)$/i.test(f.name) &&
+        !(await confirm(
+          "请确认文档来源可信",
+          "外部程序可能处理宏或公式，请勿启用不明内容。",
+        ))
+      )
+        return;
+      const error = await shell.openPath(p);
+      ensure(!error, "无法打开文件，请检查默认应用或在文件管理器中显示");
+      return;
+    }
+    case "purge": {
+      if (lib.db.garbage) await lib.sweep();
+      await lib.commit((db) => {
+        const targets = db.items.filter((r) => a.includes(r.id) && r.deleted);
+        ensure(targets.length === a.length, "回收站内容已变化");
+        db.garbage = allFiles({ items: targets });
+        db.items = db.items.filter((r) => !a.includes(r.id));
+      });
+      try {
+        await lib.sweep();
+      } catch {
+        lib.warnings.push("清理未完成，请检查磁盘权限并重新打开库");
+      }
+      return state();
+    }
+    default:
+      await lib.commit((db) => {
+        if (cmd === "project" || cmd === "folder") {
+          const { n, p, parent, k } = a,
+            project = cmd === "project";
+          ensure(
+            safeName(n) && n.length <= (project ? 32 : 48),
+            "名称无效，请移除特殊字符或保留名称",
+          );
+          if (!project)
+            ensure(p >= 0 && validDest(db, p, parent), "上级目录无效");
+          const list = project
+            ? db.projects
+            : db.folders.filter((f) => f.p === p && f.parent === parent);
+          ensure(
+            !list.some(
+              (v) =>
+                v.n.normalize().toLowerCase() === n.normalize().toLowerCase(),
+            ),
+            "同级名称已存在",
+          );
+          if (project) db.projects.push({ n, k });
+          else db.folders.push({ id: db.folders.length + 1, n, p, parent });
+          return;
+        }
+        if (cmd === "prefill") {
+          db.prefill = !db.prefill;
+          return;
+        }
+        const r = db.items.find((r) => r.id === a.id);
+        ensure(
+          r && (cmd === "restore" ? r.deleted : !r.deleted),
+          "资料状态已改变",
+        );
+        if (cmd === "fav") r.fav = !r.fav;
+        else if (cmd === "del") {
+          r.deleted = Date.now();
+          r.moveRev++;
+        } else if (cmd === "restore" || cmd === "move") {
+          ensure(validDest(db, a.p, a.dir), "位置不可用，请重新选择");
+          if (r.deleted || r.p !== a.p || r.dir !== a.dir) r.moveRev++;
+          Object.assign(r, { deleted: false, p: a.p, dir: a.dir });
+        } else if (cmd === "reattach") {
+          const f = r.removed.find((f) => f.key === a.key);
+          ensure(f, "附件不存在");
+          r.files.push(f);
+          r.removed = r.removed.filter((v) => v !== f);
+          r.kind = classify(r.files, r.text, r.kind);
+        } else throw Error("操作无效");
+        r.updated = Date.now();
+      });
+      return lib.db;
+  }
+}
+ipcMain.on("cancel", () => (cancelled = true));
+ipcMain.on("dirty", (_, v) => (dirty = v));
+ipcMain.handle("library", async (e, cmd, arg) => {
+  ensure(
+    e.sender === win.webContents && e.senderFrame === win.webContents.mainFrame,
+    "窗口无效",
+  );
+  const readOnly = ["preview", "describe", "release"].includes(cmd);
+  if (busy && !readOnly) return { error: "请等待当前任务结束" };
+  if (!readOnly) {
+    busy = true;
+    cancelled = false;
+  }
+  try {
+    return { data: await dispatch(cmd, arg) };
+  } catch (error) {
+    return { error: message(error) };
+  } finally {
+    if (!readOnly) busy = false;
+  }
+});
+if (!app.requestSingleInstanceLock()) app.quit();
+else
+  app.whenReady().then(async () => {
+    config = join(app.getPath("userData"), "location.json");
+    defaultPath = join(app.getPath("home"), "拾页资料库");
+    protocol.handle("asset", async (req) => {
+      try {
+        const f = findFile(new URL(req.url).hostname);
+        ensure(
+          /\.(png|jpe?g|gif|webp|bmp|avif|heic)$/i.test(f.name),
+          "无效图片",
+        );
+        return net.fetch(pathToFileURL(await lib.file(f)).href);
+      } catch {
+        return new Response("", { status: 404 });
+      }
+    });
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate([
+        ...(process.platform === "darwin" ? [{ role: "appMenu" }] : []),
+        { role: "editMenu" },
+        { role: "windowMenu" },
+      ]),
+    );
+    win = new BrowserWindow({
+      width: 1280,
+      height: 860,
+      minWidth: 620,
+      minHeight: 600,
+      title: "拾页",
+      autoHideMenuBar: true,
+      titleBarStyle: "hidden",
+      trafficLightPosition: { x: 14, y: 17 },
+      titleBarOverlay:
+        process.platform === "win32" ? { color: "#e9edf3", height: 46 } : false,
+      webPreferences: {
+        preload: join(__dirname, "preload.js"),
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    win.webContents.on("will-navigate", (e) => e.preventDefault());
+    win.on("close", (e) => {
+      if (busy) {
+        e.preventDefault();
+        return;
+      }
+      if (
+        dirty &&
+        dialog.showMessageBoxSync(win, {
+          message: "放弃未保存的更改？",
+          buttons: ["继续编辑", "放弃更改"],
+          defaultId: 0,
+          cancelId: 0,
+        }) === 0
+      )
+        e.preventDefault();
+    });
+    await win.loadFile("index.html");
+  });
+app.on("window-all-closed", () => app.quit());

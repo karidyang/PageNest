@@ -1,0 +1,2397 @@
+const $ = (id) => document.getElementById(id),
+  esc = (v) =>
+    String(v ?? "").replace(
+      /[&<>"']/g,
+      (c) =>
+        ({
+          "&": "&amp;",
+          "<": "&lt;",
+          ">": "&gt;",
+          '"': "&quot;",
+          "'": "&#39;",
+        })[c],
+    ),
+  icons = {
+    home: "M3 10 12 3l9 7v10a1 1 0 0 1-1 1h-5v-8H9v8H4a1 1 0 0 1-1-1Z",
+    inbox: "M3 14 6 4h12l3 10v6H3ZM3 14h5l2 3h4l2-3h5",
+    star: "m12 2 3 6.5 7 1-5.1 5 1.2 7-6.1-3.3-6.1 3.3 1.2-7-5.1-5 7-1Z",
+    all: "M4 5h4v14H4zm6 0h4v14h-4zm6 1 4 13",
+    trash: "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7",
+    plus: "M12 5v14M5 12h14",
+    search: "M17 10A7 7 0 1 1 3 10a7 7 0 1 1 14 0m-2 5 6 6",
+    side: "M3 4h18v16H3zM9 4v16",
+    x: "M6 6l12 12M6 18 18 6",
+    left: "m14 6-6 6 6 6",
+    right: "m10 6 6 6-6 6",
+    grid: "M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h7v7h-7z",
+    list: "M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11",
+    doc: "M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h4",
+    img: "M3 4h18v16H3zM3 17l6-6 4 4 3-3 5 5M15 8h.5",
+    chat: "M21 11a9 8 0 0 1-11 8l-6 2 1-5a9 8 0 1 1 16-5ZM8 11h.2m3.8 0h.2m3.8 0h.2",
+    note: "M4 3h16v12l-6 6H4zM14 21v-6h6M8 8h8m-8 4h4",
+    up: "M12 15V4m-5 5 5-5 5 5M4 15v5h16v-5",
+    ok: "m4 12 5 5L20 6",
+    sort: "M8 19V5L4 9M16 5v14l4-4",
+    folder:
+      "M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z",
+    sheet: "M3 4h18v16H3zM3 9h18M3 14h18M10 9v11",
+    edit: "m4 16 12-12 4 4L8 20l-5 1ZM13 7l4 4",
+    info: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 11v5m0-9v.3",
+    undo: "M4 5v6h6M4 11c8-10 18-4 16 4-1 4-5 6-10 5",
+    clip: "M20 12 11 21A6 6 0 0 1 3 13L14 2a4 4 0 0 1 6 6L10 18a2 2 0 0 1-3-3l9-9",
+    spark: "M10 3Q9 12 2 13q7 1 8 9 1-8 8-9-7-1-8-10ZM19 2v6m-3-3h6",
+    layers: "M12 2 2 7l10 5 10-5ZM2 12l10 5 10-5M2 17l10 5 10-5",
+    monitor: "M2 4h20v13H2zM12 17v4m-5 0h10",
+    newFolder:
+      "M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM12 11v6m-3-3h6",
+    down: "M5 9l7 7 7-7",
+    arrow: "M4 12h16m-6-6 6 6-6 6",
+    box: "M3 8h18v12H3ZM2 4h20v4H2zm7 8h6",
+    gear: "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM19.4 13a7.5 7.5 0 0 0 0-2l2-1.6-2-3.4-2.4 1a7 7 0 0 0-1.7-1L15 3h-4l-.4 2.6a7 7 0 0 0-1.7 1l-2.4-1-2 3.4 2 1.6a7.5 7.5 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a7 7 0 0 0 1.7 1L11 21h4l.4-2.6a7 7 0 0 0 1.7-1l2.4 1 2-3.4Z",
+    open: "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6",
+    briefcase: "M3 7h18v13H3zM8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M3 12h18",
+    cube: "M12 3 20 7.5v9L12 21 4 16.5v-9ZM12 12l8-4.5M12 12v9M12 12 4 7.5",
+    palette:
+      "M4 4h7v7H4zm9 0h7v7h-7zM4 13h7v7H4zm9 3.5a3.5 3.5 0 1 0 7 0 3.5 3.5 0 1 0-7 0",
+  };
+
+function i(n) {
+  return (
+    '<svg aria-hidden="true" class="i" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round" stroke-linecap="round" viewBox="0 0 24 24"><path d="' +
+    icons[n] +
+    '"/></svg>'
+  );
+}
+function ic(n, a, t, c = "") {
+  return (
+    '<button type="button" class="ic ' +
+    c +
+    '" data-a="' +
+    a +
+    '" title="' +
+    t +
+    '" aria-label="' +
+    t +
+    '">' +
+    i(n) +
+    "</button>"
+  );
+}
+
+Object.assign(icons, {
+  menu: "M4 6h16M4 12h16M4 18h16",
+  minus: "M5 12h14",
+  square: "M6 6h12v12H6z",
+});
+const themes = [
+  {
+    c: "#C27C00",
+    tint: "#FFF6E0",
+    from: "#FFC83D",
+    to: "#E08A00",
+    ico: "briefcase",
+    name: "琥珀",
+  },
+  {
+    c: "#0E7A4E",
+    tint: "#E7F6EE",
+    from: "#4FD18B",
+    to: "#0F8A55",
+    ico: "cube",
+    name: "翠绿",
+  },
+  {
+    c: "#0067C0",
+    tint: "#E8F2FC",
+    from: "#60CDFF",
+    to: "#0067C0",
+    ico: "palette",
+    name: "天蓝",
+  },
+  {
+    c: "#BF0077",
+    tint: "#FCE8F3",
+    from: "#FF6FB5",
+    to: "#C2185B",
+    ico: "layers",
+    name: "莓红",
+  },
+  {
+    c: "#5C2E91",
+    tint: "#F1EAFA",
+    from: "#B392F0",
+    to: "#6B3FB8",
+    ico: "folder",
+    name: "紫罗兰",
+  },
+];
+const colors = themes.map((t) => t.c);
+const projVars = (k) => {
+  const t = themes[k] || themes[0];
+  return (
+    "--p-accent:" +
+    t.c +
+    ";--p-tint:" +
+    t.tint +
+    ";--p-from:" +
+    t.from +
+    ";--p-to:" +
+    t.to
+  );
+};
+function tileIcon(k, ico, size = "") {
+  const t = themes[k] || themes[0];
+  return (
+    '<span class="fx-tile ' +
+    size +
+    '" style="' +
+    projVars(k) +
+    '">' +
+    i(ico || t.ico) +
+    "</span>"
+  );
+}
+
+function winFolder() {
+  return '<svg class="win-folder" viewBox="0 0 32 32" aria-hidden="true"><path d="M3 8.5A2.5 2.5 0 0 1 5.5 6h6.4l2.6 2.6h12A2.5 2.5 0 0 1 29 11.1V24a2.5 2.5 0 0 1-2.5 2.5h-21A2.5 2.5 0 0 1 3 24Z" fill="url(#wf-back)"/><path d="M3 13a2 2 0 0 1 2-2h22a2 2 0 0 1 2 2v11a2.5 2.5 0 0 1-2.5 2.5h-21A2.5 2.5 0 0 1 3 24Z" fill="url(#wf-front)"/></svg>';
+}
+function extOf(n) {
+  return (String(n || "").match(/\.([a-z0-9]{2,8})$/i) || [
+    "",
+    "",
+  ])[1].toLowerCase();
+}
+const directory = (id) => folders.find((f) => f.id === id),
+  children = (p, h) => folders.filter((f) => f.p === p && f.parent === h);
+function ancestors(id) {
+  let a = [];
+  while (id) {
+    let f = directory(id);
+    if (!f) break;
+    a.unshift(f);
+    id = f.parent;
+  }
+  return a;
+}
+function pathName(p, h = 0) {
+  return [proj(p), ...ancestors(h).map((f) => f.n)].join(" / ");
+}
+function pathValue(p, h = 0) {
+  return p + "|" + h;
+}
+function destParts() {
+  return $("dest").value.split("|").map(Number);
+}
+const kinds = ["全部", "组合资料", "文件", "图片", "聊天", "笔记"],
+  names = {
+    home: "首页",
+    inbox: "收集箱",
+    all: "全部资料",
+    star: "我的收藏",
+    trash: "回收站",
+    settings: "设置",
+  };
+let page = "home",
+  filter = "全部",
+  mode = "grid",
+  rev = false,
+  selected = 0,
+  modal = "",
+  draft = [],
+  working = 0,
+  chosenColor = 0,
+  timer;
+const projectId = () => (page[0] === "p" ? Number(page.slice(1)) : -1),
+  proj = (n) => projects[n]?.n || "收集箱",
+  col = (n) => colors[projects[n]?.k] || "#94a3b8",
+  get = (id) => items.find((r) => r.id == id),
+  dot = (p) => '<span class="dot" style="--c:' + col(p) + '"></span>';
+const listed = (where = page) =>
+  items.filter((r) =>
+    where === "trash"
+      ? r.deleted
+      : !r.deleted &&
+        (where === "star"
+          ? r.fav
+          : where === "inbox"
+            ? r.p === -1
+            : where[0] === "p"
+              ? r.p === Number(where.slice(1))
+              : true),
+  );
+function msg(t) {
+  $("toast").textContent = t;
+  clearTimeout(timer);
+  timer = setTimeout(() => ($("toast").textContent = ""), 2600);
+}
+
+function terms(s) {
+  const set = new Set();
+  for (const w of String(s)
+    .slice(0, 8500)
+    .toLowerCase()
+    .replace(
+      /\.(?:xlsx?|docx?|pdf|png|jpe?g|gif|csv|pptx?|webp|txt|zip)\b/g,
+      "",
+    )
+    .match(/[\u3400-\u9fff]+|[a-z]{2,}/g) || []) {
+    if (/^[a-z]/.test(w)) set.add(w);
+    else for (let j = 1; j < w.length; j++) set.add(w.slice(j - 1, j + 1));
+  }
+  return [...set];
+}
+function corpus(r) {
+  return [
+    r.title,
+    r.text,
+    r.note,
+    ...r.files.map((f) => f.original || f.name),
+  ].join(" ");
+}
+function buildModel(omit = 0) {
+  const docs = [],
+    df = new Map(),
+    byTerm = new Map(),
+    vectors = new Set();
+  function add(p, h, txt, title, kind) {
+    let tokens = terms(txt);
+    if (!tokens.length) return;
+    // 同一路径下关键词完全相同的样本对排名贡献相同，只保留最近一条用于解释。
+    const signature = JSON.stringify([p, h, kind, tokens]);
+    if (vectors.has(signature)) return;
+    vectors.add(signature);
+    docs.push({ p, h, tokens, title, kind, txt, val: pathValue(p, h) });
+    for (let t of tokens) df.set(t, (df.get(t) || 0) + 1);
+  }
+  projects.forEach((p, j) => add(j, 0, p.n, p.n, "项目名"));
+  folders.forEach((f) => add(f.p, f.id, f.n, f.n, "目录名"));
+
+  for (let r of listed("all"))
+    if (r.p >= 0 && r.id !== omit)
+      add(r.p, r.dir || 0, corpus(r), r.title, "同类资料");
+  const weight = (t) =>
+    Math.log((docs.length + 1) / ((df.get(t) || 0) + 1)) + 1;
+  const norm = (ts) =>
+    Math.sqrt(ts.reduce((acc, t) => acc + weight(t) ** 2, 0));
+  docs.forEach((d) => {
+    d.norm = norm(d.tokens);
+    for (const token of d.tokens) {
+      if (!byTerm.has(token)) byTerm.set(token, []);
+      byTerm.get(token).push(d);
+    }
+  });
+  return (str) => {
+    let q = terms(str),
+      length = norm(q),
+      keys = new Set(q),
+      rank = new Map();
+    const candidates = new Set();
+    for (const token of q)
+      for (const d of byTerm.get(token) || []) candidates.add(d);
+    for (let d of candidates) {
+      let hit = d.tokens.filter((t) => keys.has(t));
+      if (!hit.length) continue;
+      let score =
+        hit.reduce((a, t) => a + weight(t) ** 2, 0) / (length * d.norm);
+
+      if (d.kind === "项目名") score *= 0.8;
+      if (hit.length >= 3) score *= 1.17;
+      if (!rank.has(d.val) || rank.get(d.val).score < score)
+        rank.set(d.val, { ...d, score, hit });
+    }
+    let [best, next] = [...rank.values()].sort((a, b) => b.score - a.score);
+    if (!best || best.score < 0.096)
+      return { good: false, level: "none", why: "线索不足，保留当前位置。" };
+    const strong =
+        best.score >= 0.195 && (best.hit.length >= 2 || best.score >= 0.52),
+      lead = !next || best.score >= next.score * 1.18,
+      close = !!next && next.score >= 0.096 && !lead;
+    const good = strong && lead,
+      level = good ? "good" : close ? "close" : "none";
+    const lower = str.toLowerCase();
+    let pieces = best.txt
+      .toLowerCase()
+      .split(/[^\u3400-\u9fffa-z]+/)
+      .filter(
+        (w) =>
+          w.length >= 2 &&
+          lower.includes(w) &&
+          !["pdf", "txt", "xlsx", "png", "docx"].includes(w),
+      );
+    if (!pieces.length) {
+      for (let w of lower.match(/[\u3400-\u9fff]+|[a-z]+/g) || []) {
+        let part = "";
+        for (let j = 1; j < w.length; j++) {
+          let two = w.slice(j - 1, j + 1);
+          if (best.hit.includes(two)) {
+            part = part ? part + w[j] : two;
+          } else if (part) {
+            pieces.push(part);
+            part = "";
+          }
+        }
+        if (part) pieces.push(part);
+      }
+    }
+    const words = [...new Set(pieces.length ? pieces : best.hit)]
+      .sort((a, b) => b.length - a.length)
+      .slice(0, 3)
+      .join("、");
+    return {
+      ...best,
+      good,
+      level,
+      alt: close ? { p: next.p, h: next.h, val: next.val } : null,
+      why:
+        (level === "close"
+          ? "两个候选接近 · "
+          : !good
+            ? "线索不足，保留当前位置 · "
+            : "") +
+        "匹配“" +
+        words +
+        "”" +
+        (best.kind === "同类资料" ? "，与《" + best.title + "》相似" : ""),
+    };
+  };
+}
+
+let plan = [],
+  draftModel = null,
+  rec = null,
+  pinned = false,
+  basePath = "",
+  autoFilled = false,
+  initialForm = "",
+  discarding = false,
+  purgeIds = null,
+  multiMode = "combo",
+  perFile = [];
+let suggestionCache;
+const suggestions = () => {
+  if (suggestionCache?.db === settings) return suggestionCache.list;
+  let predict = train();
+  const list = listed("inbox").map((r) => ({ r, rec: predict(corpus(r)) }));
+  suggestionCache = { db: settings, list };
+  return list;
+};
+const LEVEL = {
+  good: ["ready", "已匹配"],
+  close: ["near", "候选接近"],
+  none: ["", "线索不足"],
+};
+
+function batch(one = 0) {
+  let predict = train(one);
+  plan = (one ? [get(one)] : listed("inbox")).map((r) => {
+    let rec = predict(corpus(r)),
+      before = pathValue(r.p, r.dir || 0);
+    return { r, rec, before, to: rec.level === "good" ? rec.val : before };
+  });
+  const review = plan
+    .map((v, j) => {
+      let { r, rec } = v,
+        [cls, label] = LEVEL[rec.level];
+      let cands =
+        rec.level === "close"
+          ? [rec, rec.alt]
+          : rec.level === "none" && rec.val
+            ? [rec]
+            : [];
+      return (
+        '<section class="propose" data-level="' +
+        rec.level +
+        '"><div class="row">' +
+        type(r) +
+        '<b class="tr grow" title="' +
+        esc(r.title) +
+        '">' +
+        esc(r.title) +
+        '</b><span class="status ' +
+        cls +
+        '">' +
+        label +
+        "</span></div>" +
+        '<div class="small reason">' +
+        esc(pathName(r.p, r.dir) + " · " + rec.why) +
+        "</div>" +
+        (cands.length
+          ? '<div class="row cands">' +
+            (rec.level === "none" ? '<span class="small">可参考</span>' : "") +
+            cands
+              .map(
+                (c, k) =>
+                  '<button data-a="candidate:' +
+                  j +
+                  ":" +
+                  k +
+                  '" class="chip">' +
+                  esc(pathName(c.p, c.h)) +
+                  "</button>",
+              )
+              .join("") +
+            "</div>"
+          : "") +
+        '<div class="row choose"><span class="small">' +
+        (one ? "移到" : "归入") +
+        '</span><select class="grow" id="choose' +
+        j +
+        '" aria-label="为第' +
+        (j + 1) +
+        '条选择位置">' +
+        options(...v.to.split("|").map(Number)) +
+        '</select><button data-a="skip:' +
+        j +
+        '" class="skip">跳过</button></div></section>'
+      );
+    })
+    .join("");
+  const cnt = (k) => plan.filter((v) => v.rec.level === k).length;
+  openDialog(
+    "batch",
+    one ? "AI 分类建议" : "AI 自动分类",
+    '<div class="batchhead">' +
+      i("spark") +
+      "<div><b>" +
+      (one
+        ? "选择新的存放位置"
+        : "收集箱共 " +
+          plan.length +
+          " 条：" +
+          cnt("good") +
+          " 条已匹配 · " +
+          cnt("close") +
+          " 条候选接近 · " +
+          cnt("none") +
+          " 条线索不足") +
+      '</b><p>根据标题、正文、备注和附件名在本机分类。仅强线索且首选领先时预选，归档前均可改选或跳过。</p></div></div><div class="review">' +
+      (review ||
+        '<div class="empty">收集箱已整理完。<p>粘贴一段聊天，或添加本地文件。</p><button data-a="add" class="outline">快速收集</button></div>') +
+      '</div><div class="row actions batchactions"><small class="grow" id="batchStat"></small><button data-a="close" class="outline">取消</button><button class="forest" id="apply" data-a="apply">确认归档</button></div>',
+    true,
+  );
+  plan.forEach((v, j) => {
+    $("choose" + j).onchange = () => {
+      v.to = $("choose" + j).value;
+      batchCount();
+    };
+  });
+  batchCount();
+}
+function batchCount() {
+  let n = plan.filter((v) => v.before !== v.to).length;
+  $("batchStat").textContent = "可撤销最近一次归档，重启后仍有效";
+  $("apply").textContent = "确认归档 " + n + " 条";
+  $("apply").disabled = !n;
+}
+const pad = (n) => String(n).padStart(2, "0");
+function fmtTime(t) {
+  const d = new Date(t);
+  return (
+    (d.getFullYear() === new Date().getFullYear()
+      ? ""
+      : d.getFullYear() + "年") +
+    (d.getMonth() + 1) +
+    "月" +
+    d.getDate() +
+    "日 " +
+    pad(d.getHours()) +
+    ":" +
+    pad(d.getMinutes())
+  );
+}
+function undoBar() {
+  const u = machine().undo;
+  if (!u) return "";
+  return (
+    '<div class="undobar" id="undoBar">' +
+    i("undo") +
+    '<div class="grow"><b>最近一次 AI 归档</b><span class="small">' +
+    fmtTime(u.at) +
+    " · " +
+    u.count +
+    ' 条资料</span></div><button class="outline" data-a="undo">撤销本次归档</button></div>'
+  );
+}
+
+function formState() {
+  return JSON.stringify(
+    ["title", "text", "kind", "note", "src", "dest"]
+      .map((id) => $(id).value)
+      .concat(
+        draft.map((f) => [f.name, f.size]),
+        [multiMode, ...perFile.map((v) => v.to), !!$("syncName")?.checked],
+      ),
+  );
+}
+const isMulti = () => !working && draft.length > 1;
+const mayPrefill = () => settings.prefill && !working && basePath === "-1|0";
+function chipHTML(c, k, on) {
+  return (
+    '<button class="chip' +
+    (on ? " on" : "") +
+    '" data-a="useAI:' +
+    k +
+    '">' +
+    (on ? i("ok") : "") +
+    esc(pathName(c.p, c.h)) +
+    "</button>"
+  );
+}
+function draftHints() {
+  if (modal !== "capture") return;
+  const split = isMulti() && multiMode === "split";
+  $("destRow").hidden = split;
+  $("aiHint").hidden = split;
+  multiBox();
+  if (split) {
+    $("prefillTag").hidden = true;
+    updateMove();
+    return;
+  }
+  let query = [
+    $("title").value,
+    $("text").value,
+    $("note").value,
+    ...draft.map((f) => f.original || f.name),
+  ]
+    .join(" ")
+    .trim();
+  rec = draftModel(query);
+  if (!pinned && !rec.unavailable) {
+    let auto = mayPrefill() && rec.level === "good";
+    $("dest").value = auto ? rec.val : basePath;
+    autoFilled = auto;
+  }
+  $("prefillTag").hidden = !autoFilled;
+  let cur = $("dest").value,
+    body;
+  if (!query)
+    body =
+      '<p class="small">输入正文或添加文件后，根据本机目录与已有资料推荐位置。</p>';
+  else if (rec.level === "good")
+    body =
+      '<div class="suggestion"><div class="row cands">' +
+      chipHTML(rec, 0, cur === rec.val) +
+      '</div><div class="small">' +
+      esc(rec.why) +
+      "</div></div>";
+  else if (rec.level === "close")
+    body =
+      '<div class="suggestion"><div class="small">两个候选接近，未自动填入，请选择：</div><div class="row cands">' +
+      chipHTML(rec, 0, cur === rec.val) +
+      chipHTML(rec.alt, 1, cur === rec.alt.val) +
+      '</div><div class="small">' +
+      esc(rec.why) +
+      "</div></div>";
+  else
+    body =
+      '<p class="small">' +
+      esc(rec.why) +
+      "</p>" +
+      (rec.val ? chipHTML(rec, 0, cur === rec.val) : "");
+  let state =
+    pinned && !working
+      ? "已手动选择"
+      : !settings.prefill
+        ? "预填已关闭"
+        : "本地分析";
+  if (autoFilled) state = "已预填";
+  $("aiHint").innerHTML =
+    '<div class="row">' +
+    i("spark") +
+    '<b class="grow">AI 分类建议</b><span class="small">' +
+    state +
+    "</span></div>" +
+    body +
+    (rec.unavailable ? btn("retryAI", "重试分类") : "") +
+    (autoFilled || (pinned && cur !== basePath)
+      ? '<button class="resetdest" data-a="skipAI">不用预填，恢复原位置</button>'
+      : "");
+  updateMove();
+}
+function multiBox() {
+  const el = $("multiBox");
+  if (!el) return;
+  if (!isMulti()) {
+    el.innerHTML = "";
+    return;
+  }
+  const fs = draft;
+  let html =
+    '<div class="multimode"><span class="small">' +
+    fs.length +
+    ' 个文件保存方式</span><div class="seg" role="group" aria-label="多文件保存方式"><button data-a="mode:combo" aria-pressed="' +
+    (multiMode === "combo") +
+    '" class="' +
+    (multiMode === "combo" ? "sel" : "") +
+    '">合成一条组合资料</button><button data-a="mode:split" aria-pressed="' +
+    (multiMode === "split") +
+    '" class="' +
+    (multiMode === "split" ? "sel" : "") +
+    '">分别保存</button></div></div>';
+  if (multiMode === "split") {
+    perFile = fs.map((f) => {
+      let old = perFile.find((v) => v.f === f);
+      let rc = draftModel([f.name, $("text").value, $("note").value].join(" ")),
+        auto = !pinned && mayPrefill() && rc.good;
+      return old?.pinned
+        ? { ...old, rc }
+        : {
+            f,
+            rc,
+            to: auto ? rc.val : pinned ? $("dest").value : basePath,
+            auto,
+            pinned: false,
+          };
+    });
+    html +=
+      '<p class="small">每份文件各存为一条资料并单独分类；正文和备注会复制到每一条。</p>' +
+      perFile
+        .map((v, j) => {
+          const [cls, label] = LEVEL[v.rc.level];
+          return (
+            '<div class="perfile" data-level="' +
+            v.rc.level +
+            '"><div class="row">' +
+            i(isImg(v.f.name) ? "img" : "clip") +
+            '<b class="tr grow">' +
+            esc(v.f.name) +
+            " · " +
+            ($("text").value.trim()
+              ? "组合资料"
+              : isImg(v.f.name)
+                ? "图片"
+                : "文件") +
+            '</b><span class="status ' +
+            cls +
+            '">' +
+            label +
+            '</span></div><div class="row choose"><select id="pf' +
+            j +
+            '" class="grow" aria-label="' +
+            esc(v.f.name) +
+            " · " +
+            ($("text").value.trim()
+              ? "组合资料"
+              : isImg(v.f.name)
+                ? "图片"
+                : "文件") +
+            ' 的保存位置">' +
+            options(...v.to.split("|").map(Number)) +
+            "</select>" +
+            (v.auto && !v.pinned && v.to === v.rc.val
+              ? '<span class="prefill">' + i("spark") + "AI 预填</span>"
+              : "") +
+            "</div>" +
+            (v.rc.level === "close"
+              ? '<div class="row cands">' +
+                [v.rc, v.rc.alt]
+                  .map(
+                    (c, k) =>
+                      '<button class="chip' +
+                      (v.to === c.val ? " on" : "") +
+                      '" data-a="pfpick:' +
+                      j +
+                      ":" +
+                      k +
+                      '">' +
+                      esc(pathName(c.p, c.h)) +
+                      "</button>",
+                  )
+                  .join("") +
+                "</div>"
+              : "") +
+            "</div>"
+          );
+        })
+        .join("");
+  }
+  el.innerHTML = html;
+  if (multiMode === "split")
+    perFile.forEach((v, j) => {
+      const s = $("pf" + j);
+      if (s)
+        s.onchange = () => {
+          v.to = s.value;
+          v.pinned = true;
+          draftHints();
+        };
+    });
+}
+function guard() {
+  if (saving) return;
+  if (purgeIds) {
+    continueEdit();
+    return;
+  }
+  if (modal === "setup") return;
+  if (
+    modal === "capture" &&
+    (initialForm !== formState() ||
+      (!working &&
+        ($("text").value.trim() || draft.length || $("title").value.trim())))
+  ) {
+    if (discarding) {
+      continueEdit();
+      return;
+    }
+    discarding = true;
+    $("guard").innerHTML =
+      '<div class="cover"><section class="dialog confirm" role="alertdialog" aria-label="放弃更改"><h2>放弃这次更改？</h2><p>未保存的正文、附件和备注将丢失。原文件不会被移动。</p><div class="row"><button class="outline danger" data-a="discard">放弃更改</button><div class="grow"></div><button class="primary" id="stay" data-a="stay">继续编辑</button></div></section></div>';
+    $("overlay").inert = true;
+    $("stay").focus();
+    return;
+  }
+  closeDialog();
+}
+function continueEdit() {
+  purgeIds = null;
+  $("overlay").inert = false;
+  discarding = false;
+  $("guard").innerHTML = "";
+  if (!modal) {
+    $("body").parentNode.inert = false;
+    $("side").inert = false;
+    $("head").inert = false;
+  }
+  if (modal === "capture") $("text").focus();
+}
+
+function navCount(v) {
+  const n = listed(v).length;
+  return v === "inbox"
+    ? n
+      ? '<span class="badge-attn">' + n + "</span>"
+      : ""
+    : "<small>" + n + "</small>";
+}
+function nav(n, v, ico, show = false) {
+  return (
+    '<button class="nav ' +
+    (v === page ? "active" : "") +
+    '" data-a="go:' +
+    v +
+    '" ' +
+    (v[0] === "p" || v === "inbox"
+      ? 'data-p="' + (v === "inbox" ? -1 : v.slice(1)) + '"'
+      : "") +
+    ">" +
+    ico +
+    '<span class="tr grow" title="' +
+    esc(n) +
+    '">' +
+    esc(n) +
+    "</span>" +
+    (show ? navCount(v) : "") +
+    "</button>"
+  );
+}
+const navSq = (n) => '<span class="nav-sq" style="--c:' + col(n) + '"></span>';
+function sidebar() {
+  $("side").innerHTML =
+    ["home", "inbox", "all", "star"]
+      .map((n) => nav(names[n], n, i(n), n === "inbox"))
+      .join("") +
+    '<div class="nav-sep"></div><div class="cap row"><span class="grow">我的项目</span>' +
+    ic("plus", "new", "新建项目") +
+    "</div>" +
+    projects.map((p, n) => nav(p.n, "p" + n, navSq(n), true)).join("") +
+    '<div class="nav-sep"></div><div class="cap">按类型浏览</div>' +
+    kinds
+      .slice(1)
+      .map(
+        (n, j) =>
+          '<button class="nav ' +
+          (page === "all" && filter === n ? "active" : "") +
+          '" data-a="kind:' +
+          n +
+          '">' +
+          i(["layers", "doc", "img", "chat", "note"][j]) +
+          '<span class="grow">' +
+          n +
+          "</span></button>",
+      )
+      .join("") +
+    '<div class="bottom">' +
+    nav("回收站", "trash", i("trash")) +
+    nav("设置", "settings", i("gear")) +
+    "</div>";
+}
+function head() {
+  const win = pc === 1,
+    shortcut = win ? "Ctrl" : "⌘";
+  const traffic = "<span class=traffic></span>",
+    caps = "<span class=caption-btns></span>";
+  const appIcon =
+    '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill="url(#app-g)"/><rect x="6" y="5.5" width="8.5" height="11" rx="1.8" fill="#fff" opacity=".62"/><rect x="9.5" y="7.5" width="8.5" height="11" rx="1.8" fill="#fff"/><path d="M11.8 11.2h4M11.8 14h2.8" stroke="#0067C0" stroke-width="1.4" stroke-linecap="round"/></svg>';
+  $("head").innerHTML =
+    '<div class="tb-left">' +
+    (win ? "" : traffic) +
+    ic("menu", "side", "切换导航") +
+    '<span class="app-mark">' +
+    appIcon +
+    '</span><span class="app-name">拾页</span><span class="app-lib">' +
+    machine().label +
+    " 本机资料库</span></div>" +
+    '<button class="finder" data-a="search" aria-label="搜索本机资料">' +
+    i("search") +
+    '<span class="grow" style="text-align:left">搜索资料、附件或备注</span><kbd>' +
+    shortcut +
+    " K</kbd></button>" +
+    '<div class="tb-right">' +
+    (win ? caps : "") +
+    "</div>";
+}
+
+const isImg = (n) => /\.(png|jpe?g|gif|webp|bmp|avif|heic)$/i.test(n || ""),
+  isText = (n) => /\.(txt|md|markdown)$/i.test(n || "");
+function diskName(r) {
+  return r && (r.kind === "文件" || r.kind === "图片")
+    ? r.files.length === 1
+      ? r.files[0].name
+      : r.files.length
+        ? ""
+        : r.fname || ""
+    : "";
+}
+const single = (r) =>
+  !!r &&
+  (r.kind === "文件" || r.kind === "图片") &&
+  r.files.length <= 1 &&
+  !!diskName(r);
+function kb(n) {
+  n = +n || 0;
+  return n < 1024
+    ? n + " B"
+    : n >= 1048576
+      ? (n / 1048576).toFixed(1) + " MB"
+      : Math.max(1, Math.ceil(n / 1024)) + " KB";
+}
+function sizeOf(r) {
+  return (
+    r.files.reduce((a, f) => a + (+f.size || 0), 0) +
+    (r.files.length ? 0 : r.fsize || 0) +
+    new Blob([r.text || "", r.note || ""]).size
+  );
+}
+function extInfo(n) {
+  const x = extOf(n),
+    map = {
+      pdf: ["PDF 文档", "#C42B1C", "doc"],
+      doc: ["Word 文档", "#185ABD", "doc"],
+      docx: ["Word 文档", "#185ABD", "doc"],
+      xls: ["Excel 表格", "#107C41", "sheet"],
+      xlsx: ["Excel 表格", "#107C41", "sheet"],
+      csv: ["CSV 表格", "#107C41", "sheet"],
+      ppt: ["演示文稿", "#C43E1C", "doc"],
+      pptx: ["演示文稿", "#C43E1C", "doc"],
+      zip: ["压缩包", "#616161", "doc"],
+    },
+    m = map[x] || ["文件", "#616161", "doc"];
+  return { x: (x || "FILE").toUpperCase(), label: m[0], c: m[1], shape: m[2] };
+}
+function fileCard(name, size) {
+  const e = extInfo(name);
+  const body =
+    e.shape === "sheet"
+      ? '<div class="paper-grid"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>'
+      : '<div class="paper-lines"><i style="width:92%"></i><i style="width:78%"></i><i style="width:85%"></i><i style="width:54%"></i></div>';
+  return (
+    '<div class="preview"><div class="sheet-stage"><div class="paper-mock"><div class="paper-top"><span class="ext-tag" style="--e:' +
+    e.c +
+    '">' +
+    e.x +
+    '</span><span class="paper-size">' +
+    kb(size) +
+    '</span></div><div class="paper-name tr">' +
+    esc(name) +
+    "</div>" +
+    body +
+    "</div></div></div>"
+  );
+}
+const fm = () => (pc ? "资源管理器" : "访达");
+function md(s) {
+  let out = "",
+    list = "";
+  const inl = (t) =>
+    esc(t)
+      .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
+      .replace(/`([^`]+)`/g, "<code>$1</code>");
+  const close = () => {
+    let c = list ? "</" + list + ">" : "";
+    list = "";
+    return c;
+  };
+  for (const line of String(s || "").split("\n")) {
+    let m;
+    if ((m = line.match(/^(#{1,3})\s+(.*)/))) {
+      out +=
+        close() +
+        "<h" +
+        (m[1].length + 2) +
+        ">" +
+        inl(m[2]) +
+        "</h" +
+        (m[1].length + 2) +
+        ">";
+    } else if ((m = line.match(/^\s*[-*]\s+(.*)/))) {
+      if (list !== "ul") out += close() + "<ul>";
+      list = "ul";
+      out += "<li>" + inl(m[1]) + "</li>";
+    } else if ((m = line.match(/^\s*\d+[.)]\s+(.*)/))) {
+      if (list !== "ol") out += close() + "<ol>";
+      list = "ol";
+      out += "<li>" + inl(m[1]) + "</li>";
+    } else if (!line.trim()) out += close();
+    else out += close() + "<p>" + inl(line) + "</p>";
+  }
+  return out + close();
+}
+const textOf = (r) =>
+  r.files.length === 1 && r.files[0].content != null
+    ? r.files[0].content
+    : r.text;
+function textView(name, src) {
+  return (
+    '<div class="mdview">' +
+    (src == null || src === ""
+      ? '<p class="small">空文件</p>'
+      : /\.(md|markdown)$/i.test(name)
+        ? md(src)
+        : "<pre>" + esc(src) + "</pre>") +
+    "</div>"
+  );
+}
+
+function preview(r) {
+  if (r.kind === "组合资料" && r.text) {
+    return (
+      '<div class="preview"><div class="bundle-preview"><div class="k-label">' +
+      i("chat") +
+      esc(r.src || "文字摘录") +
+      "</div><p>" +
+      esc(r.text) +
+      '</p><div class="bundle-atts">' +
+      r.files
+        .slice(0, 2)
+        .map(
+          (f) =>
+            '<span class="tr">' +
+            i(isImg(f.name) ? "img" : "clip") +
+            esc(f.name) +
+            "</span>",
+        )
+        .join("") +
+      "</div></div></div>"
+    );
+  }
+  return standardPreview(r);
+}
+function standardPreview(r) {
+  let file = r.files.find((f) => f.url),
+    t = esc(r.text),
+    dn = diskName(r);
+  if (file)
+    return (
+      '<div class="preview"><img loading="lazy" src="' +
+      esc(file.url || file.data) +
+      '" alt="所选图片"></div>'
+    );
+
+  if (dn && isText(dn)) {
+    const src = textOf(r);
+    return (
+      '<div class="preview"><div class="doc-preview"><div class="k-label">' +
+      i("note") +
+      (/\.txt$/i.test(dn) ? "纯文本" : "Markdown") +
+      "</div><p>" +
+      esc(
+        String(src || "")
+          .replace(/^\s*(?:[-*]|\d+[.)])\s+/gm, "· ")
+          .replace(/[#*`]/g, "")
+          .replace(/\n\s*\n+/g, "\n")
+          .trim() || "暂无正文",
+      ) +
+      "</p></div></div>"
+    );
+  }
+  if (dn && isImg(dn))
+    return (
+      '<div class="preview imgph">' +
+      i("img") +
+      '<small class="tr" style="max-width:90%">' +
+      esc(dn) +
+      "</small></div>"
+    );
+  if (dn) return fileCard(dn, sizeOf(r));
+  const cls =
+    r.kind === "聊天" ? "is-chat" : r.kind === "笔记" ? "is-note" : "";
+  return (
+    '<div class="preview"><div class="doc-preview ' +
+    cls +
+    '"><div class="k-label">' +
+    i(r.kind === "聊天" ? "chat" : r.kind === "文件" ? "clip" : "note") +
+    (r.kind === "聊天"
+      ? "聊天摘录"
+      : r.kind === "文件"
+        ? "本地附件"
+        : "文字笔记") +
+    "</div><p>" +
+    (t || esc(r.files.map((f) => f.name).join("、")) || "暂无正文") +
+    "</p></div></div>"
+  );
+}
+function type(r) {
+  let n =
+    r.kind === "组合资料"
+      ? ["layers", "#0E7A4E"]
+      : r.kind === "聊天"
+        ? ["chat", "#005FB8"]
+        : r.kind === "笔记"
+          ? ["note", "#9D5D00"]
+          : r.kind === "图片"
+            ? ["img", "#7A4FBF"]
+            : isText(diskName(r))
+              ? ["note", "#5C5C5C"]
+              : /xlsx|xls|csv/i.test(diskName(r) || r.title)
+                ? ["sheet", "#107C41"]
+                : [
+                    "doc",
+                    /pdf/i.test(diskName(r) || r.title) ? "#C42B1C" : "#185ABD",
+                  ];
+  return '<span class="type" style="--t:' + n[1] + '">' + i(n[0]) + "</span>";
+}
+const meta = (r) =>
+    '<div class="meta" title="' +
+    esc(r.kind + " · " + pathName(r.p, r.dir)) +
+    '">' +
+    dot(r.p) +
+    '<span class="tr">' +
+    esc(
+      pathName(r.p, r.dir) +
+        (r.kind === "组合资料" ? " · " + r.files.length + " 个附件" : ""),
+    ) +
+    '</span><span>·</span><span style="flex:none">' +
+    r.when +
+    "</span></div>",
+  star = (r) =>
+    r.deleted
+      ? ""
+      : ic(
+          "star",
+          "fav:" + r.id,
+          r.fav ? "取消收藏" : "收藏",
+          "star " + (r.fav ? "on" : ""),
+        );
+function tile(r) {
+  return (
+    '<div class="tile ' +
+    (selected === r.id ? "chosen" : "") +
+    '" data-id="' +
+    r.id +
+    '" draggable="true"><button class="hit" data-a="detail:' +
+    r.id +
+    '">' +
+    preview(r) +
+    '<div class="info"><div class="row">' +
+    type(r) +
+    '<span class="info-title tr">' +
+    esc(r.title) +
+    "</span></div>" +
+    meta(r) +
+    "</div></button>" +
+    star(r) +
+    "</div>"
+  );
+}
+function row(r) {
+  return (
+    '<div class="entry ' +
+    (selected === r.id ? "selected" : "") +
+    '" draggable="true" data-id="' +
+    r.id +
+    '"><button data-a="' +
+    "detail" +
+    ":" +
+    r.id +
+    '">' +
+    type(r) +
+    '<div class="grow"><div class="tr"><b>' +
+    esc(r.title) +
+    "</b></div>" +
+    meta(r) +
+    "</div></button>" +
+    star(r) +
+    "</div>"
+  );
+}
+function detail(r) {
+  return (
+    '<div class="row">' +
+    type(r) +
+    '<h2 class="grow">' +
+    esc(r.title) +
+    "</h2>" +
+    star(r) +
+    "</div>" +
+    '<button class="where" data-a="locate:' +
+    r.id +
+    '">' +
+    i("folder") +
+    esc(
+      r.deleted
+        ? "回收站 · 原位置 " + pathName(r.p, r.dir)
+        : pathName(r.p, r.dir),
+    ) +
+    "</button>" +
+    "<small>" +
+    esc(new Date(r.created).toLocaleString()) +
+    " · 来源 " +
+    esc(r.src || "未知") +
+    '</small><p class="detailtext">' +
+    esc(r.text) +
+    "</p>" +
+    attachmentList(r) +
+    (r.note
+      ? '<div class="line"></div><small>我的备注</small><p class="detailtext">' +
+        esc(r.note) +
+        "</p>"
+      : "") +
+    '<div class="row actions">' +
+    (r.deleted
+      ? '<button class="primary" data-a="restore:' +
+        r.id +
+        '">' +
+        i("undo") +
+        '恢复资料</button><span class="grow"></span><button class="outline danger" data-a="purge:' +
+        r.id +
+        '">' +
+        i("trash") +
+        "永久删除</button>"
+      : '<button class="primary" data-a="move:' +
+        r.id +
+        '">' +
+        i("folder") +
+        (r.p === -1 ? "归入项目" : "移动到") +
+        '</button><button class="outline" data-a="edit:' +
+        r.id +
+        '">' +
+        i("edit") +
+        '编辑</button><button class="outline tone" data-a="batch:' +
+        r.id +
+        '">' +
+        i("spark") +
+        'AI 分类</button><span class="grow"></span>' +
+        ic("trash", "del:" + r.id, "移入回收站", "danger")) +
+    "</div>"
+  );
+}
+
+const KIND_COLORS = {
+  组合资料: "#0E7A4E",
+  文件: "#185ABD",
+  图片: "#8764B8",
+  聊天: "#0099BC",
+  笔记: "#E3A100",
+};
+function kindBar(rs) {
+  return (
+    '<div class="kind-bar" aria-hidden="true">' +
+    Object.keys(KIND_COLORS)
+      .map((k) => {
+        const n = rs.filter((r) => r.kind === k).length;
+        return n
+          ? '<i style="flex:' + n + ";background:" + KIND_COLORS[k] + '"></i>'
+          : "";
+      })
+      .join("") +
+    "</div>"
+  );
+}
+function legend(rs) {
+  return (
+    '<div class="kind-legend">' +
+    Object.keys(KIND_COLORS)
+      .map((k) => {
+        const n = rs.filter((r) => r.kind === k).length;
+        return n
+          ? '<span><i style="background:' +
+              KIND_COLORS[k] +
+              '"></i>' +
+              k +
+              " " +
+              n +
+              "</span>"
+          : "";
+      })
+      .join("") +
+    "</div>"
+  );
+}
+
+function projectCard(p, n) {
+  const rs = listed("p" + n),
+    dirs = folders.filter((f) => f.p === n).length,
+    latest = rs[0]?.when || "暂无更新";
+  return (
+    '<button data-a="go:p' +
+    n +
+    '" data-p="' +
+    n +
+    '" class="project">' +
+    '<div class="proj-top">' +
+    tileIcon(p.k) +
+    '<div class="grow"><div class="proj-title tr">' +
+    esc(p.n) +
+    '</div><div class="proj-sub">' +
+    rs.length +
+    " 份资料 · " +
+    (dirs ? dirs + " 个文件夹" : "无子文件夹") +
+    "</div></div>" +
+    i("right") +
+    "</div>" +
+    kindBar(rs) +
+    '<div class="proj-foot"><span>最近更新</span><span>' +
+    esc(latest) +
+    "</span></div>" +
+    "</button>"
+  );
+}
+
+function listView(rs) {
+  return mode === "grid"
+    ? '<div class="tiles">' + rs.map(tile).join("") + "</div>"
+    : '<div class="list">' + rs.map((r) => row(r)).join("") + "</div>";
+}
+
+function projectTop(p, rs) {
+  const childrenHere = children(p, here),
+    k = projects[p].k,
+    t = themes[k] || themes[0];
+  const all = listed().filter(
+    (r) => !here || ancestors(r.dir).some((f) => f.id === here),
+  );
+  const crumbs =
+    '<nav class="breadcrumb" aria-label="当前位置"><button data-a="go:p' +
+    p +
+    '" class="crumb">' +
+    esc(proj(p)) +
+    "</button>" +
+    ancestors(here)
+      .map(
+        (f) =>
+          '<span class="crumb-sep" aria-hidden="true">' +
+          i("right") +
+          '</span><button class="crumb" data-a="folder:' +
+          f.id +
+          '">' +
+          esc(f.n) +
+          "</button>",
+      )
+      .join("") +
+    "</nav>";
+  const ph =
+    '<div class="page-head">' +
+    crumbs +
+    '<div class="page-cmds">' +
+    (here
+      ? '<button class="btn" data-a="up">' + i("left") + "上一级</button>"
+      : "") +
+    '<button class="btn" data-a="mkdir">' +
+    i("newFolder") +
+    '新建文件夹</button><button class="btn accent" data-a="add">' +
+    i("plus") +
+    "快速收集</button></div></div>";
+  const hero =
+    '<section class="proj-hero card">' +
+    tileIcon(k, here ? "folder" : t.ico, "lg") +
+    '<div class="grow"><div class="hero-title tr">' +
+    (here ? "文件夹概览" : "项目概览") +
+    '</div><div class="hero-sub">' +
+    machine().label +
+    " 本机资料库 · 当前目录 <b>" +
+    rs.length +
+    "</b> 条 · 含子目录共 <b>" +
+    all.length +
+    '</b> 条</div></div><div class="hero-mix">' +
+    kindBar(all) +
+    legend(all) +
+    "</div></section>";
+  let fh =
+    '<div class="sec-head"><h2>文件夹</h2><span class="sec-num">' +
+    childrenHere.length +
+    '</span></div><div class="folders">';
+  fh +=
+    childrenHere
+      .map((f) => {
+        const cnt = items.filter(
+            (r) =>
+              !r.deleted &&
+              r.p === p &&
+              ancestors(r.dir).some((v) => v.id === f.id),
+          ).length,
+          num = children(p, f.id).length;
+        return (
+          '<button class="dir" data-a="folder:' +
+          f.id +
+          '" data-p="' +
+          p +
+          '" data-dir="' +
+          f.id +
+          '">' +
+          winFolder() +
+          '<div class="grow"><h3 class="tr">' +
+          esc(f.n) +
+          '</h3><small class="tr">' +
+          (num + " 个子文件夹 · ") +
+          cnt +
+          " 条资料</small></div>" +
+          i("right") +
+          "</button>"
+        );
+      })
+      .join("") ||
+    '<button class="firstdir" data-a="mkdir">' +
+      i("plus") +
+      "在这里新建子文件夹</button>";
+  return ph + hero + fh + "</div>";
+}
+
+const stat = (n, l, cls) =>
+  '<div class="ai-stat ' +
+  cls +
+  '"><b>' +
+  n +
+  "</b><span>" +
+  l +
+  "</span></div>";
+function sourceBar() {
+  const rs = suggestions(),
+    n = rs.filter((v) => v.rec.level === "good").length,
+    c = rs.filter((v) => v.rec.level === "close").length,
+    u = rs.length - n - c,
+    shortcut = pc ? "Ctrl+V" : "⌘V";
+  return (
+    '<section class="quick-grid" aria-label="收集与整理">' +
+    '<div class="qcard drop-pad" data-p="' +
+    projectId() +
+    '" data-dir="' +
+    here +
+    '">' +
+    '<div class="q-head">' +
+    tileIcon(2, "up") +
+    '<div class="grow"><h3 class="q-title">收集资料</h3><p class="q-desc">把文件拖到这里，或按 ' +
+    shortcut +
+    " 粘贴聊天和截图。移动原件前会再确认一次。</p></div></div>" +
+    '<div class="q-actions"><button class="btn accent" data-a="chooseFiles">' +
+    i("up") +
+    '选择文件</button><button class="btn" data-a="add">' +
+    i("note") +
+    "新建笔记</button></div>" +
+    "</div>" +
+    '<div class="qcard ai-card">' +
+    '<div class="q-head"><span class="fx-tile ai">' +
+    i("spark") +
+    '</span><div class="grow"><h3 class="q-title">AI 自动分类</h3><p class="q-desc">收集箱共 ' +
+    rs.length +
+    " 条资料，只在本机匹配，归档后可以撤销。</p></div></div>" +
+    '<div class="ai-stats">' +
+    stat(n, "可直接归档", "ok") +
+    stat(c, "候选接近", "near") +
+    stat(u, "需手动确认", "none") +
+    '<button class="btn accent" data-a="batch">' +
+    (rs.length ? "查看建议" : "打开面板") +
+    "</button></div>" +
+    "</div>" +
+    "</section>" +
+    undoBar()
+  );
+}
+
+function stats(rs) {
+  const files = rs.flatMap((r) => [...r.files, ...r.removed]);
+  return {
+    n: rs.length,
+    files: files.length,
+    bytes:
+      files.reduce((n, f) => n + f.size, 0) +
+      rs.reduce((n, r) => n + new Blob([r.text, r.note]).size, 0),
+  };
+}
+function trashBar() {
+  const rs = listed("trash"),
+    s = stats(rs);
+  return (
+    '<div class="trashbar">' +
+    i("info") +
+    '<div class="grow"><b>回收站中的资料会一直保留</b><span class="small">只有手动永久删除或清空后才会从磁盘移除。当前 ' +
+    s.n +
+    " 条资料 · " +
+    s.files +
+    " 个附件 · " +
+    kb(s.bytes) +
+    '</span></div><button class="outline danger" data-a="purge:all" ' +
+    (rs.length ? "" : "disabled") +
+    ">" +
+    i("trash") +
+    "清空回收站</button></div>"
+  );
+}
+function lockForConfirm(html, focus = "stay") {
+  discarding = true;
+  $("guard").innerHTML = '<div class="cover">' + html + "</div>";
+  $("overlay").inert = true;
+  if (!modal) $("body").parentNode.inert = true;
+  $("side").inert = true;
+  $("head").inert = true;
+  $(focus)?.focus();
+}
+function askPurge(x) {
+  const rs = x === "all" ? listed("trash") : [get(x)].filter(Boolean);
+  if (!rs.length) return;
+  purgeIds = rs.map((r) => r.id);
+  const s = stats(rs);
+  lockForConfirm(
+    '<section class="dialog confirm purge" role="alertdialog" aria-label="永久删除"><h2>' +
+      (x === "all" ? "清空回收站？" : "永久删除这条资料？") +
+      "</h2>" +
+      (x === "all"
+        ? ""
+        : '<p class="tr" style="padding:8px 0 0">' +
+          esc(rs[0].title) +
+          "</p>") +
+      '<div class="purgestat"><div><b id="pN">' +
+      s.n +
+      '</b><small>条资料</small></div><div><b id="pF">' +
+      s.files +
+      '</b><small>个附件</small></div><div><b id="pB">' +
+      kb(s.bytes) +
+      '</b><small>占用空间</small></div></div><p class="warnline">' +
+      i("info") +
+      '此操作不可撤销。资料和附件将从磁盘永久删除，无法再恢复。</p><div class="row"><button class="outline danger" data-a="purgeOk">永久删除</button><div class="grow"></div><button class="primary" id="stay" data-a="stay">取消</button></div></section>',
+  );
+}
+function viewToggle() {
+  return (
+    '<div class="seg-view" role="group" aria-label="切换视图"><button class="' +
+    (mode === "grid" ? "sel" : "") +
+    '" data-a="grid" aria-pressed="' +
+    (mode === "grid") +
+    '">' +
+    i("grid") +
+    '卡片</button><button class="' +
+    (mode === "list" ? "sel" : "") +
+    '" data-a="list" aria-pressed="' +
+    (mode === "list") +
+    '">' +
+    i("list") +
+    "列表</button></div>"
+  );
+}
+
+function settingsPage() {
+  const m = machine(),
+    lib = m.lib || {},
+    u = m.undo;
+  return (
+    '<div class="settings"><h2>设置</h2><p class="small">' +
+    m.label +
+    " 本机设置，不影响另一台电脑的资料库。</p>" +
+    '<section class="setcard" id="setLib"><div class="row"><span class="symbol">' +
+    i("folder") +
+    '</span><div class="grow"><h3>资料库位置</h3><div class="libpath">' +
+    esc(lib.path || "未创建") +
+    "</div><small>" +
+    esc(lib.full || "") +
+    (lib.free ? " · 剩余 " + lib.free : "") +
+    '</small></div></div><div class="row setbtns"><button class="outline" data-a="reveal:lib">' +
+    i("folder") +
+    "在" +
+    fm() +
+    "中显示</button></div></section>" +
+    '<section class="setcard"><div class="row"><span class="symbol">' +
+    i("spark") +
+    '</span><div class="grow"><h3>AI 自动预填目录</h3><small>开启时，新建或导入资料且未指定目录、匹配明确时自动填入目录。关闭后只显示建议，手动选择始终优先。</small></div><button class="toggle ' +
+    (settings.prefill ? "on" : "") +
+    '" id="prefillSwitch" role="switch" aria-checked="' +
+    settings.prefill +
+    '" data-a="togglePrefill" aria-label="AI 自动预填目录"><span></span></button></div></section>' +
+    '<section class="setcard"><div class="row"><span class="symbol">' +
+    i("undo") +
+    '</span><div class="grow"><h3>最近一次 AI 归档</h3><small>' +
+    (u
+      ? fmtTime(u.at) +
+        " · " +
+        u.count +
+        " 条资料。刷新或重启后仍可撤销，直到下一次 AI 归档替换它。"
+      : "暂无可撤销的 AI 归档。") +
+    "</small></div>" +
+    (u ? '<button class="outline" data-a="undo">撤销</button>' : "") +
+    "</div></section>" +
+    '<section class="setcard"><div class="row"><span class="symbol">' +
+    i("trash") +
+    '</span><div class="grow"><h3>回收站</h3><small>资料和附件一直保留，只有手动永久删除或清空后才会从磁盘移除。</small></div><button class="outline" data-a="go:trash">打开回收站</button></div></section>' +
+    '<section class="setcard"><h3>本地备份与恢复</h3><p class="small">包含项目、资料、附件、收藏和回收站。请选择库外空目录，建议使用其他磁盘。</p><div class="row"><button class="primary" data-a="backup">完整备份</button><button class="outline" data-a="recover">恢复备份</button><button class="outline" data-a="open">打开已有库</button></div></section></div>'
+  );
+}
+function mkdir() {
+  openDialog(
+    "mkdir",
+    "新建文件夹",
+    '<p class="where">' +
+      i("folder") +
+      esc(pathName(projectId(), here)) +
+      '</p><label for="dirname">文件夹名称</label><input id="dirname" maxlength="48" placeholder="例如，客户沟通">' +
+      footer("makedir", "新建并打开"),
+  );
+  $("dirname").focus();
+}
+async function makeDir() {
+  let n = $("dirname").value.trim(),
+    p = projectId();
+  if (!n || /[\\/:*?"<>|]/.test(n) || n === "." || n === "..") {
+    msg("请输入有效的文件夹名称");
+    return;
+  }
+  if (children(p, here).some((f) => f.n.toLowerCase() === n.toLowerCase())) {
+    msg("此处已有同名文件夹");
+    return;
+  }
+  await change("folder", { n, p, parent: here });
+  go("p" + p, folders.at(-1).id);
+}
+
+function render(reset = false) {
+  let y = reset ? 0 : $("body").scrollTop;
+  sidebar();
+  head();
+  if (page === "settings") {
+    $("body").innerHTML = settingsPage();
+    $("body").scrollTop = y;
+    persist();
+    return;
+  }
+  const p = projectId(),
+    local = listed().filter((r) => p < 0 || (r.dir || 0) === here);
+  let rs = local.filter((r) => filter === "全部" || r.kind === filter);
+  if (rev) rs.reverse();
+  let title = page === "home" ? "最近收集" : p >= 0 ? "当前目录" : "资料";
+  let pageHead =
+    '<div class="page-head"><h1 class="page-title">' +
+    esc(names[page] || "") +
+    '</h1><div class="page-cmds"><button class="btn accent" data-a="add">' +
+    i("plus") +
+    "快速收集</button></div></div>";
+  let top =
+    page === "home"
+      ? pageHead +
+        '<div class="sec-head"><h2>我的项目</h2><span class="sec-num">' +
+        projects.length +
+        '</span><div class="grow"></div><button class="link-btn" data-a="projects">查看全部' +
+        i("right") +
+        '</button></div><div class="projectgrid">' +
+        (projects.slice(0, 3).map(projectCard).join("") ||
+          '<button class="firstdir" data-a="new">＋ 新建项目</button><button class="firstdir" data-a="inboxAdd">先存入收集箱</button>') +
+        "</div>"
+      : pageHead;
+  if (p >= 0) top = projectTop(p, local);
+  let capture = page === "trash" ? trashBar() : sourceBar();
+  let tabs =
+    '<div class="pivot" role="tablist">' +
+    kinds
+      .map(
+        (k) =>
+          '<button role="tab" aria-selected="' +
+          (filter === k) +
+          '" class="' +
+          (filter === k ? "sel" : "") +
+          '" data-a="filter:' +
+          k +
+          '">' +
+          k +
+          "</button>",
+      )
+      .join("") +
+    "</div>";
+  let bar =
+    '<div class="tools"><div class="tools-title"><h2>' +
+    esc(title) +
+    '</h2><span class="sec-num">' +
+    rs.length +
+    "</span></div>" +
+    tabs +
+    '<div class="tools-right">' +
+    ic(
+      "sort",
+      "reverse",
+      rev ? "改为最新优先" : "改为最早优先",
+      rev ? "active" : "",
+    ) +
+    viewToggle() +
+    "</div></div>";
+  $("body").innerHTML =
+    top +
+    capture +
+    bar +
+    (rs.length
+      ? listView(rs)
+      : '<div class="empty">' +
+        i("inbox") +
+        "<p>" +
+        (filter !== "全部"
+          ? "这里还没有这类资料"
+          : page === "trash"
+            ? "回收站是空的"
+            : page === "star"
+              ? "点击资料上的星标，稍后从这里找回。"
+              : "这里还没有资料，试试拖入文件或粘贴内容。") +
+        "</p>" +
+        (filter !== "全部"
+          ? '<button class="outline" data-a="filter:全部">查看全部</button>'
+          : "") +
+        "</div>");
+  $("body").scrollTop = y;
+
+  persist();
+}
+
+function go(v, h = 0) {
+  closeDialog();
+  page = v;
+  here = h || 0;
+  filter = "全部";
+  rev = false;
+  if (innerWidth <= 740) $("demo").classList.add("compact");
+  render(true);
+}
+function openDialog(kind, title, html, wide = false) {
+  modal = kind;
+  $("body").parentNode && ($("body").parentNode.inert = true);
+  $("side").inert = true;
+  $("head").inert = true;
+  $("toast").inert = true;
+  $("overlay").innerHTML =
+    '<div class="cover"><section class="dialog form-' +
+    kind +
+    " " +
+    (wide ? "wide" : "") +
+    '" role="dialog" aria-modal="true" aria-label="' +
+    esc(title) +
+    '"><div class="row"><h2 class="grow">' +
+    esc(title) +
+    "</h2>" +
+    ic("x", "close", "关闭") +
+    "</div>" +
+    html +
+    "</section></div>";
+  $("overlay").querySelector?.("button")?.focus({ preventScroll: true });
+}
+function closeDialog() {
+  if (draft.length)
+    call(
+      "release",
+      draft.map((f) => f.ticket),
+    );
+  for (const f of draft)
+    if (f.url?.startsWith("blob:")) URL.revokeObjectURL(f.url);
+  desktop.dirty(false);
+  $("body").parentNode && ($("body").parentNode.inert = false);
+  $("toast").inert = false;
+  $("side").inert = false;
+  $("head").inert = false;
+  $("overlay").inert = false;
+  discarding = false;
+  purgeIds = null;
+  $("guard").innerHTML = "";
+  modal = "";
+  $("overlay").innerHTML = "";
+  working = 0;
+  draft = [];
+  perFile = [];
+  draftModel = null;
+  rec = null;
+  initialForm = "";
+  plan = [];
+}
+function options(n, h = 0) {
+  function option(p, d = 0) {
+    let path = pathName(p, d);
+    return (
+      '<option value="' +
+      pathValue(p, d) +
+      '" ' +
+      (n === p && d === h ? "selected" : "") +
+      ">" +
+      esc(path) +
+      "</option>" +
+      children(p, d)
+        .map((f) => option(p, f.id))
+        .join("")
+    );
+  }
+  return option(-1) + projects.map((_, j) => option(j)).join("");
+}
+function footer(a, t) {
+  return (
+    '<div class="row actions"><div class="grow"></div><button class="outline" data-a="close">取消</button><button class="primary" data-a="' +
+    a +
+    '">' +
+    t +
+    "</button></div>"
+  );
+}
+function createProject() {
+  chosenColor = projects.length % themes.length;
+  openDialog(
+    "new",
+    "新建项目",
+    '<label for="pname">项目名称</label><input id="pname" maxlength="32" placeholder="例如，门店数字化改造"><label>项目主色</label><div class="row" id="colors"></div>' +
+      footer("create", "创建项目"),
+  );
+  paint();
+  $("pname").focus();
+}
+function paint() {
+  $("colors").innerHTML = themes
+    .map(
+      (t, j) =>
+        '<button class="swatch" aria-label="' +
+        t.name +
+        '" data-a="color:' +
+        j +
+        '" style="--c:' +
+        t.c +
+        '">' +
+        (j === chosenColor ? i("ok") : "") +
+        "</button>",
+    )
+    .join("");
+}
+function attachments() {
+  $("files").innerHTML = draft
+    .map(
+      (f, n) =>
+        '<div class="attach">' +
+        (f.url || f.data
+          ? '<img alt="" src="' +
+            esc(f.url || f.data) +
+            '" width="38" height="32" style="object-fit:cover;border-radius:6px">'
+          : i("clip")) +
+        '<span class="grow tr" title="' +
+        esc(f.name) +
+        '">' +
+        esc(f.name) +
+        "</span><small>" +
+        kb(f.size) +
+        "</small>" +
+        ic("x", "remove:" + n, "移除附件") +
+        "</div>",
+    )
+    .join("");
+  syncKind();
+  renameUI();
+  draftHints();
+}
+function capture(
+  r = null,
+  p = projectId(),
+  content = "",
+  files = [],
+  h = here,
+  source = 0,
+) {
+  pinned = !!r || p >= 0 || source === 3;
+  autoFilled = false;
+  draftModel = train(r?.id || 0);
+  basePath = pathValue(r ? r.p : p, r ? r.dir : h);
+  multiMode = "combo";
+  perFile = [];
+  working = r?.id || 0;
+  draft = r ? [...r.files] : [];
+  let k = r?.kind || (content ? "聊天" : "笔记");
+  openDialog(
+    "capture",
+    r ? "编辑资料" : "快速收集",
+    '<div class="formscroll"><label for="title">标题</label><input maxlength="100" id="title" placeholder="留空时使用正文首行或文件名"><div id="renameBox"></div><div id="aiHint" class="aiHint"></div><div class="row" id="destRow"><div class="grow"><label for="dest">保存位置<span id="prefillTag" class="prefill" hidden>' +
+      i("spark") +
+      'AI 预填，可修改</span></label><select id="dest">' +
+      options(r ? r.p : p, r ? r.dir : h) +
+      '</select></div><div style="width:32%"><label for="kind">类型</label><select id="kind">' +
+      kinds
+        .slice(1)
+        .map(
+          (n) =>
+            "<option " + (k === n ? "selected" : "") + ">" + n + "</option>",
+        )
+        .join("") +
+      '</select></div></div><label for="text">正文</label><textarea id="text" placeholder="粘贴聊天记录，或写下临时想法…"></textarea><button class="collect" data-a="pick">' +
+      i("clip") +
+      '拖入或选择附件，可添加多个</button><div id="files"></div><div id="multiBox"></div><label for="src">来源</label><input id="src" placeholder="未知"><label for="note">备注</label><input id="note" placeholder="补充说明或下一步安排"></div><div id="moveNote" aria-live="polite"></div><div class="row actions"><small class="grow">仅保存在本机</small><button class="outline" data-a="cancel">取消</button><button class="primary" id="saveBtn" data-a="save">' +
+      (r ? "保存修改" : "保存资料") +
+      "</button></div>",
+  );
+  $("title").value = r?.title || "";
+  $("text").value = r?.text || content;
+  $("note").value = r?.note || "";
+  $("src").value = r?.src || "";
+  desktop.dirty(true);
+  $("text").oninput = () => {
+    syncKind();
+    renameUI();
+    draftHints();
+  };
+  $("title").oninput = () => {
+    draftHints();
+    renameUI();
+  };
+  $("note").oninput = draftHints;
+  $("kind").onchange = () => {
+    syncKind();
+    updateMove();
+  };
+  $("dest").onchange = () => {
+    pinned = true;
+    autoFilled = false;
+    draftHints();
+    renameUI();
+  };
+  syncKind();
+  renameUI();
+  attachments();
+  if (files.length) addFiles(files, source === 2);
+  initialForm = formState();
+  if (!source && !files.length && !content) $("title").focus();
+  else $("text").focus({ preventScroll: true });
+}
+function newDiskName(r, title) {
+  const old = diskName(r),
+    ext = extOf(old),
+    re = ext ? new RegExp("\\." + ext + "$", "i") : null;
+  const base =
+    (title.trim() || r.title)
+      .replace(re || /$^/, "")
+      .replace(/[\\/:*?"<>|]/g, "-")
+      .trim() || "未命名";
+  const [p, h] = destParts();
+  const taken = new Set(
+    items
+      .filter((x) => x !== r && x.p === p && x.dir === h)
+      .flatMap((x) => x.files.map((f) => f.name.toLowerCase())),
+  );
+  const want = base + (ext ? "." + ext : "");
+  let name = want,
+    n = 1;
+  while (taken.has(name.toLowerCase())) {
+    n++;
+    name = base + " (" + n + ")" + (ext ? "." + ext : "");
+  }
+  return { name, want, conflict: name !== want };
+}
+function renameUI() {
+  const r = get(working),
+    box = $("renameBox");
+  if (!box) return;
+  if (!r) {
+    box.innerHTML = "";
+    return;
+  }
+  if (r.kind === "组合资料" && draft.length === r.files.length) {
+    box.innerHTML =
+      '<p class="small renote">' +
+      i("info") +
+      "组合资料只修改标题，" +
+      r.files.length +
+      " 个附件的文件名保持不变。</p>";
+    return;
+  }
+  if (
+    !single(r) ||
+    draft.length !== 1 ||
+    draft[0].key !== r.files[0].key ||
+    $("text").value.trim()
+  ) {
+    box.innerHTML = "";
+    return;
+  }
+  const on = !!$("syncName")?.checked,
+    nn = newDiskName(r, $("title").value),
+    dn = diskName(r);
+  box.innerHTML =
+    '<label class="check"><input type="checkbox" id="syncName" ' +
+    (on ? "checked" : "") +
+    '>同步修改磁盘文件名</label><div class="small renote" id="renamePreview">' +
+    (on
+      ? "磁盘文件名：" +
+        esc(dn) +
+        " → <b>" +
+        esc(nn.name) +
+        "</b>" +
+        (nn.conflict
+          ? '<br><span class="warn">同一目录已有「' +
+            esc(nn.want) +
+            "」，将自动加序号保存为「" +
+            esc(nn.name) +
+            "」。</span>"
+          : nn.name === dn
+            ? "（未变化）"
+            : "")
+      : "默认只改标题，磁盘文件名保持「" + esc(dn) + "」。") +
+    "</div>";
+  $("syncName").onchange = renameUI;
+}
+function syncKind() {
+  const t = $("text").value.trim();
+  if (get(working)?.fname && !draft.length) return;
+  if ((draft.length && t) || draft.length > 1) $("kind").value = "组合资料";
+  else if (draft.length === 1)
+    $("kind").value = isImg(draft[0].name) ? "图片" : "文件";
+  else if (!["笔记", "聊天"].includes($("kind").value))
+    $("kind").value = "笔记";
+}
+function freshFiles() {
+  return draft.filter((f) => f.ticket);
+}
+function showDetail(id, attach = -1) {
+  const r = get(id);
+  working = r.id;
+  selected = r.id;
+  render();
+  openDialog(
+    "detail",
+    "资料详情",
+    '<div class="line"></div><div class="full">' + detail(r) + "</div>",
+    true,
+  );
+  loadAttachments(r);
+  if (attach >= 0) {
+    const el = document.querySelectorAll(".full details")[attach];
+    if (el) {
+      el.open = true;
+      el.scrollIntoView({ block: "nearest" });
+    }
+  }
+}
+function search() {
+  limit = 60;
+  openDialog(
+    "search",
+    "搜索全部资料",
+    '<input id="q" style="margin-top:14px" placeholder="搜索标题、正文、项目、附件或备注"><div class="results" id="matches"></div>',
+  );
+  $("q").oninput = lookup;
+  lookup();
+  $("q").focus();
+}
+
+async function act(a) {
+  const [cmd, x] = a.split(":"),
+    r = get(x),
+    rest = a.slice(cmd.length + 1);
+  switch (cmd) {
+    case "hit":
+      showDetail(x, Number(a.split(":")[2]));
+      break;
+    case "batch":
+      batch(+x || 0);
+      break;
+    case "candidate": {
+      const v = plan[x],
+        c = +a.split(":")[2] ? v.rec.alt : v.rec;
+      v.to = c.val;
+      $("choose" + x).value = v.to;
+      batchCount();
+      break;
+    }
+    case "skip": {
+      const v = plan[x];
+      v.to = v.before;
+      $("choose" + x).value = v.to;
+      batchCount();
+      break;
+    }
+    case "apply":
+      applyPlan();
+      break;
+    case "useAI":
+      pinned = true;
+      autoFilled = false;
+      $("dest").value = (+x && rec.alt ? rec.alt : rec).val;
+      draftHints();
+      renameUI();
+      break;
+    case "skipAI":
+      pinned = true;
+      autoFilled = false;
+      $("dest").value = basePath;
+      draftHints();
+      renameUI();
+      break;
+    case "mode":
+      multiMode = x;
+      if (x === "combo") $("kind").value = "组合资料";
+      draftHints();
+      break;
+    case "pfpick": {
+      const v = perFile[+x],
+        c = +a.split(":")[2] ? v.rc.alt : v.rc;
+      v.to = c.val;
+      v.pinned = true;
+      draftHints();
+      break;
+    }
+    case "cancel":
+      guard();
+      break;
+    case "stay":
+      continueEdit();
+      break;
+    case "discard":
+      closeDialog();
+      break;
+    case "undo":
+      undoAI();
+      break;
+    case "purge":
+      askPurge(x);
+      break;
+    case "purgeOk":
+      return purge();
+    default:
+      return extra(cmd, x);
+    case "mkdir":
+      mkdir();
+      break;
+    case "makedir":
+      makeDir();
+      break;
+    case "up":
+      go(page, directory(here).parent);
+      break;
+    case "folder":
+      go("p" + directory(+x).p, +x);
+      break;
+    case "locate":
+      go(
+        r.deleted ? "trash" : r.p < 0 ? "inbox" : "p" + r.p,
+        r.deleted ? 0 : r.dir,
+      );
+      break;
+    case "go":
+      go(x);
+      break;
+    case "side":
+      $("demo").classList.toggle("compact");
+      break;
+    case "new":
+      createProject();
+      break;
+    case "projects":
+      openDialog(
+        "projects",
+        "全部项目",
+        '<div style="margin:14px 0;display:flex;flex-direction:column;gap:4px">' +
+          projects
+            .map(
+              (p, n) =>
+                '<button class="outline" style="width:100%;justify-content:flex-start" data-a="go:p' +
+                n +
+                '">' +
+                dot(n) +
+                '<span class="grow tr" style="text-align:left">' +
+                esc(p.n) +
+                "</span><small>" +
+                listed("p" + n).length +
+                " 份</small></button>",
+            )
+            .join("") +
+          '</div><button class="primary" data-a="new">' +
+          i("plus") +
+          "新建项目</button>",
+      );
+      break;
+    case "color":
+      chosenColor = +x;
+      paint();
+      break;
+    case "create": {
+      let n = $("pname").value.trim();
+      if (!n || projects.some((p) => p.n === n)) {
+        msg(n ? "项目名称已存在" : "请输入项目名称");
+        break;
+      }
+      await change("project", { n, k: chosenColor });
+      go("p" + (projects.length - 1));
+      break;
+    }
+    case "kind":
+      go("all");
+      filter = x;
+      render(true);
+      break;
+    case "filter":
+      filter = x;
+      render(true);
+      break;
+    case "grid":
+    case "list":
+      mode = cmd;
+      render();
+      document
+        .querySelector('[data-id="' + selected + '"]')
+        ?.scrollIntoView({ block: "nearest" });
+      break;
+    case "reverse":
+      rev = !rev;
+      render();
+      break;
+    case "detail":
+      showDetail(x);
+      break;
+    case "close":
+      guard();
+      break;
+    case "search":
+      search();
+      break;
+    case "add":
+      capture();
+      break;
+    case "edit":
+      capture(r);
+      break;
+    case "pick":
+      $("upload").click();
+      break;
+    case "remove": {
+      let old = draft.splice(+x, 1)[0];
+      if (old.ticket) call("release", [old.ticket]);
+      if (old.url?.startsWith("blob:")) URL.revokeObjectURL(old.url);
+      if (old.key) msg("保存后可在资料详情中恢复此附件");
+      syncKind();
+      attachments();
+      break;
+    }
+    case "save":
+      save();
+      break;
+    case "fav":
+      await change("fav", { id: r.id });
+      render();
+      if (modal === "search") lookup();
+      if (modal === "detail") showDetail(x);
+      break;
+    case "del":
+    case "restore":
+      return recycle(r, cmd);
+    case "move":
+      working = r.id;
+      openDialog(
+        "move",
+        "移动资料",
+        '<p class="tr" style="margin:12px 0;font-weight:600">' +
+          esc(r.title) +
+          '</p><select id="dest">' +
+          options(r.p, r.dir) +
+          "</select>" +
+          footer("moved", "确认移动"),
+      );
+      break;
+    case "moved":
+      move(get(working), ...destParts());
+      break;
+    case "home":
+      go("home");
+      break;
+  }
+}
+
+document.addEventListener("click", (e) => {
+  if (saving && !e.target.closest("#stop")) return;
+  if (discarding && !e.target.closest("#guard")) return;
+  if (e.target.classList.contains("cover")) {
+    guard();
+    return;
+  }
+  if (
+    innerWidth <= 740 &&
+    !$("demo").classList.contains("compact") &&
+    !e.target.closest("aside,#overlay")
+  ) {
+    $("demo").classList.add("compact");
+    return;
+  }
+  const b = e.target.closest("[data-a]");
+  if (b) act(b.dataset.a);
+});
+$("upload").onchange = (e) => {
+  if (e.target.files.length) {
+    if (modal !== "capture") capture();
+    addFiles(e.target.files);
+  }
+  e.target.value = "";
+};
+document.addEventListener("keydown", (e) => {
+  if (saving) {
+    e.preventDefault();
+    return;
+  }
+  if (e.key === "Escape") {
+    if (modal === "detail" && document.querySelector("details[open]")) {
+      document.querySelector("details[open]").open = false;
+      return;
+    }
+    if (purgeIds) {
+      continueEdit();
+      return;
+    }
+    guard();
+    return;
+  }
+  if (discarding) {
+    if (e.key !== "Enter" && e.key !== "Tab") e.preventDefault();
+    return;
+  }
+  if (modal && e.key === "Tab") {
+    const els = Array.from(
+      document.querySelectorAll(
+        "#overlay button:not(:disabled),#overlay input,#overlay select,#overlay textarea,#overlay summary",
+      ),
+    );
+    if (
+      els.length &&
+      ((e.shiftKey && e.target === els[0]) ||
+        (!e.shiftKey && e.target === els.at(-1)))
+    ) {
+      e.preventDefault();
+      (e.shiftKey ? els.at(-1) : els[0]).focus();
+    }
+  }
+  if (e.isComposing) return;
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !modal) {
+    e.preventDefault();
+    search();
+    return;
+  }
+  if (e.key === "Enter") {
+    if (["mkdir", "new"].includes(modal)) e.preventDefault();
+    if (modal === "mkdir") act("makedir");
+    else if (modal === "new") act("create");
+    else if (modal === "capture" && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      if (freshFiles().length) {
+        $("saveBtn").focus();
+        msg("请核对移动范围后，点击按钮确认");
+      } else save();
+    } else if (modal === "search" && e.target.id === "q")
+      $("matches").querySelector('[data-a^="detail"]')?.click();
+  }
+});
+document.addEventListener("paste", (e) => {
+  const c = e.clipboardData;
+  if (!c || discarding) return;
+  if (saving) return;
+  if (modal === "capture" && c.files.length) {
+    e.preventDefault();
+    addFiles(c.files, true);
+    return;
+  }
+  if (e.target.closest?.("input,textarea,select,[contenteditable]")) return;
+  if (modal === "capture" && c.getData("text/plain")) {
+    e.preventDefault();
+    $("text").value += c.getData("text/plain");
+    $("text").oninput();
+    return;
+  }
+  if (modal) return;
+  const t = c.getData("text/plain");
+  if (t || c.files.length) {
+    e.preventDefault();
+    capture(null, projectId(), c.files.length ? "" : t, c.files, here, 2);
+  } else msg("剪贴板没有可用内容，请先另存文件");
+});
+let dragId = null,
+  hide;
+function clearDrop() {
+  document
+    .querySelectorAll(".drop")
+    .forEach((el) => el.classList.remove("drop"));
+  $("drop").className = "";
+  clearTimeout(hide);
+}
+document.addEventListener("dragstart", (e) => {
+  const card = e.target.closest("[data-id]");
+  if (card && !modal) {
+    dragId = +card.dataset.id;
+    e.dataTransfer.setData("text/plain", get(dragId).title);
+    e.dataTransfer.effectAllowed = "move";
+  } else if (e.target.tagName === "IMG") e.preventDefault();
+});
+document.addEventListener("dragend", () => {
+  dragId = null;
+  clearDrop();
+});
+document.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  if (discarding) return;
+  clearDrop();
+  hide = setTimeout(clearDrop, 350);
+  const target = e.target.closest("[data-p]");
+  if (modal && modal !== "capture") return;
+  if (target && !modal) {
+    target.classList.add("drop");
+    $("drop").textContent =
+      "移至 " + pathName(+target.dataset.p, +target.dataset.dir || 0);
+    $("drop").className = "show route";
+  } else if (!dragId) {
+    $("drop").textContent = modal
+      ? "松开以添加附件"
+      : "松开以收集到「" + pathName(projectId(), here) + "」";
+    $("drop").className = "show";
+  }
+});
+document.addEventListener("drop", (e) => {
+  e.preventDefault();
+  clearDrop();
+  if (discarding || saving) return;
+  const target = e.target.closest("[data-p]"),
+    p = target && !modal ? +target.dataset.p : projectId();
+  if (dragId) {
+    const r = get(dragId);
+    dragId = null;
+    if (target && !r.deleted) move(r, p, Number(target.dataset.dir || 0));
+    return;
+  }
+  const c = e.dataTransfer,
+    fs = c.files,
+    t = fs.length ? "" : c.getData("text/plain");
+  if (modal === "capture") {
+    if (fs.length) addFiles(fs);
+    else if (t) {
+      $("text").value += t;
+      $("text").oninput();
+    }
+    return;
+  }
+  if (!modal && !(fs.length || t)) msg("无法读取内容，请先另存至本地再拖入");
+  if (!modal && (fs.length || t))
+    capture(
+      null,
+      p,
+      t,
+      fs,
+      target ? Number(target.dataset.dir || 0) : here,
+      target && !target.classList.contains("drop-pad") ? 3 : 0,
+    );
+});
+
+let compactWidth = innerWidth <= 740;
+window.addEventListener?.("resize", () => {
+  if (compactWidth !== innerWidth <= 740) {
+    compactWidth = innerWidth <= 740;
+    $("demo").classList.toggle("compact", compactWidth);
+    render();
+  }
+});
+if (innerWidth <= 740) $("demo").classList.add("compact");

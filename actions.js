@@ -1,0 +1,694 @@
+const pc = Number(desktop.win),
+  device = { label: pc ? "Windows" : "Mac" },
+  machine = () => device;
+let projects = [],
+  folders = [],
+  items = [],
+  settings = {},
+  here = 0,
+  saving = false,
+  setup,
+  pick,
+  loading = 0;
+const gb = (n) => (n / 1073741824).toFixed(1) + " GB";
+const btn = (cmd, label, cls = "outline") =>
+  '<button class="' +
+  cls +
+  '" data-a="' +
+  esc(cmd) +
+  '">' +
+  esc(label) +
+  "</button>";
+const unwrap = (r) => {
+  if (r.error) throw Error(r.error);
+  return r.data;
+};
+const call = async (cmd, arg) => unwrap(await desktop.request(cmd, arg));
+window.addEventListener("unhandledrejection", (e) => {
+  msg(e.reason.message);
+  e.preventDefault();
+});
+function sync(db) {
+  settings = db;
+  projects = db.projects;
+  folders = db.folders;
+  items = db.items;
+  device.undo = db.undo;
+  for (const r of items) {
+    r.when = fmtTime(r.created);
+    for (const f of r.files)
+      if (isImg(f.name)) f.url = "asset://" + f.key + "/image";
+  }
+}
+async function change(cmd, arg) {
+  sync(await call(cmd, arg));
+}
+function persist() {
+  if (settings.id)
+    localStorage.setItem(
+      settings.id,
+      JSON.stringify({ page, here, mode, filter, rev, selected }),
+    );
+}
+function ready(s) {
+  if (!s) return;
+  if (!s.db) {
+    setup = s;
+    render();
+    setupDialog();
+    return;
+  }
+  closeDialog();
+  sync(s.db);
+  device.lib = { path: s.root, free: gb(s.free) };
+  const last = JSON.parse(localStorage.getItem(settings.id) || "{}");
+  page = last.page || "home";
+  here = last.here || 0;
+  mode = last.mode || "grid";
+  filter = last.filter || "全部";
+  rev = !!last.rev;
+  selected = last.selected || 0;
+  if ((!names[page] && !projects[projectId()]) || (here && !directory(here))) {
+    page = "home";
+    here = 0;
+  }
+  render(true);
+  if (s.warnings.length)
+    openDialog(
+      "warning",
+      "资料库核对结果",
+      '<p class="detailtext">' +
+        esc(s.warnings.join("\n")) +
+        "</p>" +
+        btn("close", "知道了"),
+    );
+}
+function setupDialog() {
+  const option = (k, info, label) =>
+    '<button class="libopt ' +
+    (!!pick === k ? "sel" : "") +
+    '" data-a="' +
+    (k ? "choose" : "default") +
+    '"><span class="radio"></span><div class="grow"><b>' +
+    label +
+    "</b><small>" +
+    (info
+      ? esc(info.path) + " · 剩余 " + gb(info.free)
+      : "需为可写的本地空文件夹，不会覆盖已有文件") +
+    "</small></div></button>";
+  openDialog(
+    "setup",
+    "创建" + device.label + "本机资料库",
+    '<p class="small intro">请选择本地文件夹。资料和附件都保存在这里，不上传。</p>' +
+      (setup.error
+        ? '<p class="liberr">' +
+          esc(setup.error) +
+          "</p>" +
+          btn("start", "重试")
+        : "") +
+      option(false, setup, "~/拾页资料库（推荐）") +
+      option(true, pick, "选择其他空目录…") +
+      '<div class="row actions">' +
+      btn("open", "打开已有库") +
+      btn("recover", "恢复备份") +
+      '<span class="grow"></span>' +
+      btn("createLib", "创建资料库", "primary") +
+      "</div>",
+  );
+}
+let modelCache;
+function train(id) {
+  if (!id && modelCache?.db === settings) return modelCache.predict;
+  const fail = () => ({
+    level: "none",
+    good: false,
+    unavailable: true,
+    why: "本机分类暂不可用，请手动选择位置或重试",
+  });
+  try {
+    const fn = buildModel(id);
+    const predict = (q) => {
+      try {
+        return fn(q);
+      } catch {
+        return fail();
+      }
+    };
+    if (!id) modelCache = { db: settings, predict };
+    return predict;
+  } catch {
+    return fail;
+  }
+}
+async function applyPlan() {
+  const moves = plan
+    .filter((v) => v.to !== v.before)
+    .map(({ r, to }) => {
+      const [tp, th] = to.split("|").map(Number);
+      return { id: r.id, fp: r.p, fh: r.dir, tp, th, rev: r.moveRev };
+    });
+  if (!moves.length || $("apply").disabled) return;
+  $("apply").disabled = true;
+  try {
+    const review = plan;
+    const { db, count, errors } = await call("organize", moves);
+    sync(db);
+    render();
+    if (plan !== review) {
+      msg("已归档 " + count + " 条，失败 " + errors.length + " 条");
+      return;
+    }
+    const summary =
+      "已归档 " +
+      count +
+      " 条，失败 " +
+      errors.length +
+      " 条，未变更 " +
+      (plan.length - moves.length) +
+      " 条";
+    if (!errors.length) {
+      closeDialog();
+      msg(summary);
+      return;
+    }
+    plan.forEach((v, j) => {
+      const err = errors.find((e) => e.id === v.r.id);
+      if (!err) {
+        v.to = v.before;
+        $("choose" + j)
+          ?.closest(".propose")
+          .remove();
+      } else
+        $("choose" + j)
+          .closest(".propose")
+          .querySelector(".reason").textContent =
+          err.message + "，请重新选择或重试";
+    });
+    $("overlay").querySelector(".batchhead").textContent = summary;
+  } finally {
+    if ($("apply")) batchCount();
+  }
+}
+async function undoAI() {
+  const { db, count, errors } = await call("undo");
+  sync(db);
+  render();
+  msg(
+    "已撤销 " +
+      count +
+      " 条" +
+      (errors.length
+        ? "，跳过 " +
+          errors
+            .map((e) => (get(e.id)?.title || "已删除") + " · " + e.message)
+            .join("、")
+        : ""),
+  );
+}
+async function move(r, p, dir) {
+  await change("move", { id: r.id, p, dir });
+  closeDialog();
+  render();
+  msg("已移至 " + pathName(p, dir));
+}
+async function recycle(r, cmd) {
+  if (cmd === "del") {
+    openDialog(
+      "delete",
+      "移入回收站？",
+      '<p class="detailtext">' +
+        esc(r.title) +
+        " · 1 条资料，含 " +
+        (r.files.length + r.removed.length) +
+        " 个附件，可在回收站恢复。</p>" +
+        footer("trashIt:" + r.id, "移入回收站"),
+    );
+    return;
+  }
+  if ((r.p >= 0 && !projects[r.p]) || (r.dir && !directory(r.dir))) {
+    working = r.id;
+    openDialog(
+      "recover",
+      "原位置不可用，请选择恢复位置",
+      '<select id="dest">' +
+        options(-1) +
+        "</select>" +
+        footer("restoreTo", "恢复"),
+    );
+    return;
+  }
+  await change("restore", { id: r.id, p: r.p, dir: r.dir });
+  closeDialog();
+  render();
+  msg("已恢复至 " + pathName(r.p, r.dir));
+}
+async function purge() {
+  const s = await call("purge", purgeIds);
+  sync(s.db);
+  closeDialog();
+  render();
+  msg(s.warnings.join("、") || "已永久删除");
+}
+async function extra(cmd, x) {
+  switch (cmd) {
+    case "more":
+      limit += 60;
+      lookup();
+      break;
+    case "chooseFiles":
+      $("upload").click();
+      break;
+    case "inboxAdd":
+      capture(null, -1, "", [], 0, 3);
+      break;
+    case "choose":
+      pick = (await call("choose")) || pick;
+      setupDialog();
+      break;
+    case "default":
+      pick = null;
+      setupDialog();
+      break;
+    case "start":
+    case "open":
+    case "recover":
+      ready(await call(cmd));
+      break;
+    case "createLib":
+      ready(await call("create", !!pick));
+      break;
+    case "togglePrefill":
+      await change("prefill");
+      render();
+      break;
+    case "backup": {
+      const s = await call(cmd);
+      if (s) msg(s);
+      break;
+    }
+    case "restoreTo": {
+      const [p, dir] = destParts();
+      await change("restore", { id: working, p, dir });
+      go(p < 0 ? "inbox" : "p" + p, dir);
+      break;
+    }
+    case "trashIt": {
+      await change("del", { id: +x });
+      closeDialog();
+      render();
+      const r = get(x);
+      msg(
+        "已回收 1 条资料，含 " +
+          (r.files.length + r.removed.length) +
+          " 个附件",
+      );
+      $("toast").insertAdjacentHTML("beforeend", btn("restore:" + x, "撤销"));
+      clearTimeout(timer);
+      timer = setTimeout(() => ($("toast").textContent = ""), 10000);
+      break;
+    }
+    case "reveal":
+      if (x === "lib") {
+        await call("revealLib");
+        break;
+      }
+    case "openFile":
+    case "source":
+    case "export":
+      await call(cmd, x);
+      break;
+    case "relink":
+      await call(cmd, x);
+      showDetail(working);
+      break;
+    case "retry":
+      await change(cmd, x);
+      showDetail(working);
+      break;
+    case "reattach":
+      await change(cmd, { id: working, key: x });
+      showDetail(working);
+      break;
+    case "retryAI":
+      draftModel = train(working);
+      draftHints();
+      break;
+  }
+}
+function attachmentList(r) {
+  return (
+    r.files
+      .map(
+        (f, j) =>
+          '<details class="attdetail" ' +
+          (r.files.length === 1 ? "open" : "") +
+          '><summary class="attach">' +
+          i("clip") +
+          '<span class="grow">' +
+          (j + 1) +
+          ". " +
+          esc(f.name) +
+          "</span><small>" +
+          kb(f.size) +
+          "</small>" +
+          i("down") +
+          "</summary>" +
+          (f.original !== f.name
+            ? "<small>原名 " + esc(f.original) + "</small>"
+            : "") +
+          '<div id="file-' +
+          f.key +
+          '">正在核对附件…</div>' +
+          '<div class="row file-actions">' +
+          btn("openFile:" + f.key, "系统打开") +
+          btn("reveal:" + f.key, "在" + fm() + "中显示") +
+          btn("export:" + f.key, "另存为") +
+          "</div>" +
+          (f.pending
+            ? '<div class="movebox">已保存，原件待核对<br>' +
+              esc(f.pending.source) +
+              '<div class="row">' +
+              btn("source:" + f.key, "定位来源") +
+              btn("retry:" + f.key, "核对并重试移除") +
+              "</div></div>"
+            : "") +
+          "</details>",
+      )
+      .join("") +
+    r.removed
+      .map(
+        (f) =>
+          '<p class="attach">已移除 · ' +
+          esc(f.name) +
+          (r.deleted ? "" : btn("reattach:" + f.key, "恢复附件")) +
+          "</p>",
+      )
+      .join("")
+  );
+}
+function loadAttachments(r) {
+  for (const f of r.files) {
+    const el = $("file-" + f.key);
+    const load = async () => {
+      try {
+        const t = await call("preview", f.key);
+        el.innerHTML = isText(f.name)
+          ? textView(f.name, t)
+          : isImg(f.name)
+            ? '<img class="full-image" src="asset://' + f.key + '/image">'
+            : fileCard(f.name, f.size) +
+              '<p class="small">此类文件请用系统默认应用打开。</p>';
+        const img = el.querySelector("img");
+        if (img)
+          img.onerror = () => (el.textContent = "图片无法预览，请用系统打开");
+      } catch (e) {
+        el.innerHTML =
+          '<p class="liberr">附件缺失或不可用 · ' +
+          esc(e.message) +
+          "</p>" +
+          btn("relink:" + f.key, "重新定位");
+      }
+    };
+    const panel = el.closest("details");
+    if (panel.open) load();
+    else panel.addEventListener("toggle", load, { once: true });
+  }
+}
+async function addFiles(fs) {
+  const box = $("files"),
+    arr = Array.from(fs),
+    errors = [];
+  loading++;
+  try {
+    for (const file of arr) {
+      try {
+        const f = unwrap(await desktop.inspect(file)) || {
+          name: file.name || "剪贴板.png",
+          size: file.size,
+          clip: true,
+          bytes: new Uint8Array(await file.arrayBuffer()),
+        };
+        if (box !== $("files")) {
+          if (f.ticket) call("release", [f.ticket]);
+          return;
+        }
+        if (f.owner) {
+          if (
+            !working &&
+            !draft.length &&
+            !$("text").value &&
+            !$("title").value &&
+            !$("note").value &&
+            arr.length === 1
+          ) {
+            closeDialog();
+            showDetail(f.owner);
+            msg("已在资料库中，可直接移动资料");
+            return;
+          }
+          throw Error("已经入库 · " + get(f.owner).title);
+        }
+        if (!f.size && f.clip) throw Error("无法读取临时内容");
+        if (f.source && draft.some((v) => v.source === f.source)) {
+          call("release", [f.ticket]);
+          throw Error("已添加，忽略重复来源");
+        }
+        if (isImg(f.name)) f.url = URL.createObjectURL(file);
+        draft.push(f);
+      } catch (e) {
+        errors.push(file.name + " · " + e.message);
+      }
+    }
+    if (box === $("files")) attachments();
+    if (errors.length) msg(errors.join("、") + "，必要时请先另存至本地");
+  } finally {
+    loading--;
+  }
+}
+function updateMove() {
+  const fs = freshFiles(),
+    n = fs.length,
+    split = isMulti() && multiMode === "split";
+  const target = (f) =>
+    pathName(
+      ...(split
+        ? perFile
+            .find((v) => v.f === f)
+            .to.split("|")
+            .map(Number)
+        : destParts()),
+    );
+  const copies = draft.filter((f) => f.clip).length;
+  $("moveNote").innerHTML =
+    (n
+      ? '<div class="movebox"><b>将移动 ' +
+        n +
+        ' 个原件，原位置不再保留</b><div class="routeLine">' +
+        fs.map((f) => esc(f.source) + " → " + esc(target(f))).join("<br>") +
+        "</div><small>本机资料库 · " +
+        esc(device.lib.path) +
+        "</small></div>"
+      : "") +
+    (copies
+      ? "<small>保存收到的副本 " + copies + " 份，不移除原件</small>"
+      : "");
+  $("saveBtn").textContent =
+    (split ? "分别保存 " + perFile.length + " 条 · " : "") +
+    (n ? "移动 " + n + " 个原件" : working ? "保存修改" : "保存资料");
+}
+desktop.progress((s) => {
+  if ($("progress")) $("progress").textContent = s;
+});
+async function save() {
+  if (saving || loading) return msg("正在处理文件");
+  const text = $("text").value,
+    note = $("note").value,
+    src = $("src").value,
+    title = $("title").value.trim(),
+    kind = $("kind").value;
+  if (!text.trim() && !draft.length) return msg("写点内容或添加文件再保存");
+  const split = isMulti() && multiMode === "split",
+    rename = $("syncName")?.checked
+      ? newDiskName(get(working), title).name
+      : null;
+  const groups = split
+    ? perFile.map((v) => ({ files: [v.f], title: v.f.name, to: v.to }))
+    : [{ files: draft, title, to: $("dest").value }];
+  const inputs = groups.map((g) => {
+    const [p, dir] = g.to.split("|").map(Number);
+    return {
+      id: working,
+      title: g.title,
+      text,
+      note,
+      src,
+      kind,
+      p,
+      dir,
+      rename,
+      files: g.files.map(({ key, ticket, bytes, name }) => ({
+        key,
+        ticket,
+        bytes,
+        name,
+      })),
+    };
+  });
+  const n = freshFiles().length;
+  saving = true;
+  $("overlay").inert = true;
+  $("guard").innerHTML =
+    '<div class="cover"><section class="dialog"><h2>正在保存</h2><p id="progress">核对资料和可用空间…</p><button class="outline" id="stop">取消未提交的操作</button></section></div>';
+  $("stop").onclick = () => desktop.cancel();
+  let response;
+  try {
+    response = await call("save", inputs);
+  } finally {
+    saving = false;
+    $("guard").innerHTML = "";
+    $("overlay").inert = false;
+  }
+  const { db, result, errors } = response;
+  sync(db);
+  const made = result.map((v) => get(v.id)),
+    pending = result.flatMap((v) => v.errors);
+  const summary = made
+    .map((r) => r.title + " → " + pathName(r.p, r.dir))
+    .join("\n");
+  if (errors.length) {
+    const failed = groups.filter(
+      (g, index) => !result.some((v) => v.index === index),
+    );
+    if (split) {
+      draft = failed.flatMap((g) => g.files);
+      if (failed.length === 1) {
+        $("dest").value = failed[0].to;
+        pinned = true;
+        $("title").value = failed[0].title;
+      }
+      attachments();
+    }
+    $("moveNote").insertAdjacentHTML(
+      "afterbegin",
+      '<div class="liberr">已保存 ' +
+        made.length +
+        " 条，待处理 " +
+        failed.length +
+        ' 条。请检查文件或更改位置后重试。<div class="detailtext">' +
+        esc(
+          [
+            summary,
+            ...pending,
+            ...errors.map((v) => groups[v.index].title + " " + v.message),
+          ].join("\n"),
+        ) +
+        "</div></div>",
+    );
+    $("saveBtn").textContent = "重试 · " + $("saveBtn").textContent;
+    render();
+    return;
+  }
+  const first = made[0];
+  selected = first.id;
+  go(first.p < 0 ? "inbox" : "p" + first.p, first.dir);
+  document
+    .querySelector('[data-id="' + selected + '"]')
+    ?.scrollIntoView({ block: "nearest" });
+  if (!n && !split && !pending.length)
+    return msg("已保存至 " + pathName(first.p, first.dir));
+  const left = made
+    .flatMap((r) => r.files)
+    .filter(
+      (f) =>
+        f.pending &&
+        inputs.some(
+          (g) =>
+            g.files.some((v) => v.ticket) &&
+            !g.files.some((v) => v.key === f.key),
+        ),
+    ).length;
+  openDialog(
+    "done",
+    pending.length ? "已保存，请核对原件" : n ? "移动完成" : "分别保存完成",
+    '<div class="movebox">已保存 ' +
+      made.length +
+      " 条 · 已移入 " +
+      Math.max(0, n - left) +
+      " 个原件 · 未移除 " +
+      left +
+      ' 个</div><p class="detailtext">' +
+      esc(pending.join("\n")) +
+      "</p>" +
+      made
+        .map(
+          (r) =>
+            '<div class="row route"><span class="grow">' +
+            esc(r.title) +
+            " → " +
+            esc(pathName(r.p, r.dir)) +
+            "</span>" +
+            btn("detail:" + r.id, "查看资料") +
+            "</div>",
+        )
+        .join("") +
+      '<div class="row actions">' +
+      btn("close", "完成", "primary") +
+      "</div>",
+  );
+}
+function lookup() {
+  const q = $("q").value.trim().toLowerCase();
+  const matches = listed("all").filter((r) =>
+    [
+      r.title,
+      r.text,
+      r.note,
+      r.kind,
+      pathName(r.p, r.dir),
+      ...r.files.flatMap((f) => [f.name, f.original]),
+    ].some((t) => t.toLowerCase().includes(q)),
+  );
+  $("matches").innerHTML = matches.length
+    ? '<div class="list">' +
+      matches
+        .slice(0, limit)
+        .map((r) => {
+          const field = [r.text, r.note].find((t) =>
+              t.toLowerCase().includes(q),
+            ),
+            pos = field?.toLowerCase().indexOf(q);
+          return (
+            row(r) +
+            (q && field
+              ? '<p class="small">' +
+                esc(field.slice(Math.max(0, pos - 18), pos + q.length + 32)) +
+                "</p>"
+              : "") +
+            (q
+              ? r.files
+                  .map((f, j) =>
+                    [f.name, f.original].some((t) =>
+                      t.toLowerCase().includes(q),
+                    )
+                      ? btn(
+                          "hit:" + r.id + ":" + j,
+                          "匹配附件 · " +
+                            f.name +
+                            (f.original !== f.name
+                              ? "（原名 " + f.original + "）"
+                              : ""),
+                          "filematch",
+                        )
+                      : "",
+                  )
+                  .join("")
+              : "")
+          );
+        })
+        .join("") +
+      "</div>" +
+      (matches.length > limit ? btn("more", "更多结果") : "")
+    : '<div class="empty">没有找到相关资料，请调整关键词</div>';
+}
+let limit = 60;
+call("start").then(ready);
