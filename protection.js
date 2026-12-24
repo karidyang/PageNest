@@ -134,6 +134,21 @@ function histories(db) {
     allFiles({ items: rs })
       .map((f) => JSON.stringify(f))
       .sort();
+  // 无论成员是否被编辑，旧版本拆分生成的行都要按同一算法还原。
+  function splitMember(g, i, updated) {
+    const old = g.original,
+      f = old.files[i];
+    return {
+      ...old,
+      id: g.ids[i],
+      title: i ? f.name : old.title,
+      kind: classify([f], old.text, old.kind),
+      files: [f],
+      removed: i ? [] : old.removed,
+      updated,
+      moveRev: i ? 0 : (old.moveRev || 0) + 1,
+    };
+  }
   // 先展开被后续组合遮蔽的记录，否则会把仍可撤销的历史误判成编辑冲突。
   const groups = [
     ...(db.mergeHistory || []),
@@ -153,6 +168,15 @@ function histories(db) {
         digest(keys(members)) === digest(keys(original)),
         "可恢复历史与附件不符",
       );
+      // 集合相同仍可能错位，须与旧版撤销实际检查的逐行归属一致。
+      if (g.ids)
+        members.forEach((row, i) => {
+          ensure(
+            !row.deleted &&
+              digest(splitMember(g, i, members[0].updated)) === g.digests[i],
+            "拆分历史顺序或成员归属不符",
+          );
+        });
       members.forEach((r) => rows.delete(r.id));
       original.forEach((r) => rows.set(r.id, r));
       groups.splice(groups.indexOf(g), 1);
@@ -170,16 +194,7 @@ function histories(db) {
     members.forEach((row, i) => {
       const old = g.original,
         f = old.files[i],
-        expected = {
-          ...old,
-          id: g.ids[i],
-          title: i ? f.name : old.title,
-          kind: classify([f], old.text, old.kind),
-          files: [f],
-          removed: i ? [] : old.removed,
-          updated: unchanged.updated,
-          moveRev: i ? 0 : (old.moveRev || 0) + 1,
-        };
+        expected = splitMember(g, i, unchanged.updated);
       ensure(digest(expected) === g.digests[i], "拆分历史成员摘要与原件不符");
       if (digest(row) === g.digests[i]) return;
       const current = allFiles({ items: [row] });

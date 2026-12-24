@@ -593,6 +593,7 @@ ipcMain.handle("library", async (e, cmd, arg) => {
         ...(await content.query("")),
         snapshot: rec?.snapshot,
         snapshotBytes: rec?.bytes,
+        snapshotUsage: rec?.usage,
         time: rec?.time,
       },
     };

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <poll.h>
 #import <Foundation/Foundation.h>
 
 // 预算在持锁进程里重新读取。两个卷共享容器时池下限已经包含对方的新增占用。
@@ -59,6 +60,132 @@ static int trusted(int fd) {
   return !fstatfs(fd,&vol)&&(!strcmp(vol.f_fstypename,"apfs")||!strcmp(vol.f_fstypename,"hfs"))&&
     !(vol.f_flags&(MNT_IGNORE_OWNERSHIP|MNT_RDONLY))&&(vol.f_flags&MNT_LOCAL);
 }
+// 锁和写入在同一进程。逐条请求只接受本次新建的对象，不复用无法证明来源的同名目录。
+static pid_t caller;
+static const char *parentPath,*profilePath;
+static NSMutableDictionary *created;
+static int alive(void){
+  struct pollfd input={STDIN_FILENO,POLLHUP,0};
+  return getppid()==caller&&caller>1&&poll(&input,1,0)>=0&&!(input.revents&(POLLERR|POLLHUP|POLLNVAL));
+}
+static int samePath(int fd,const char *path){
+  struct stat a,b;
+  int other=open(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW_ANY);
+  if(other<0)return 0;
+  int match=!fstat(fd,&a)&&!fstat(other,&b)&&a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&a.st_uid==getuid();
+  close(other);
+  return match;
+}
+static int roots(int parent,int profile){
+  struct stat s;
+  return alive()&&samePath(profile,profilePath)&&samePath(parent,parentPath)&&!fstat(parent,&s)&&!(s.st_mode&077);
+}
+static NSString *objectId(int fd){
+  struct stat s;
+  if(fd<0||fstat(fd,&s)||s.st_uid!=getuid()||(s.st_mode&077)||
+     (!S_ISDIR(s.st_mode)&&(!S_ISREG(s.st_mode)||s.st_nlink!=1)))return nil;
+  return [NSString stringWithFormat:@"%d:%llu:%lld:%ld",s.st_dev,s.st_ino,(long long)s.st_birthtimespec.tv_sec,s.st_birthtimespec.tv_nsec];
+}
+static int transfer(int from,int to){
+  char buf[131072];
+  ssize_t n;
+  while((n=read(from,buf,sizeof(buf)))>0){
+    for(ssize_t i=0;i<n;){
+      if(!alive())return 0;
+      ssize_t sent=write(to,buf+i,n-i);
+      if(sent<=0)return 0;
+      i+=sent;
+    }
+  }
+  return n==0;
+}
+static int mutate(int parent,int profile,NSString *op,size_t count){
+  @autoreleasepool {
+    NSMutableData *raw=[NSMutableData dataWithLength:count];
+    if(fread(raw.mutableBytes,1,count,stdin)!=count||!roots(parent,profile))return 87;
+    NSDictionary *args=[NSJSONSerialization JSONObjectWithData:raw options:0 error:NULL];
+    NSString *path=args[@"path"];
+    if(!path.length||path.isAbsolutePath||[path.pathComponents containsObject:@".."]||
+       [path.pathComponents containsObject:@"."]||(![path hasPrefix:@".stage-"]&&![path hasPrefix:@"snapshot-"]))return 88;
+    NSString *dir=path.stringByDeletingLastPathComponent;
+    const char *name=path.lastPathComponent.fileSystemRepresentation;
+    int base=dir.length?openat(parent,dir.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW_ANY):dup(parent);
+    if(base<0||(dir.length&&![created[dir] isEqual:objectId(base)]))return 89;
+    int fd=-1;
+    if([op isEqual:@"flush"]||[op isEqual:@"seal"]){
+      fd=openat(base,name,O_RDONLY|O_NOFOLLOW_ANY);
+      struct stat s;
+      if(![created[path] isEqual:objectId(fd)]||fstat(fd,&s)||s.st_ino!=[args[@"ino"] longLongValue]||!alive())return 90;
+      if([op isEqual:@"seal"]&&fchflags(fd,s.st_flags|UF_IMMUTABLE))return 91;
+      if(fsync(fd)||fsync(base))return 92;
+    }else{
+      if(created[path]||!alive())return 93;
+      if([op isEqual:@"mkdir"]){
+        if(mkdirat(base,name,0700))return 94;
+        fd=openat(base,name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW_ANY);
+      }else if([op isEqual:@"manifest"]){
+        NSData *bytes=[args[@"data"] dataUsingEncoding:NSUTF8StringEncoding];
+        fd=openat(base,name,O_EXCL|O_WRONLY|O_CREAT|O_NOFOLLOW,0600);
+        if(fd<0||!bytes||write(fd,bytes.bytes,bytes.length)!=(ssize_t)bytes.length||!alive()||fsync(fd))return 95;
+      }else{
+        // 源文件由同一只读句柄执行克隆或复制，外部替换不能将写入重定向到已有文件。
+        int source=open([args[@"from"] fileSystemRepresentation],O_RDONLY|O_NOFOLLOW_ANY);
+        struct stat st;
+        if(source<0||fstat(source,&st)||!S_ISREG(st.st_mode)||st.st_nlink!=1||
+           !(st.st_flags&UF_IMMUTABLE)||st.st_uid!=getuid()||
+           st.st_ino!=[args[@"ino"] longLongValue]||!alive())return 96;
+        if([op isEqual:@"clone"]){
+          if(fclonefileat(source,base,name,0)){
+            int err=errno;
+            if(err!=EXDEV&&err!=ENOTSUP&&err!=EOPNOTSUPP)return 97;
+            close(source);close(base);printf("unsupported %d\n",err);fflush(stdout);return 0;
+          }
+          fd=openat(base,name,O_RDONLY|O_NOFOLLOW_ANY);
+          if(!alive()||!objectId(fd))return 98;
+        }else if([op isEqual:@"copy"]){
+          fd=openat(base,name,O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW,0600);
+          if(fd<0||!transfer(source,fd))return 99;
+        }else return 100;
+        close(source);
+      }
+      NSString *key=objectId(fd);
+      if(!key||!alive())return 101;
+      created[path]=key;
+    }
+    if(close(fd)||close(base))return 102;
+    reply("done");
+    return 0;
+  }
+}
+// 名称用于校验，改名源则按固定卷号和对象号解析。拒绝不支持该解析方式的卷，绝不回退按名称发布。
+static int publishTree(int parent,int profile,const char *from,const char *to,
+                       unsigned long long wrapper,unsigned long long root,
+                       unsigned long long t,unsigned long long l,unsigned long long tp,unsigned long long lp){
+  int stage=openat(parent,from,O_DIRECTORY|O_NOFOLLOW_ANY|O_RDONLY);
+  int library=openat(stage,"library",O_DIRECTORY|O_NOFOLLOW_ANY|O_RDONLY);
+  struct stat s,inner,current;
+  NSString *path=[NSString stringWithUTF8String:from];
+  if(![created[path] isEqual:objectId(stage)]||
+     ![created[[path stringByAppendingPathComponent:@"library"]] isEqual:objectId(library)]||
+     fstat(stage,&s)||s.st_ino!=wrapper||!(s.st_flags&UF_IMMUTABLE)||
+     fstat(library,&inner)||inner.st_ino!=root||!(inner.st_flags&UF_IMMUTABLE))return 73;
+  char object[128];
+  snprintf(object,sizeof(object),"/.vol/%u/%llu",(unsigned)s.st_dev,s.st_ino);
+  if(!budget(profile,l,lp)||!budget(parent,t,tp)){reply("insufficient");return 85;}
+  // 较慢的容量探测期间暂存外层也不可改名。撤保护后只用已核验的对象号和目标目录句柄。
+  if(!roots(parent,profile)||fstatat(parent,from,&current,AT_SYMLINK_NOFOLLOW)||
+     current.st_dev!=s.st_dev||current.st_ino!=wrapper||!(current.st_flags&UF_IMMUTABLE)||
+     current.st_ctimespec.tv_sec!=s.st_ctimespec.tv_sec||current.st_ctimespec.tv_nsec!=s.st_ctimespec.tv_nsec||
+     fstatat(stage,"library",&current,AT_SYMLINK_NOFOLLOW)||current.st_ino!=root||current.st_dev!=inner.st_dev||
+     !(current.st_flags&UF_IMMUTABLE)||!samePath(stage,object))return 103;
+  if(fchflags(stage,s.st_flags&~UF_IMMUTABLE)||!roots(parent,profile)||
+     fstatat(parent,from,&current,AT_SYMLINK_NOFOLLOW)||current.st_ino!=wrapper||current.st_dev!=s.st_dev||
+     renameatx_np(AT_FDCWD,object,parent,to,RENAME_EXCL|RENAME_NOFOLLOW_ANY)||
+     fsync(parent)||close(library)||close(stage))return 74;
+  reply("published");
+  return 0;
+}
+
 // 日志先写独占临时件再发布。即使持锁方被杀，也不会留下半份正式凭据。
 static int save(int profile,const char *file,size_t size) {
   char tmp[96],buf[65536];
@@ -71,15 +198,16 @@ static int save(int profile,const char *file,size_t size) {
   if(fd<0)return 79;
   while(size){
     size_t len=size>sizeof(buf)?sizeof(buf):size;
-    if(fread(buf,1,len,stdin)!=len||write(fd,buf,len)!=(ssize_t)len)return 80;
+    if(fread(buf,1,len,stdin)!=len||!alive()||write(fd,buf,len)!=(ssize_t)len)return 80;
     size-=len;
   }
-  if(fsync(fd)||close(fd)||renameatx_np(profile,tmp,profile,file,registry?0:RENAME_EXCL)||fsync(profile))return 81;
+  if(!alive()||fsync(fd)||close(fd)||!alive()||renameatx_np(profile,tmp,profile,file,registry?0:RENAME_EXCL)||fsync(profile))return 81;
   return 0;
 }
 static int locked(int parent,int profile) {
   if(!trusted(parent)||!trusted(profile))return 71;
   if(flock(profile,LOCK_EX|LOCK_NB)||flock(parent,LOCK_EX|LOCK_NB))return 72;
+  created=[NSMutableDictionary new];
   reply("locked");
   char line[PATH_MAX+200],id[37],from[64],to[64],file[80];
   while(fgets(line,sizeof(line),stdin)){
@@ -89,20 +217,21 @@ static int locked(int parent,int profile) {
     int pos=0;
     if(!strchr(line,'\n'))return 64;
     line[strcspn(line,"\n")]=0;
-    if(sscanf(line,"save %79s %zu",file,&size)==2){
+    if(!roots(parent,profile))return 86;
+    char op[18];
+    if(sscanf(line,"%17s %zu",op,&size)==2&&
+       (!strcmp(op,"mkdir")||!strcmp(op,"copy")||!strcmp(op,"clone")||!strcmp(op,"flush")||!strcmp(op,"manifest")||!strcmp(op,"seal"))){
+      int result=mutate(parent,profile,[NSString stringWithUTF8String:op],size);
+      if(result)return result;
+    }else if(sscanf(line,"save %79s %zu",file,&size)==2){
       int result=save(profile,file,size);
       if(result)return result;
       reply("saved");
     }else if(sscanf(line,"publish %36[0-9a-f-] %llu %llu %llu %llu %llu %llu",id,&wrapper,&root,&t,&l,&tp,&lp)==7&&strlen(id)==36){
       snprintf(from,sizeof(from),".stage-%s",id);
       snprintf(to,sizeof(to),"Shiye-%s",id);
-      int stage=openat(parent,from,O_DIRECTORY|O_NOFOLLOW|O_RDONLY);
-      if(stage<0||fstat(stage,&s)||s.st_ino!=wrapper||
-         fstatat(stage,"library",&s,AT_SYMLINK_NOFOLLOW)||s.st_ino!=root||
-         !(s.st_flags&UF_IMMUTABLE))return 73;
-      if(!budget(profile,l,lp)||!budget(parent,t,tp)){reply("insufficient");return 85;}
-      if(renameatx_np(parent,from,parent,to,RENAME_EXCL)||fsync(parent)||close(stage))return 74;
-      reply("published");
+      int result=publishTree(parent,profile,from,to,wrapper,root,t,l,tp,lp);
+      if(result)return result;
     }else if(sscanf(line,"release %36[0-9a-f-] %llu %n",id,&root,&pos)==2&&pos&&strlen(id)==36){
       // 只解封本事务目标下的指定对象。进程死亡就不可能继续执行后续指令。
       char path[PATH_MAX];const char *name=line+pos;
@@ -125,9 +254,9 @@ static int locked(int parent,int profile) {
 }
 int main(int n,char **v) {
   if(n<4)return 64;
-  if(!strcmp(v[1],"clone"))return clonefile(v[2],v[3],CLONE_NOFOLLOW)?errno:0;
+  caller=getppid();parentPath=v[2];profilePath=n==6?v[4]:NULL;
   if(!strcmp(v[1],"hold")&&n==6)
-    return locked(checked(v[2],v[3],1),checked(v[4],v[5],1));
+    @autoreleasepool{return locked(checked(v[2],v[3],1),checked(v[4],v[5],1));}
   if(n!=4)return 64;
   int fd=checked(v[2],v[3],0);
   struct stat s;
@@ -137,7 +266,5 @@ int main(int n,char **v) {
     return 0;
   }
   if(!strcmp(v[1],"check"))return (s.st_flags&UF_IMMUTABLE)?0:76;
-  if(strcmp(v[1],"seal"))return 64;
-  if(fchflags(fd,s.st_flags|UF_IMMUTABLE)||fsync(fd))return 77;
-  return 0;
+  return 64;
 }

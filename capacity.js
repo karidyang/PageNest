@@ -98,7 +98,7 @@ async function capacity(target, profile, db, count = 2, settled = {}) {
   const paid = { target: 0, logs: 0 },
     seen = new Set();
   // 仅扣本次已经刷盘且仍在的元数据分配量，克隆可能分离的块仍全额保留。
-  async function account(side, file) {
+  async function account(side, file, baseline = 0) {
     const stat = await fs.lstat(file, { bigint: true }),
       key = [stat.dev, stat.ino].join(":");
     ensure(
@@ -109,10 +109,12 @@ async function capacity(target, profile, db, count = 2, settled = {}) {
     seen.add(key);
     const used = Number(stat.blocks) * 512;
     ensure(Number.isSafeInteger(used) && used >= 0, "无法核对已分配元数据");
-    paid[side] += used;
+    ensure(Number.isSafeInteger(baseline) && baseline >= 0, "原有分配量异常");
+    paid[side] += Math.max(0, used - baseline);
   }
   for (const side of ["target", "logs"])
-    for (const file of settled[side] || []) await account(side, file);
+    for (const file of settled[side] || [])
+      await account(side, file.file || file, file.baseline);
   function check(vol, logs, copied) {
     ensure(
       Number.isSafeInteger(copied) && copied >= 0 && copied <= count * a.F,

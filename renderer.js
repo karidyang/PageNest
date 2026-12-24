@@ -1715,12 +1715,23 @@ function render(reset = false) {
             r.size + " 字节",
             r.snapshot &&
               "升级快照 " +
-                r.time +
+                (r.time || "时间未知") +
                 " " +
                 r.snapshot +
-                " · 附件分配 " +
-                r.snapshotBytes +
-                " 字节" +
+                " · " +
+                ([
+                  r.snapshotBytes,
+                  r.snapshotUsage?.logical,
+                  r.snapshotUsage?.total,
+                ].every((n) => Number.isSafeInteger(n) && n >= 0)
+                  ? "附件分配 " +
+                    r.snapshotBytes +
+                    " 字节 · 附件逻辑 " +
+                    r.snapshotUsage.logical +
+                    " 字节 · 快照总分配 " +
+                    r.snapshotUsage.total +
+                    " 字节（含清单和目录，不含外部日志。克隆块可能共享，分配量不代表可回收空间）"
+                  : "占用未知") +
                 "。降级前请另存新增及变更资料，使用独立旧版配置恢复至空目录。",
           ]
             .filter(Boolean)
