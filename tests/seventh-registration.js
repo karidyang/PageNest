@@ -26,6 +26,17 @@ async function test(mode) {
     C = await Library.create(join(root, "C")),
     old = await Old.create(join(root, "old")),
     backup = join(root, "backup");
+  for (const lib of [A, C])
+    await lib.save({
+      title: "测试",
+      text: "合成资料",
+      note: "",
+      src: "",
+      p: -1,
+      dir: 0,
+      files: [],
+      transfer: "copy",
+    });
   await old.backup(backup);
   const { source, witness } = await offline(old.root, backup);
   if (mode !== "new") await bind(p, A);
@@ -122,6 +133,10 @@ async function test(mode) {
       assert.deepEqual(
         paths.map((x) => fs.realpathSync(x)),
         [root, p, exe],
+      );
+      assert.equal(
+        (await w.evaluate(() => window.desktop.request("start"))).data.root,
+        (mode === "replace" ? A : C).root,
       );
       const r = await w.evaluate(() => window.desktop.request("open"));
       assert.match(r.error, /登记变化/);
