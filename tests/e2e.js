@@ -179,6 +179,14 @@ const fs = require("node:fs/promises"),
     await w.locator(".form-done [data-a^=detail]").click();
     await w.waitForSelector("pre");
     await click("edit:3");
+    await fill("title", "放弃改名");
+    await w.check("#syncName");
+    await esc();
+    await click("discard");
+    await click("detail:3");
+    await w.waitForSelector("pre");
+    assert.ok((await w.locator(".full").innerText()).includes("乙.txt"));
+    await click("edit:3");
     await fill("title", "重命名");
     await w.check("#syncName");
     await click("save");

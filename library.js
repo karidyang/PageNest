@@ -222,7 +222,20 @@ async function read(root, name = "library.json") {
   validate(db);
   return db;
 }
+// 避免把其他库的清单、备份或附件作为可移除的外部原件。
+async function outsideLibraries(dir) {
+  for (let d = dir; ; d = dirname(d)) {
+    if (
+      ((await exists(join(d, "library.json"))) ||
+        (await exists(join(d, "backup.json")))) &&
+      (await exists(join(d, "files")))
+    )
+      throw Error("位置属于已有资料库或备份，请先另存到库外");
+    if (dirname(d) === d) break;
+  }
+}
 async function empty(root) {
+  await outsideLibraries(await fs.realpath(dirname(root)));
   if (!(await exists(root))) await fs.mkdir(root, { mode: 0o700 });
   await local(root);
   ensure(
@@ -267,10 +280,14 @@ class Library {
     await atomic(join(root, "library.json"), envelope(db));
     return new Library(root, db, secret);
   }
-  static async open(root, secret) {
+  static async open(root, secret, expectedId) {
     root = await fs.realpath(root);
     await local(root);
     const lib = new Library(root, await read(root), secret);
+    ensure(
+      !expectedId || lib.db.id === expectedId,
+      "资料库已被替换，请重新核对",
+    );
     ensure(
       (await fs.lstat(join(root, "files"))).isDirectory(),
       "附件目录不可用，请检查磁盘连接",
@@ -320,7 +337,9 @@ class Library {
     const id = await identity(p),
       real = await fs.realpath(p);
     const pending = this.db.items.find((r) =>
-      r.files.some((f) => f.pending?.source === real && f.pending.id === id),
+      [...r.files, ...r.removed].some(
+        (f) => f.pending?.source === real && f.pending.id === id,
+      ),
     );
     if (pending) return { owner: pending.id };
     const rel = path.relative(this.root, real);
@@ -334,14 +353,7 @@ class Library {
       return { owner: owner.id };
     }
     await local(p);
-    for (let d = dirname(real); ; d = dirname(d)) {
-      if (
-        basename(d) === "files" &&
-        (await exists(join(dirname(d), "library.json")))
-      )
-        throw Error("文件属于其他资料库，请先另存副本");
-      if (dirname(d) === d) break;
-    }
+    await outsideLibraries(dirname(real));
     ensure((await fs.stat(real)).mode & 0o222, "文件只读，请先另存到可写位置");
     await fs.access(real, constants.R_OK | constants.W_OK);
     await fs.access(dirname(real), constants.W_OK);
@@ -368,6 +380,7 @@ class Library {
     await this.check();
     await this.verify(f);
     await local(source);
+    await outsideLibraries(dirname(source));
     ensure(
       (await identity(source)) === id && (await stream(source)) === f.hash,
       "原件已变化，保留原件",
@@ -394,7 +407,10 @@ class Library {
         continue;
       }
       if (f.pending) {
-        if (this.sign(f) === f.signature && !(await exists(f.pending.source))) {
+        if (
+          this.sign(f) === f.signature &&
+          !(await exists(f.pending.source).catch(() => true))
+        ) {
           await this.commit((db) => {
             const a = allFiles(db).find((a) => a.key === f.key);
             delete a.pending;
@@ -405,8 +421,10 @@ class Library {
       }
     }
     if (this.db.stage) {
-      this.warnings.push("上次导入未提交，原件未移动。请重新选择文件。");
-      await this.clearStage();
+      this.warnings.push(
+        "上次导入未提交，未执行源端清理。请核对后重新选择文件。",
+      );
+      await this.clearStage(true);
     }
     if (this.db.garbage)
       await this.sweep().catch(() =>
@@ -431,12 +449,28 @@ class Library {
     }
     await this.commit((db) => delete db.garbage);
   }
-  async clearStage() {
+  async clearStage(afterCrash = false) {
     await this.check();
     for (const f of this.db.stage || []) {
       try {
         const p = await this.file(f);
-        await fs.unlink(p);
+        if (await exists(p)) {
+          // 进程外中断时来源可能已被移走，不能删除可能是唯一副本的暂存内容。
+          const uncertain =
+            afterCrash &&
+            (!f.pending ||
+              f.signature !== this.sign(f) ||
+              (await identity(f.pending.source).catch(() => null)) !==
+                f.pending.id);
+          if (uncertain) {
+            const dir = await fs.mkdtemp(join(this.root, "待核对-"));
+            await fs.rename(p, join(dir, f.name));
+            await syncDir(dir);
+            this.warnings.push(
+              f.name + " 的暂存内容可能不完整，已保留在 " + dir,
+            );
+          } else await fs.unlink(p);
+        }
         await fs.rmdir(dirname(p)).catch(() => {});
       } catch (e) {
         if (e.code !== "ENOENT") throw e;
@@ -530,7 +564,14 @@ class Library {
     // 暂存目录以独立标识隔离重名文件，只有整条记录落盘才允许清理来源。
     if (fresh.length)
       await this.commit((db) => {
-        db.stage = fresh.map(({ a }) => ({ key: a.key, name: a.name }));
+        db.stage = fresh.map(({ a, f }) => {
+          const stage = { key: a.key, name: a.name };
+          if (f.source && !f.copy) {
+            stage.pending = { source: f.source, id: f.identity };
+            stage.signature = this.sign(stage);
+          }
+          return stage;
+        });
       });
     try {
       for (const { a, f } of fresh) {
@@ -572,7 +613,20 @@ class Library {
           throw Error(a.name + " · " + e.message);
         }
       }
-      if (fresh.length) await syncDir(join(this.root, "files"));
+      // 后续大文件复制期间先写入的目标仍可能被改动，提交前重新核对整组。
+      if (fresh.length) {
+        await syncDir(join(this.root, "files"));
+        for (const { a, f } of fresh) {
+          if (fresh.length > 1) await this.verify(a);
+          if (a.pending)
+            ensure(
+              (await identity(f.source)) === f.identity,
+              a.name + " 原件已变化，请重新添加",
+            );
+          if (f.copy) ensure(a.hash === f.copy.hash, a.name + " 原附件已变化");
+          progress(a.name, a.size, a.size);
+        }
+      }
       await this.commit((db) => {
         delete db.stage;
         if (id) db.items[db.items.findIndex((a) => a.id === id)] = r;
@@ -606,7 +660,27 @@ class Library {
     for (const m of moves) {
       try {
         await this.commit((db) => {
-          const r = record(db, m.id);
+          const r = db.items.find((v) => v.id === m.id);
+          // 每次撤销与记录删除同一事务落盘，磁盘错误时保留该项以供重试。
+          if (undo) {
+            ensure(
+              db.undo?.moves.some((v) => v.id === m.id && v.rev === m.rev),
+              "撤销记录已失效",
+            );
+            db.undo.moves = db.undo.moves.filter((v) => v.id !== m.id);
+            db.undo.count = db.undo.moves.length;
+            if (!db.undo.count) db.undo = null;
+            if (
+              !r ||
+              r.deleted ||
+              r.moveRev !== m.rev ||
+              r.p !== m.fp ||
+              r.dir !== m.fh ||
+              !validDest(db, m.tp, m.th)
+            )
+              return null;
+          }
+          ensure(r, "资料不存在");
           ensure(
             !r.deleted && r.moveRev === m.rev && r.p === m.fp && r.dir === m.fh,
             "资料已移动或回收",
@@ -633,14 +707,21 @@ class Library {
               count: list.length,
               moves: list,
             };
-          } else db.undo.moves = db.undo.moves.filter((v) => v.id !== m.id);
+          }
           return inverse;
-        }).then((v) => successes.push(v));
+        }).then((v) =>
+          v
+            ? successes.push(v)
+            : errors.push({
+                id: m.id,
+                message: "资料已移动、回收或原位置不可用",
+              }),
+        );
       } catch (e) {
         errors.push({ id: m.id, message: e.message });
       }
     }
-    if (undo) await this.commit((db) => (db.undo = null));
+
     return { count: successes.length, errors };
   }
   async backup(target, restore = false) {
@@ -654,25 +735,44 @@ class Library {
     const db = structuredClone(this.db);
     delete db.stage;
     delete db.garbage;
-    await fs.mkdir(join(root, "files"));
+    const manifest = join(root, restore ? "library.json" : "backup.json");
     const copy = new Library(root, db);
-    for (const f of allFiles(db)) {
-      delete f.pending;
-      delete f.signature;
-      const dest = await copy.file(f, true);
+    const paths = [];
+    await fs.mkdir(join(root, "files"));
+    try {
+      for (const f of allFiles(db)) {
+        delete f.pending;
+        delete f.signature;
+        const dest = await copy.file(f, true);
+        paths.push(dest);
+        ensure(
+          (await stream(await this.file(f), dest)) === f.hash,
+          f.name + " 校验失败",
+        );
+        await copy.verify(f);
+        await syncDir(dirname(dest));
+      }
+      await syncDir(join(root, "files"));
+      if (restore) db.id = uuid();
+      if (!restore) await this.check();
+      ensure(!(await exists(manifest)), "目标已有清单，拒绝覆盖");
+      await atomic(manifest, envelope(db));
+      const saved = await read(root, basename(manifest));
       ensure(
-        (await stream(await this.file(f), dest)) === f.hash,
-        f.name + " 校验失败",
+        saved.id === db.id && saved.items.length === db.items.length,
+        "备份记录数量不一致",
       );
-      await copy.verify(f);
-      await syncDir(dirname(dest));
+    } catch (error) {
+      // 仅回收本次创建的副本；清单可能已成功发布，此时不能删掉已登记的文件。
+      if (!(await exists(manifest))) {
+        for (const dest of paths) {
+          await fs.unlink(dest).catch(() => {});
+          await fs.rmdir(dirname(dest)).catch(() => {});
+        }
+        await fs.rmdir(join(root, "files")).catch(() => {});
+      }
+      throw error;
     }
-    await syncDir(join(root, "files"));
-    if (restore) db.id = uuid();
-    await atomic(
-      join(root, restore ? "library.json" : "backup.json"),
-      envelope(db),
-    );
     return db.items.length;
   }
   static async restore(source, target) {

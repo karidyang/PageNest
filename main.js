@@ -14,6 +14,7 @@ const fs = require("node:fs/promises"),
   { randomUUID } = require("node:crypto");
 const {
   Library,
+  read,
   free,
   atomic,
   ensure,
@@ -65,8 +66,18 @@ async function confirm(message, detail) {
   );
 }
 async function activate(next) {
-  profile = { root: next.root, id: next.db.id, secret: next.secret };
-  await atomic(config, profile);
+  // 每个库分别保留来源校验密钥，切换库不会让之前的待清理项失去重试能力。
+  const keys = { ...profile?.keys };
+  if (profile?.id && profile.secret) keys[profile.id] = profile.secret;
+  keys[next.db.id] = next.secret;
+  const updated = {
+    root: next.root,
+    id: next.db.id,
+    secret: next.secret,
+    keys,
+  };
+  await atomic(config, updated);
+  profile = updated;
   tickets.clear();
   lib = next;
 }
@@ -90,7 +101,11 @@ async function dispatch(cmd, a) {
       try {
         if (await exists(config)) {
           profile = JSON.parse(await fs.readFile(config, "utf8"));
-          const next = await Library.open(profile.root, profile.secret);
+          const next = await Library.open(
+            profile.root,
+            profile.secret,
+            profile.id,
+          );
           ensure(next.db.id === profile.id, "资料库已被替换，请重新核对");
           lib = next;
           return await state();
@@ -105,7 +120,9 @@ async function dispatch(cmd, a) {
       };
     }
     case "choose": {
-      chosen = await select("选择可写的本地空目录");
+      const choice = await select("选择可写的本地空目录");
+      if (!choice) return null;
+      chosen = choice;
       return chosen ? { path: chosen, free: await free(chosen) } : null;
     }
     case "create":
@@ -115,7 +132,9 @@ async function dispatch(cmd, a) {
       const root = await select("打开已有的拾页资料库");
       if (!root) return null;
       if (lib && !(await confirm("切换资料库？", root))) return null;
-      await activate(await Library.open(root, profile?.secret));
+      const { id } = await read(root);
+      const key = id === profile?.id ? profile.secret : profile?.keys?.[id];
+      await activate(await Library.open(root, key, id));
       return state();
     }
     case "recover": {
@@ -123,6 +142,11 @@ async function dispatch(cmd, a) {
       if (!source) return null;
       const dir = await select("选择独立的空目录用于恢复");
       if (!dir) return null;
+      const dest = await fs.realpath(dir);
+      ensure(
+        !lib || !(dest === lib.root || dest.startsWith(lib.root + sep)),
+        "请选择原库之外的独立空目录",
+      );
       const next = await Library.restore(source, dir);
       if (
         !(await confirm(
@@ -318,7 +342,14 @@ async function dispatch(cmd, a) {
             "同级名称已存在",
           );
           if (project) db.projects.push({ n, k });
-          else db.folders.push({ id: db.folders.length + 1, n, p, parent });
+          else {
+            db.folderSeq =
+              Math.max(
+                db.folderSeq || 0,
+                db.folders.reduce((n, f) => Math.max(n, f.id), 0),
+              ) + 1;
+            db.folders.push({ id: db.folderSeq, n, p, parent });
+          }
           return;
         }
         if (cmd === "prefill") {

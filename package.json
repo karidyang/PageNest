@@ -9,7 +9,9 @@
     "build": "node build.js",
     "win": "node build.js win32",
     "large": "node tests/large.js",
-    "perf": "node tests/performance.js"
+    "perf": "node tests/performance.js",
+    "review": "node tests/review.js",
+    "reference": "node tests/reference.js"
   },
   "keywords": [],
   "author": "",

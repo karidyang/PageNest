@@ -410,7 +410,7 @@ function batch(one = 0) {
         '</b><span class="status ' +
         cls +
         '">' +
-        label +
+        (rec.unavailable ? "暂不可用" : label) +
         "</span></div>" +
         '<div class="small reason">' +
         esc(pathName(r.p, r.dir) + " · " + rec.why) +
@@ -487,6 +487,16 @@ function batchCount() {
 const pad = (n) => String(n).padStart(2, "0");
 function fmtTime(t) {
   const d = new Date(t);
+  const now = new Date(),
+    yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  const day =
+    d.toDateString() === now.toDateString()
+      ? "今天"
+      : d.toDateString() === yesterday.toDateString()
+        ? "昨天"
+        : "";
+  if (day) return day + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
   return (
     (d.getFullYear() === new Date().getFullYear()
       ? ""
@@ -519,7 +529,7 @@ function formState() {
     ["title", "text", "kind", "note", "src", "dest"]
       .map((id) => $(id).value)
       .concat(
-        draft.map((f) => [f.name, f.size]),
+        draft.map((f) => [f.key || f.ticket, f.name, f.size]),
         [multiMode, ...perFile.map((v) => v.to), !!$("syncName")?.checked],
       ),
   );
@@ -684,6 +694,12 @@ function multiBox() {
               ? '<span class="prefill">' + i("spark") + "AI 预填</span>"
               : "") +
             "</div>" +
+            '<div class="small">' +
+            esc(v.rc.why) +
+            "</div>" +
+            (v.rc.val && v.rc.val !== v.to && v.rc.level !== "close"
+              ? btn("pfpick:" + j + ":0", pathName(v.rc.p, v.rc.h), "chip")
+              : "") +
             (v.rc.level === "close"
               ? '<div class="row cands">' +
                 [v.rc, v.rc.alt]
@@ -720,7 +736,7 @@ function multiBox() {
     });
 }
 function guard() {
-  if (saving) return;
+  if (saving || ($("apply") && $("overlay").inert)) return;
   if (purgeIds) {
     continueEdit();
     return;
@@ -1234,7 +1250,9 @@ function legend(rs) {
 function projectCard(p, n) {
   const rs = listed("p" + n),
     dirs = folders.filter((f) => f.p === n).length,
-    latest = rs[0]?.when || "暂无更新";
+    latest = rs.length
+      ? fmtTime(rs.reduce((max, r) => Math.max(max, r.updated), 0))
+      : "暂无更新";
   return (
     '<button data-a="go:p' +
     n +
@@ -1440,6 +1458,7 @@ function trashBar() {
   );
 }
 function lockForConfirm(html, focus = "stay") {
+  $("toast").textContent = "";
   discarding = true;
   $("guard").innerHTML = '<div class="cover">' + html + "</div>";
   $("overlay").inert = true;
@@ -1668,6 +1687,7 @@ function go(v, h = 0) {
 }
 function openDialog(kind, title, html, wide = false) {
   modal = kind;
+  $("toast").textContent = "";
   $("body").parentNode && ($("body").parentNode.inert = true);
   $("side").inert = true;
   $("head").inert = true;
@@ -1957,7 +1977,13 @@ function showDetail(id, attach = -1) {
   const r = get(id);
   working = r.id;
   selected = r.id;
-  render();
+  // 重建整页会丢掉窄窗列表的滚动锚点，详情只切换选中标记。
+  const body = $("body");
+  for (const e of body.querySelectorAll(".entry.selected,.tile.chosen"))
+    e.classList.remove("selected", "chosen");
+  const current = body.querySelector('[data-id="' + r.id + '"]');
+  current?.classList.add(mode === "grid" ? "chosen" : "selected");
+  persist();
   openDialog(
     "detail",
     "资料详情",
@@ -2238,12 +2264,12 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (e.key === "Escape") {
-    if (modal === "detail" && document.querySelector("details[open]")) {
-      document.querySelector("details[open]").open = false;
-      return;
-    }
     if (purgeIds) {
       continueEdit();
+      return;
+    }
+    if (modal === "detail" && document.querySelector("details[open]")) {
+      document.querySelector("details[open]").open = false;
       return;
     }
     guard();
@@ -2275,6 +2301,8 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (e.key === "Enter") {
+    if (["mkdir", "new"].includes(modal) && e.target.tagName === "BUTTON")
+      return;
     if (["mkdir", "new"].includes(modal)) e.preventDefault();
     if (modal === "mkdir") act("makedir");
     else if (modal === "new") act("create");
@@ -2282,16 +2310,20 @@ document.addEventListener("keydown", (e) => {
       e.preventDefault();
       if (freshFiles().length) {
         $("saveBtn").focus();
-        msg("请核对移动范围后，点击按钮确认");
+        document.querySelector(".form-capture .actions small").textContent =
+          "请核对后按回车确认";
       } else save();
-    } else if (modal === "search" && e.target.id === "q")
+    } else if (modal === "search" && e.target.id === "q") {
+      // 打开详情时焦点会落到关闭键，不能让同一次回车再次触发按钮。
+      e.preventDefault();
       $("matches").querySelector('[data-a^="detail"]')?.click();
+    }
   }
 });
 document.addEventListener("paste", (e) => {
   const c = e.clipboardData;
   if (!c || discarding) return;
-  if (saving) return;
+  if (saving || ($("apply") && $("overlay").inert)) return;
   if (modal === "capture" && c.files.length) {
     e.preventDefault();
     addFiles(c.files, true);
@@ -2391,7 +2423,6 @@ window.addEventListener?.("resize", () => {
   if (compactWidth !== innerWidth <= 740) {
     compactWidth = innerWidth <= 740;
     $("demo").classList.toggle("compact", compactWidth);
-    render();
   }
 });
 if (innerWidth <= 740) $("demo").classList.add("compact");

@@ -61,7 +61,12 @@ function ready(s) {
   closeDialog();
   sync(s.db);
   device.lib = { path: s.root, free: gb(s.free) };
-  const last = JSON.parse(localStorage.getItem(settings.id) || "{}");
+  let last = {};
+  try {
+    last = JSON.parse(localStorage.getItem(settings.id) || "{}") || {};
+  } catch {
+    msg("上次浏览位置无法读取，已回到首页");
+  }
   page = last.page || "home";
   here = last.here || 0;
   mode = last.mode || "grid";
@@ -148,6 +153,7 @@ async function applyPlan() {
       return { id: r.id, fp: r.p, fh: r.dir, tp, th, rev: r.moveRev };
     });
   if (!moves.length || $("apply").disabled) return;
+  $("overlay").inert = true;
   $("apply").disabled = true;
   try {
     const review = plan;
@@ -169,6 +175,11 @@ async function applyPlan() {
     if (!errors.length) {
       closeDialog();
       msg(summary);
+      if (count) {
+        $("toast").insertAdjacentHTML("beforeend", btn("undo", "撤销"));
+        clearTimeout(timer);
+        timer = setTimeout(() => ($("toast").textContent = ""), 10000);
+      }
       return;
     }
     plan.forEach((v, j) => {
@@ -186,6 +197,7 @@ async function applyPlan() {
     });
     $("overlay").querySelector(".batchhead").textContent = summary;
   } finally {
+    $("overlay").inert = false;
     if ($("apply")) batchCount();
   }
 }
@@ -330,6 +342,7 @@ async function extra(cmd, x) {
       showDetail(working);
       break;
     case "retryAI":
+      modelCache = null;
       draftModel = train(working);
       draftHints();
       break;
@@ -439,6 +452,7 @@ async function addFiles(fs) {
             !$("text").value &&
             !$("title").value &&
             !$("note").value &&
+            !$("src").value &&
             arr.length === 1
           ) {
             closeDialog();
@@ -479,13 +493,28 @@ function updateMove() {
         : destParts()),
     );
   const copies = draft.filter((f) => f.clip).length;
+  const paths = [...new Set(fs.map(target))];
+  const route = paths.length > 1 ? paths.length + " 个目标位置" : paths[0];
+  const details = fs
+    .map((f) => esc(f.source) + " → " + esc(target(f)))
+    .join("<br>");
   $("moveNote").innerHTML =
     (n
       ? '<div class="movebox"><b>将移动 ' +
         n +
-        ' 个原件，原位置不再保留</b><div class="routeLine">' +
-        fs.map((f) => esc(f.source) + " → " + esc(target(f))).join("<br>") +
-        "</div><small>本机资料库 · " +
+        ' 个原件，原位置不再保留</b><div class="routeLine" tabindex="0">移至 ' +
+        esc(route) +
+        "</div>" +
+        (n === 1
+          ? '<div class="origin" tabindex="0">来源 · ' +
+            esc(fs[0].source) +
+            "</div>"
+          : '<details class="sources"><summary>核对 ' +
+            n +
+            ' 份来源和完整目标路径</summary><div tabindex="0">' +
+            details +
+            "</div></details>") +
+        "<small>本机资料库 · " +
         esc(device.lib.path) +
         "</small></div>"
       : "") +
@@ -495,6 +524,8 @@ function updateMove() {
   $("saveBtn").textContent =
     (split ? "分别保存 " + perFile.length + " 条 · " : "") +
     (n ? "移动 " + n + " 个原件" : working ? "保存修改" : "保存资料");
+  document.querySelector(".form-capture .actions small").textContent =
+    "仅保存在本机";
 }
 desktop.progress((s) => {
   if ($("progress")) $("progress").textContent = s;

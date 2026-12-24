@@ -2427,3 +2427,65 @@ summary::-webkit-details-marker {
 #demo .tile.chosen {
   content-visibility: visible;
 }
+.movebox .origin,
+.movebox .sources > div {
+  max-height: 44px;
+  overflow: auto;
+  font-size: 13px;
+}
+.movebox .sources summary {
+  cursor: pointer;
+  color: var(--accent-text);
+}
+.movebox .sources > div {
+  max-height: 110px;
+}
+#overlay:not(:empty) ~ #toast {
+  bottom: auto;
+  top: 8px;
+}
+@media (max-height: 700px) {
+  .dialog.form-capture .formscroll label {
+    margin-top: 8px;
+  }
+  .dialog.form-capture .movebox {
+    padding: 7px 10px;
+    line-height: 19px;
+  }
+  .form-capture .actions {
+    padding-top: 12px;
+    padding-bottom: 12px;
+  }
+}
+@media (max-width: 540px) {
+  .form-capture .actions small {
+    display: none;
+  }
+  .form-capture .actions {
+    justify-content: flex-end;
+  }
+  .form-capture .actions button {
+    white-space: normal;
+    height: auto;
+    min-height: 34px;
+  }
+  .form-capture .formscroll {
+    min-height: 46px;
+  }
+  .form-capture .multimode {
+    flex-wrap: wrap;
+  }
+}
+.form-search .meta {
+  white-space: normal;
+  flex-wrap: wrap;
+}
+.form-search .meta .tr {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+}
+.movebox .origin,
+.form-capture .movebox small {
+  max-height: 2lh;
+}
