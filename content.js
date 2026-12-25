@@ -97,8 +97,12 @@ class ContentIndex {
     }
   }
   stopState(lib) {
+    const stored = this.diskStop(lib);
+    return revoked.has(this.paths(lib).stop) ? "clearing" : stored;
+  }
+  diskStop(lib) {
     const { stop } = this.paths(lib);
-    const pending = this.clearRequest(lib) || revoked.has(stop);
+    const pending = this.clearRequest(lib);
     if (!present(stop)) return pending ? "clearing" : null;
     const s = check(stop);
     if (s.size > 8) throw Error("停建标记异常 " + stop);
@@ -107,9 +111,9 @@ class ContentIndex {
       throw Error("停建标记异常 " + stop);
     return pending ? "clearing" : value;
   }
-  inheritStop(previous, next, from) {
+  checkTransfer(previous, next, from) {
     // 只有刚核准的当前根代表用户意图；历史根在退役清理后也有 paused。
-    const { stop, dir, legacy } = this.paths(next);
+    const { dir, legacy } = this.paths(next);
     const target = this.stopState(next);
     if (this.stopState(previous) !== from)
       throw Error("确认期间停建状态变化，请重新定位");
@@ -119,7 +123,37 @@ class ContentIndex {
       (target && target !== from)
     )
       throw Error("新分区已有缓存或停建状态冲突，请核对后重新定位");
+    return target;
+  }
+  async inheritStop(previous, next, from, recheck) {
+    let target = this.checkTransfer(previous, next, from);
     if (!from) return;
+    const { stop } = this.paths(next);
+    const source = this.paths(previous);
+    // 登记被替换前，重开只能找到原分区。先把内存撤权变成该分区可核对的请求，不能只留新根标记。
+    const pending = this.clearRequest(previous);
+    if (
+      pending ||
+      (revoked.has(source.stop) && this.diskStop(previous) !== "clearing")
+    ) {
+      try {
+        // 上次可能已独占改名却没刷完目录，即使重载后也要补齐两级目录的持久化。
+        if (pending) guard.flush(source.dir);
+        else this.rememberClear(previous);
+        guard.flush(this.profile);
+      } catch (error) {
+        throw Error(
+          "原分区清理请求未能持久化，请恢复写入后重试重新定位 " +
+            source.request +
+            " · " +
+            error.message,
+        );
+      }
+      await recheck();
+      target = this.checkTransfer(previous, next, from);
+    }
+    if (this.diskStop(previous) !== from)
+      throw Error("原分区停建凭据已变化，请重新核对");
     // 登记不能先于禁读意图生效。前次中断可能只留下同值标记，必须重新刷盘。
     if (!target)
       fs.writeFileSync(stop, from, { flag: "wx", mode: 0o600, flush: true });
@@ -135,7 +169,13 @@ class ContentIndex {
       }
     }
     guard.flush(this.profile);
-    if (this.stopState(next) !== from || this.stopState(previous) !== from)
+    // 两次刷盘都可能较慢，登记和卷目录身份须在最后一次写入后再次核对。
+    await recheck();
+    if (
+      this.checkTransfer(previous, next, from) !== from ||
+      this.diskStop(next) !== from ||
+      this.diskStop(previous) !== from
+    )
       throw Error("迁址期间停建状态变化");
   }
   suspend() {

@@ -138,7 +138,7 @@ async function commitBinding(p, lib, receipt, approval, save) {
   const record = { data, checksum: digest(data) };
   // 迁移使用持锁助手核验原登记和目标；普通登记由 atomic 在临时件刷盘后核验。
   if (save !== atomic) return save(registry(p), record);
-  await save(registry(p), record, async () => {
+  const recheck = async () => {
     if (relocate) {
       await checkMissing(old, db);
       for (const previous of old.priorRoots || [])
@@ -147,9 +147,17 @@ async function commitBinding(p, lib, receipt, approval, save) {
     if (approval)
       ensure(digest(await read(root)) === digest(db), "提交前清单已变化");
     await unchanged(p, baseline, root, db);
+  };
+  await save(registry(p), record, async () => {
+    await recheck();
     // 拒绝之前不动新分区；一旦登记改名成功，禁读标记必须已刷盘。
     if (relocate)
-      approval.index.inheritStop({ root: old.root, db }, lib, approval.state);
+      await approval.index.inheritStop(
+        { root: old.root, db },
+        lib,
+        approval.state,
+        recheck,
+      );
   });
 }
 async function verified(file, f) {

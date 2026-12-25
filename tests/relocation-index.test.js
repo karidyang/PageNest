@@ -35,7 +35,6 @@ async function setup(state, disk) {
     committed = [];
   let serial = disk?.serial ?? 0,
     starts = 0,
-    token = 0,
     fail,
     active = disk?.active ?? "/A";
   const roots = new Set([active]);
@@ -124,7 +123,7 @@ async function setup(state, disk) {
     constructor(root, db, secret) {
       this.root = root;
       this.db = db;
-      this.secret = secret || ++token;
+      this.secret = secret || require("node:crypto").randomUUID();
     }
     static async open(root, secret) {
       return new Library(root, db, secret);
@@ -795,11 +794,19 @@ async function verifyRestarts(image, root) {
   let t = await setup(null, image);
   t.move(root);
   const old = JSON.parse(t.raw()).data.roots.one;
-  if (old.root !== root) await t.relocate();
+  if (old.root !== root) {
+    const relocated = await t.relocate();
+    assert(relocated.secret !== old.secret);
+  }
+  const bound = JSON.parse(t.raw()).data.roots.one;
+  assert.equal(bound.identity, old.identity);
+  const leftovers = t.temporary();
   for (let n = 0; n < 3; n++) {
     if (n) t = await setup(null, t.snapshot());
     const { lib, i } = await t.boot(t.origin);
     assert.equal(lib.root, root);
+    assert(lib.secret === bound.secret);
+    assert.deepEqual(t.temporary(), leftovers);
     assert.equal(t.starts(), 0, root + " 不得自动建库");
     assert(i.blocked(lib));
     assert.equal((await i.query("old")).hits.length, 0);
@@ -823,7 +830,7 @@ async function verifyRestarts(image, root) {
 }
 const images = new Map();
 for (const cut of ["before", "source", "after"]) {
-  for (const root of cut === "after" ? ["/B"] : ["/B", "/C", "/A"]) {
+  for (const root of cut === "after" ? ["/B", "/C"] : ["/B", "/C", "/A"]) {
     test("登记交接中断后独立重载 " + cut + " " + root, async () => {
       if (!images.has(cut)) images.set(cut, await interrupted(cut));
       await verifyRestarts(images.get(cut), root);
@@ -885,3 +892,37 @@ for (const cut of [
     }
   });
 }
+
+test("只有孤立 B 标记不能代替当前登记的授权", async () => {
+  const t = await setup(null),
+    b = t.paths("/B");
+  t.files.set(b.stop, { ino: 80, s: "clearing" });
+  const disk = t.snapshot();
+  for (let n = 0; n < 3; n++) {
+    const fresh = await setup(null, disk);
+    await assert.rejects(fresh.relocate(), /冲突/);
+    assert.deepEqual(fresh.snapshot().files, disk.files);
+    assert.equal(fresh.starts(), 0);
+  }
+});
+test("原请求已改名但目录刷盘失败，重载后必须重新刷盘才交接", async () => {
+  const t = await setup("volatile"),
+    a = t.paths("/A"),
+    b = t.paths("/B");
+  const deny = (d) => {
+    if (d === a.dir) throw Error("EIO");
+  };
+  t.hooks.flushing = deny;
+  await assert.rejects(t.relocate(), /EIO/);
+  const disk = t.snapshot();
+  assert.equal(t.read(a.request), "clearing:" + a.id);
+  for (let n = 0; n < 3; n++) {
+    const fresh = await setup(null, disk);
+    fresh.hooks.flushing = deny;
+    await assert.rejects(fresh.relocate(), /EIO/);
+    assert(!fresh.files.has(b.stop));
+    assert.equal(fresh.raw(), t.raw());
+    assert.equal(fresh.starts(), 0);
+  }
+  await verifyRestarts(disk, "/B");
+});
