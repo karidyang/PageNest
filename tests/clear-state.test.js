@@ -543,3 +543,73 @@ test("独占发布只接受同分区临时件并复核落点身份", () => {
   assert.throws(() => g.publishRequest(dir, tmp));
   assert.equal(calls, 2);
 });
+
+// 直接取主进程的授权判断，避免仅凭查询无命中推断预览和模型也已停用。
+test("双拒后主进程拒绝预览与按次勾选，重试并显式重建才恢复", async () => {
+  const { i, lib, recover } = fixture("all");
+  const source = readFileSync(join(__dirname, "..", "main.js"), "utf8");
+  const sender = { mainFrame: {} },
+    event = { sender, senderFrame: sender.mainFrame };
+  let suggest,
+    reads = 0,
+    runs = 0;
+  const context = {
+    lib,
+    content: i,
+    win: { webContents: sender },
+    accessToken: "t",
+    hash: () => "synthetic",
+    ensure: (ok, message) => {
+      if (!ok) throw Error(message);
+    },
+    guard: {
+      manifest: () => true,
+      bytes: () => {
+        reads++;
+        return Buffer.from("old");
+      },
+    },
+    ipcMain: {
+      handle: (k, f) => {
+        assert.equal(k, "models");
+        suggest = f;
+      },
+    },
+    models: { run: async () => ++runs },
+    ModelError: Error,
+  };
+  vm.runInNewContext(
+    source.slice(
+      source.indexOf("function activeFile("),
+      source.indexOf('ipcMain.on("cancelMigration"'),
+    ),
+    context,
+  );
+  lib.db.items = [{ files: [{ key: "k", name: "doc.txt" }] }];
+  const preview = () =>
+    context.dispatch("preview", { key: "k", token: "t", rev: 1 });
+  const send = () => suggest(event, "suggest", { includeText: true });
+  i.sync(lib);
+  assert.equal(await preview(), "old");
+  assert.equal((await send()).data, 1);
+  await assert.rejects(i.stop(lib, true));
+  for (const retry of [false, true]) {
+    if (retry) {
+      recover();
+      await i.stop(lib, true);
+    }
+    i.sync(lib);
+    await assert.rejects(preview(), /停用/);
+    assert.match((await send()).error, /停用/);
+    await assert.rejects(
+      i.temporary(lib, "doc.txt", Buffer.alloc(0), () => assert.fail()),
+      /失效/,
+    );
+    assert.equal(reads, 1);
+    assert.equal(runs, 1);
+  }
+  i.sync(lib, "rebuild");
+  assert.equal(await preview(), "old");
+  assert.equal((await send()).data, 2);
+  await i.close();
+});
