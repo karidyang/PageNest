@@ -111,6 +111,48 @@ async function run() {
       );
     }
   }
+  async function mapping(phase, expected) {
+    i.sync(a);
+    let ready = false;
+    for (let n = 0; n < 300; n++) {
+      const state = await i.query("");
+      assert(!state.failed);
+      if (state.done === expected.size && state.total === expected.size) {
+        ready = true;
+        break;
+      }
+      await delay(25);
+    }
+    assert(ready);
+    for (const [key, word] of expected)
+      assert.deepEqual(
+        (await i.query(word)).hits.map((h) => h.key),
+        [key],
+      );
+    await i.close();
+    const db = new DatabaseSync(cache, { readOnly: true });
+    try {
+      const rows = db
+        .prepare("SELECT rowid,key,body FROM chunks ORDER BY rowid")
+        .all();
+      const fts = db
+        .prepare("SELECT rowid,body FROM search ORDER BY rowid")
+        .all();
+      const match = (text) =>
+        db
+          .prepare(
+            "SELECT rowid FROM search WHERE search MATCH ? ORDER BY rowid",
+          )
+          .all(text)
+          .map((r) => r.rowid);
+      console.log(JSON.stringify({ phase, rows, fts }));
+      require("./cache-rows")(expected, rows, fts, match);
+      assert.equal(db.prepare("PRAGMA application_id").get().application_id, 0);
+      return rows;
+    } finally {
+      db.close();
+    }
+  }
   try {
     await check("both", [x.key, y.key]);
     const change = (key, deleted) =>
@@ -127,6 +169,35 @@ async function run() {
     i.sync(a);
     assert(!i.worker && !fs.existsSync(cache));
     await check("explicit", [x.key], "rebuild");
+    // 取实际中间行删除，避免把资料显示顺序当作 SQLite 插入顺序。
+    const words = new Map([[x.key, marker]]);
+    for (const text of ["Dawn817", "Dusk459", "Sky246"]) {
+      await a.save({
+        title: "异词对照",
+        text,
+        note: "",
+        src: "",
+        dir: 0,
+        p: -1,
+        files: [],
+        transfer: "copy",
+      });
+      words.set("note-" + a.db.items.find((r) => r.text === text).id, text);
+    }
+    const before = await mapping("before-gap", words);
+    const middle = before[1];
+    assert(middle.key.startsWith("note-"));
+    await a.commit((db) => {
+      db.items.find((r) => "note-" + r.id === middle.key).deleted = Date.now();
+    });
+    words.delete(middle.key);
+    const after = await mapping("after-gap", words);
+    assert.deepEqual(
+      after.map((r) => r.rowid),
+      before.filter((r) => r.key !== middle.key).map((r) => r.rowid),
+    );
+    assert(after[0].rowid < middle.rowid && after[1].rowid > middle.rowid);
+    await mapping("reopen-gap", words);
   } finally {
     await i.close();
   }

@@ -167,6 +167,70 @@ async function run() {
     assert.equal((await index.query("保护标记A")).hits.length, 0);
     assert.equal(await index.validate(f.key), false);
     await lib.verify(f);
+    await index.close();
+    for (const state of ["paused", "clearing", "enabled"]) {
+      const source = await make(state),
+        word = "保护标记" + state,
+        dest = join(root, "new-" + state);
+      await ready(source, word);
+      if (state === "paused") await index.stop(source, true);
+      await index.close();
+      if (state === "clearing") {
+        const cut = spawnSync(
+          process.execPath,
+          [__filename, profile, source.root, "clear"],
+          { encoding: "utf8" },
+        );
+        assert.equal(cut.signal, "SIGKILL", cut.stderr);
+      }
+      fs.renameSync(source.root, dest);
+      const registry = join(profile, "location-v2.json"),
+        prior = fs.readFileSync(registry);
+      await assert.rejects(
+        registered(profile, dest, async () => false),
+        /已取消/,
+      );
+      assert(fs.readFileSync(registry).equals(prior));
+      const approved = await registered(profile, dest, async () => true);
+      assert.notEqual(approved.secret, source.secret);
+      const part = index.paths(approved);
+      assert(!fs.existsSync(part.dir));
+      if (state !== "enabled")
+        assert.equal(fs.readFileSync(part.stop, "utf8"), state);
+      // 独立进程冷启由实窗专项另验；此处每轮重读登记并创建新索引对象。
+      for (let n = 0; n < 3; n++) {
+        index = new ContentIndex(profile);
+        const opened = n ? await registered(profile) : approved;
+        assert.equal(opened.root, dest);
+        await index.resume(opened);
+        index.sync(opened);
+        if (state === "enabled") await ready(opened, word);
+        else {
+          assert(!index.worker && !fs.existsSync(part.dir));
+          assert.equal(fs.readFileSync(part.stop, "utf8"), "paused");
+          assert.equal((await index.query(word)).hits.length, 0);
+        }
+        console.log(
+          JSON.stringify({
+            state,
+            n,
+            worker: !!index.worker,
+            cache: fs.existsSync(part.cache),
+          }),
+        );
+        await index.close();
+      }
+      await ready(approved, word, "rebuild");
+      await index.close();
+      const third = join(root, "again-" + state);
+      fs.renameSync(dest, third);
+      const movedAgain = await registered(profile, third, async () => true);
+      await index.resume(movedAgain);
+      await ready(movedAgain, word);
+      await index.close();
+      await movedAgain.verify(source.db.items[0].files[0]);
+      assert.deepEqual(fs.readFileSync(index.paths(b).cache), bdata);
+    }
     console.log(
       JSON.stringify({
         late: "拒绝",
