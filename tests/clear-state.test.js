@@ -635,7 +635,8 @@ function channel(t, answer = async () => true) {
       isDestroyed: () => false,
     },
     event = { sender, senderFrame: sender.mainFrame },
-    handlers = {};
+    handlers = {},
+    listeners = {};
   const row = {
     root: lib.root,
     secret: lib.secret,
@@ -665,7 +666,10 @@ function channel(t, answer = async () => true) {
     confirm: answer,
     models: { cancel() {}, run: async () => true },
     ModelError: Error,
-    ipcMain: { handle: (k, f) => (handlers[k] = f), on() {} },
+    ipcMain: {
+      handle: (k, f) => (handlers[k] = f),
+      on: (k, f) => (listeners[k] = f),
+    },
   };
   vm.runInNewContext(
     code.slice(
@@ -677,6 +681,8 @@ function channel(t, answer = async () => true) {
   return {
     ctx,
     row,
+    raw: (name, cmd, arg, session) => handlers[name](event, cmd, arg, session),
+    signal: (name, ...args) => listeners[name](event, ...args),
     call: (cmd, arg) => handlers.library(event, cmd, arg),
     model: (cmd, arg) => handlers.models(event, cmd, arg),
     suggest: () => handlers.models(event, "suggest", { includeText: true }),
@@ -1456,7 +1462,7 @@ async function delayedView() {
           }
           assert.equal(name, "library");
           const reply = await c.call(cmd, arg);
-          if (!hold) return reply;
+          if (!hold || (typeof hold === "string" && hold !== cmd)) return reply;
           return new Promise((resolve) => replies.push(() => resolve(reply)));
         },
       },
@@ -1477,7 +1483,12 @@ async function delayedView() {
     $: (id) => nodes[id] ?? {},
     get() {},
     fmtTime() {},
-    isImg() {},
+    isImg: (name) => name.endsWith(".png"),
+    isText: (name) => name.endsWith(".txt"),
+    esc: String,
+    textView: (_, s) => s,
+    fileCard: (name) => name,
+    openDialog() {},
     render() {},
     localStorage: { getItem() {} },
     names: { home: true },
@@ -1497,6 +1508,12 @@ async function delayedView() {
         "function loadAttachments(",
       ),
       section("actions", "let lookupToken =", "function highlight("),
+      section("actions", "async function extra(", "function attachmentList("),
+      section(
+        "actions",
+        "function loadAttachments(",
+        "async function addFiles(",
+      ),
       section("renderer", "function closeDialog(", "function options("),
       section(
         "renderer",
@@ -1755,4 +1772,145 @@ for (const cmd of ["list", "test", "suggest"])
     gate.resolve(true);
     assert.equal((await pending).data, true);
     assert(v.ui.analysisJob);
+  });
+
+// 从真实的打开命令进入，刻意把进程内激活和界面接收分开，避免直接 ready 掩盖错投。
+async function transition(fail = false, id = "B", root = "/B") {
+  const v = await delayedView(),
+    { ctx } = v.c;
+  const next = {
+    root,
+    bound: true,
+    secret: "synthetic",
+    warnings: [],
+    db: { ...v.t.lib.db, id },
+  };
+  const p = v.t.i.paths(next);
+  v.t.files.set(p.dir, null);
+  v.t.files.set(p.stop, "paused");
+  const original = ctx.protection.load;
+  ctx.protection.load = async () => ({
+    roots: { ...(await original()).roots, [id]: { ...v.c.row, root } },
+  });
+  ctx.select = async () => root;
+  ctx.fs = {
+    realpath: async (x) => x,
+    statfs: async () => {
+      if (fail) throw Error("statfs EIO");
+      return { bavail: 1, bsize: 1 };
+    },
+  };
+  const src = readFileSync(join(__dirname, "..", "library.js"), "utf8");
+  vm.runInNewContext(
+    src.slice(
+      src.indexOf("async function free("),
+      src.indexOf("const allFiles"),
+    ),
+    ctx,
+  );
+  ctx.protectedMigration = () => assert.fail();
+  ctx.protection.registered = async () => next;
+  v.ui.page = "settings";
+  const token = ctx.accessToken;
+  if (!fail) v.hold("open");
+  const done = v.ui.act("open").catch((e) => e.message);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ctx.lib, next);
+  assert.equal(ctx.busy, false);
+  assert.notEqual(ctx.accessToken, token);
+  assert.equal(v.t.files.get(p.stop), "paused");
+  return { ...v, p, token, done };
+}
+for (const fail of [false, true])
+  for (const cmd of ["clearIndex", "pauseIndex", "rebuildIndex"]) {
+    test(
+      (fail ? "statfs 失败" : "扣住 open") + " 时 A 不得对 B 执行 " + cmd,
+      async () => {
+        const v = await transition(fail);
+        let cancelled = 0;
+        v.c.ctx.models.cancel = () => cancelled++;
+        const before = v.t.i.generation;
+        const response = await v.c.raw("library", cmd, undefined, v.token);
+        assert.deepEqual(
+          [
+            !!response.error,
+            v.t.files.get(v.p.stop),
+            v.t.files.has(v.p.question),
+            !!v.t.i.worker,
+            v.t.i.generation === before,
+            cancelled,
+          ],
+          [true, "paused", false, false, true, 0],
+        );
+        if (!fail) await v.release();
+        await v.done;
+        assert.equal(v.ui.page, "home");
+        await v.ui.act("rebuildIndex");
+        assert(v.t.i.worker && !v.t.files.has(v.p.stop));
+      },
+    );
+  }
+test("激活后旧设置仍可点击时不能把重建投给新库", async () => {
+  const v = await transition();
+  await v.ui.act("rebuildIndex").catch(() => {});
+  assert.equal(v.t.files.get(v.p.stop), "paused");
+  await v.release();
+  await v.done;
+  await v.ui.act("rebuildIndex");
+  assert(v.t.i.worker && !v.t.files.has(v.p.stop));
+});
+test("旧会话与缺参不能查询新库、取消模型或修改保护", async () => {
+  const v = await transition(false, "A", "/other");
+  let models = 0;
+  v.c.ctx.models.run = v.c.ctx.models.cancel = () => {
+    models++;
+  };
+  for (const session of [v.token, undefined, null, ""]) {
+    for (const cmd of [
+      "indexStatus",
+      "contentQuery",
+      "cancelPending",
+      "retryIndex",
+      "preview",
+      "release",
+      "describe",
+      "open",
+      "save",
+    ]) {
+      const res = await v.c.raw("library", cmd, [], session);
+      assert.match(res.error || "", /会话/, cmd);
+    }
+    for (const cmd of ["cancel", "suggest", "test", "list"])
+      assert.match(
+        (await v.c.raw("models", cmd, {}, session)).error || "",
+        /会话/,
+      );
+    v.c.signal("dirty", true, session);
+    v.c.signal("cancel", session);
+  }
+  assert(!v.c.ctx.dirty && !v.c.ctx.cancelled && !models);
+  await v.release();
+  await v.done;
+});
+for (const name of ["one.png", "one.pdf", "one.txt"])
+  test("禁读时不将可信附件误报为缺件 " + name, async () => {
+    const v = await delayedView();
+    const f = v.t.lib.db.items[0].files[0];
+    f.name = name;
+    v.t.files.set(v.t.p.stop, "paused");
+    let reads = 0;
+    v.c.ctx.guard.bytes = () => {
+      reads++;
+      return Buffer.from("old");
+    };
+    const el = (v.nodes["file-k"] = {
+      isConnected: true,
+      closest: () => ({ open: true }),
+      querySelector: () => null,
+    });
+    v.ui.loadAttachments({ files: [f] });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(reads, 0);
+    assert.doesNotMatch(el.innerHTML, /缺失|重新定位|old/);
+    assert.match(el.innerHTML, /停用|暂停/);
   });
