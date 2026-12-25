@@ -98,31 +98,33 @@ function fixture(failure) {
       return Promise.resolve();
     }
   }
-  const { ContentIndex } = load("content.js", {
-    "node:fs": fs,
-    "node:worker_threads": { Worker },
-    "./chunks": {
-      hash: (v) =>
-        require("node:crypto")
-          .createHash("sha256")
-          .update(JSON.stringify(v))
-          .digest("hex"),
-    },
-    "./guard": {
-      clean() {},
-      flush: (dir) => {
-        hooks.flush?.(dir);
-        fault("dir");
+  const fresh = () =>
+    load("content.js", {
+      "node:fs": fs,
+      "node:worker_threads": { Worker },
+      "./chunks": {
+        hash: (v) =>
+          require("node:crypto")
+            .createHash("sha256")
+            .update(JSON.stringify(v))
+            .digest("hex"),
       },
-      publishRequest(dir, tmp) {
-        hooks.publish?.();
-        const to = join(dir, "clear.pending");
-        if (files.has(to)) throw Error("EEXIST");
-        fs.renameSync(tmp, to);
-        hooks.published?.();
+      "./guard": {
+        clean() {},
+        flush: (dir) => {
+          hooks.flush?.(dir);
+          fault("dir");
+        },
+        publishRequest(dir, tmp) {
+          hooks.publish?.();
+          const to = join(dir, "clear.pending");
+          if (files.has(to)) throw Error("EEXIST");
+          fs.renameSync(tmp, to);
+          hooks.published?.();
+        },
       },
-    },
-  });
+    });
+  const { ContentIndex } = fresh();
   const i = new ContentIndex("/private"),
     p = i.paths(lib);
   files.set(p.dir, null);
@@ -141,7 +143,8 @@ function fixture(failure) {
     recover: () => {
       fail = null;
     },
-    again: () => new ContentIndex("/private"),
+    // 冷启模型不能沿用主进程模块内的撤权集合。
+    again: () => new (fresh().ContentIndex)("/private"),
   };
 }
 for (const stage of ["file", "rename", "after", "dir"])

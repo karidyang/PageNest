@@ -278,9 +278,10 @@ async function setup(state) {
     read: (p) => files.get(p)?.s,
     relocate: (confirm = async () => true) =>
       registered(profile, active, confirm),
-    async boot() {
+    async boot(instance) {
+      // 重新装载模块，避免“冷启”沿用前次撤权内存而掩盖登记交接遗漏。
       const lib = await registered(profile),
-        i = index();
+        i = instance ?? new (load("content", mocks).ContentIndex)(profile);
       if (!lib.bound) await bind(profile, lib);
       await i.resume(lib);
       i.sync(lib);
@@ -674,6 +675,10 @@ for (const cut of [
     } else await t.relocate();
     assert.equal(t.read(b.stop), "clearing");
     assert(t.committed.at(-1).durable);
+    if (cut === "none") {
+      const { i, lib } = await t.boot(t.origin);
+      assert(!i.worker && i.blocked(lib));
+    }
     for (let n = 0; n < 2; n++) {
       const { i, lib } = await t.boot();
       assert(!i.worker && i.blocked(lib));

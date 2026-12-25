@@ -4,6 +4,8 @@ const { Worker } = require("node:worker_threads"),
 const guard = require("./guard");
 const { hash } = require("./chunks");
 const offline = { done: 0, total: 0, errors: [], hits: [], failed: true };
+// 登记预检和当前窗口使用不同实例。只共享已确认且未完成的撤权，键同时绑定配置、规范根和库 ID。
+const revoked = new Set();
 const suffixes = ["", "-journal", "-wal", "-shm"];
 function present(path) {
   return !!fs.lstatSync(path, { throwIfNoEntry: false });
@@ -71,7 +73,7 @@ class ContentIndex {
   }
   stopState(lib) {
     const { stop } = this.paths(lib);
-    const pending = this.clearRequest(lib);
+    const pending = this.clearRequest(lib) || revoked.has(stop);
     if (!present(stop)) return pending ? "clearing" : null;
     const s = check(stop);
     if (s.size > 8) throw Error("停建标记异常 " + stop);
@@ -140,7 +142,7 @@ class ContentIndex {
       return;
     }
     if (this.unavailable.has(stop) && !action) return;
-    const stopped = present(stop) || present(request);
+    const stopped = revoked.has(stop) || present(stop) || present(request);
     if (this.lib !== lib || !this.worker || stopped) {
       this.close();
       this.lib = lib;
@@ -229,6 +231,7 @@ class ContentIndex {
     if (!lib || this.stopping) return true;
     const { stop, request } = this.paths(lib);
     return (
+      revoked.has(stop) ||
       this.failures.has(stop) ||
       this.unavailable.has(stop) ||
       present(stop) ||
@@ -254,6 +257,7 @@ class ContentIndex {
     // 在任何可失败的磁盘操作之前撤销消息代次，先禁读，等线程及摘录退出后才删除。
     this.suspend();
     const { stop } = this.paths(lib);
+    revoked.add(stop);
     try {
       await this.cleanPartition(lib, true);
       this.failures.delete(stop);
@@ -350,6 +354,7 @@ class ContentIndex {
       if (present(dir)) guard.flush(dir);
       try {
         mark("paused");
+        revoked.delete(stop);
       } catch (e) {
         mark("clearing");
         throw e;
