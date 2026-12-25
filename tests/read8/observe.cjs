@@ -89,9 +89,36 @@ module.exports = function observe({ app }, c) {
     assert.equal(args[1], dest);
     assert.equal(args[3], profile);
     child = spawn.call(this, tool, args, ...rest);
-    emit("holder");
+    // 两侧独立拆标签，不从当前命令反填应答。只记会话指纹，正文和完整路径不进入日志。
+    const fingerprint = (id) =>
+      id
+        ? req("node:crypto").createHash("sha256").update(id).digest("hex")
+        : null;
+    const session = args[5],
+      expectedSession = fingerprint(session);
+    let expectedSerial = 0;
+    const evidence = (raw, kind) => {
+      const m = /^([a-f0-9-]{36}):(0|[1-9]\d*)$/.exec(raw);
+      const serial = m ? Number(m[2]) : null;
+      return {
+        kind,
+        actualSession: fingerprint(m?.[1]),
+        actualSerial: serial,
+        expectedSession,
+        expectedSerial,
+        matched:
+          !!m && !!session && m[1] === session && serial === expectedSerial,
+      };
+    };
+    command = { op: "hold", serial: 0, complete: false };
+    emit("holder", { expectedSession });
     child.once("exit", (code, signal) => emit("exit", { code, signal }));
     child.once("close", () => {
+      if (!command.complete || pending)
+        emit("protocol_error", {
+          ...evidence("", "missing"),
+          reason: pending ? "truncated" : "missing",
+        });
       cp.spawn = spawn;
       fp.open = open;
       proto.update = update;
@@ -103,12 +130,23 @@ module.exports = function observe({ app }, c) {
       const n = b.indexOf(10),
         [op, name] = b.subarray(0, n).toString().split(" ");
       const tag = b.subarray(0, n).toString().split("\t").at(-1);
-      const serial = Number(tag.split(":")[1]);
-      command = { op, serial };
-      emit("command", { op, serial });
+      const ready = command.complete;
+      expectedSerial++;
+      const proof = evidence(tag, "command");
+      if (!ready || !proof.matched) {
+        emit("protocol_error", {
+          ...proof,
+          reason: !ready ? "overlap" : "tag",
+        });
+        command = { invalid: true };
+        return write(b, ...args);
+      }
+      command = { op, serial: proof.actualSerial, written: 0 };
+      emit("command", { ...proof, op, serial: proof.actualSerial });
       if (op === "save" && name.endsWith(".intent")) command.intent = true;
       if (op === "mkdir" || op === "clone" || op === "copy") {
         const body = JSON.parse(b.subarray(n + 1));
+        if (op === "copy") command.size = body.size;
         const match = body.path.match(/^(?:snapshot-|\.stage-)([a-f0-9-]{36})/);
         if (match) {
           tx ??= match[1];
@@ -135,20 +173,67 @@ module.exports = function observe({ app }, c) {
       pending += String(b);
       while (pending.includes("\n")) {
         const n = pending.indexOf("\n"),
-          v = pending
-            .slice(0, n)
-            .trim()
-            .replace(/^[a-f0-9-]{36}:\d+ /, "");
+          line = pending.slice(0, n),
+          space = line.indexOf(" ");
         pending = pending.slice(n + 1);
-        if (v.startsWith("progress ")) {
-          emit("copied", { serial: command.serial, bytes: Number(v.slice(9)) });
+        const v = line.slice(space + 1);
+        const progress = v.startsWith("progress ");
+        const proof = evidence(
+          space < 0 ? "" : line.slice(0, space),
+          progress ? "copied" : "reply",
+        );
+        if (!proof.matched || command.invalid || command.complete) {
+          emit("protocol_error", {
+            ...proof,
+            reason: command.complete
+              ? "duplicate"
+              : command.invalid
+                ? "unbound"
+                : "tag",
+          });
           continue;
         }
-        emit("reply", {
-          op: command?.op || "hold",
-          serial: command?.serial || 0,
-          result: v,
-        });
+        const { op } = command,
+          serial = proof.actualSerial;
+        if (progress) {
+          const bytes = Number(v.slice(9));
+          if (
+            op !== "copy" ||
+            !/^progress [1-9]\d*$/.test(v) ||
+            !Number.isSafeInteger(bytes) ||
+            bytes <= command.written ||
+            bytes > command.size
+          ) {
+            emit("protocol_error", { ...proof, reason: "progress" });
+            continue;
+          }
+          command.written = bytes;
+          emit("copied", { ...proof, serial, op, bytes });
+          continue;
+        }
+        const answer =
+          {
+            hold: "locked",
+            save: "saved",
+            publish: "published",
+            activate: "activated",
+            release: "released",
+          }[op] || "done";
+        if (
+          v !== answer &&
+          !(op === "clone" && /^unsupported (18|45|102)$/.test(v))
+        ) {
+          emit("protocol_error", {
+            ...proof,
+            reason: "unexpected",
+            result: ["insufficient", "unknown-hfs", "conflict"].includes(v)
+              ? v
+              : null,
+          });
+          continue;
+        }
+        command.complete = true;
+        emit("reply", { ...proof, op, serial, result: v });
         if (command?.track) sample("post_" + command.op, v === "done");
         if (command?.intent && v === "saved") {
           intent = true;
