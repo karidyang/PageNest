@@ -28,18 +28,22 @@ function load(name, mocks) {
   return module.exports;
 }
 // 只替换系统边界；登记校验、确认、分区计算、续清和消息分派均用实际代码。
-async function setup(state) {
+async function setup(state, disk) {
   const files = new Map(),
     db = { id: "one", version: 2, rev: 1, items: [] };
   const flushed = new Map(),
     committed = [];
-  let serial = 0,
+  let serial = disk?.serial ?? 0,
     starts = 0,
     token = 0,
     fail,
-    active = "/A";
+    active = disk?.active ?? "/A";
   const roots = new Set([active]);
-  const target = { dev: 3, ino: 9, birthtimeNs: 42 };
+  const target = disk?.target
+    ? structuredClone(disk.target)
+    : { dev: 3, ino: 9, birthtimeNs: 42 };
+  // 每个分支只复制当时可见的持久对象，不共享进程里的登记锁、模块、对象和授权。
+  const snapshot = () => structuredClone({ files, serial, active, target });
   const hooks = {};
   let checks = 0,
     writes = 0;
@@ -80,6 +84,7 @@ async function setup(state) {
         throw Error("EIO");
       if (o.flag === "wx") assert(!files.has(p));
       assert.equal(o.flush, true);
+      hooks.write?.(p);
       fault("before-marker");
       write(p, s);
       fault("after-marker");
@@ -146,9 +151,11 @@ async function setup(state) {
         fs.renameSync(tmp, to);
       },
       flush(dir) {
+        hooks.flushing?.(dir);
         fault("flush");
         if (dir === profile)
           for (const [key, entry] of files) flushed.set(key, entry.ino);
+        hooks.flushed?.(dir);
       },
     },
     "./chunks": { hash },
@@ -201,9 +208,11 @@ async function setup(state) {
         durable: !!entry && flushed.get(key) === entry.ino,
       });
     }
+    hooks.rename?.("before");
     fault("before-registry");
     if (recording) writes++;
     fs.renameSync(tmp, p);
+    hooks.rename?.("after");
     fault("after-registry");
   };
   io.open = async () => ({ sync: async () => {}, close: async () => {} });
@@ -217,45 +226,54 @@ async function setup(state) {
   const { bind, registered } = load("protection", mocks);
   const index = () => new ContentIndex(profile);
   const paths = (root) => index().paths({ root, db });
-  const original = new Library(active, db);
-  await bind(profile, original);
-  recording = true;
-
-  write(paths(active).dir, null);
-  write(paths(active).cache, "old");
-  // 让原版本自己生成标记；以关库异常保留已刷盘但尚未删主件的现场。
   const origin = index();
-  if (state === "volatile") {
-    origin.sync(original);
-    fail = "deny-all";
-    await assert.rejects(origin.stop(original, true), /未完成/);
-    fail = null;
-    assert(!files.has(paths(active).request));
+  if (disk) {
+    for (const [k, v] of structuredClone(disk.files)) files.set(k, v);
+    recording = true;
   }
-  if (state === "pending") {
-    fail = "deny-stop";
-    await assert.rejects(origin.stop(original, true), /未完成/);
-    fail = null;
+  const original = disk ? null : new Library(active, db);
+  if (!disk) {
+    await bind(profile, original);
+    recording = true;
+
+    write(paths(active).dir, null);
+    write(paths(active).cache, "old");
+    // 让原版本自己生成标记；以关库异常保留已刷盘但尚未删主件的现场。
+    if (state === "volatile") {
+      origin.sync(original);
+      fail = "deny-all";
+      await assert.rejects(origin.stop(original, true), /未完成/);
+      fail = null;
+      assert(!files.has(paths(active).request));
+    }
+    if (state === "pending") {
+      fail = "deny-stop";
+      await assert.rejects(origin.stop(original, true), /未完成/);
+      fail = null;
+    }
+    if (state === "paused") await origin.stop(original, true);
+    if (state === "clearing") {
+      origin.close = async () => {
+        throw Error("cut:close");
+      };
+      await assert.rejects(origin.stop(original, true), /cut:close/);
+    }
+    assert.equal(
+      files.get(paths(active).stop)?.s,
+      ["volatile", "pending"].includes(state)
+        ? undefined
+        : (state ?? undefined),
+    );
+    assert.equal(files.has(paths(active).cache), state !== "paused");
   }
-  if (state === "paused") await origin.stop(original, true);
-  if (state === "clearing") {
-    origin.close = async () => {
-      throw Error("cut:close");
-    };
-    await assert.rejects(origin.stop(original, true), /cut:close/);
-  }
-  assert.equal(
-    files.get(paths(active).stop)?.s,
-    ["volatile", "pending"].includes(state) ? undefined : (state ?? undefined),
-  );
-  assert.equal(files.has(paths(active).cache), state !== "paused");
   const move = (target) => {
     roots.delete(active);
     roots.add(target);
     active = target;
   };
-  move("/B");
+  if (!disk) move("/B");
   return {
+    snapshot,
     files,
     committed,
     hooks,
@@ -705,3 +723,165 @@ test("同进程重建对象仍认识原分区禁读，写入恢复后可重试",
   assert(!j.worker);
   assert.equal(t.read(t.paths("/A").stop), "paused");
 });
+
+// 在注入栈内先复制盘面。异常触发的 finally 只会改变原模型，不能替重启模型清掉登记临时件。
+async function interrupted(cut) {
+  const t = await setup("volatile"),
+    a = t.paths("/A"),
+    b = t.paths("/B");
+  let image;
+  const freeze = () => {
+    image = t.snapshot();
+    throw Error("cut:" + cut);
+  };
+  t.hooks.rename = (step) => {
+    if (step === cut) freeze();
+  };
+  t.hooks.write = (p) => {
+    if (cut === "source" && p === b.stop) freeze();
+  };
+  await assert.rejects(t.relocate(), new RegExp("cut:" + cut));
+  assert(image.files.has(a.cache));
+  assert.equal(
+    image.files.get(b.stop)?.s,
+    cut === "source" ? undefined : "clearing",
+  );
+  assert.equal(
+    JSON.parse(image.files.get(reg).s).data.roots.one.root,
+    cut === "after" ? "/B" : "/A",
+  );
+  assert.equal(
+    [...image.files.keys()].filter((p) => p.startsWith(reg + ".")).length,
+    cut === "after" ? 0 : 1,
+  );
+  assert.equal(t.temporary().length, 0);
+  return image;
+}
+// 用真实预览入口验证已有本地授权仍不能绕过禁读，避免只检查索引线程。
+async function previewBlocked(i, lib) {
+  const source = require("node:fs").readFileSync(
+    join(__dirname, "..", "main.js"),
+    "utf8",
+  );
+  const old = lib.db.items;
+  lib.db.items = [{ files: [{ key: "k", name: "file.txt" }] }];
+  const context = {
+    lib,
+    content: i,
+    accessToken: "t",
+    hash,
+    ensure: (ok, msg) => {
+      if (!ok) throw Error(msg);
+    },
+    guard: { manifest: () => true, bytes: () => assert.fail("不得直接读取") },
+  };
+  try {
+    vm.runInNewContext(
+      source.slice(
+        source.indexOf("function activeFile("),
+        source.indexOf('ipcMain.handle("models"'),
+      ),
+      context,
+    );
+    await assert.rejects(
+      context.dispatch("preview", { key: "k", token: "t", rev: lib.db.rev }),
+      /停用/,
+    );
+  } finally {
+    lib.db.items = old;
+  }
+}
+async function verifyRestarts(image, root) {
+  let t = await setup(null, image);
+  t.move(root);
+  const old = JSON.parse(t.raw()).data.roots.one;
+  if (old.root !== root) await t.relocate();
+  for (let n = 0; n < 3; n++) {
+    if (n) t = await setup(null, t.snapshot());
+    const { lib, i } = await t.boot(t.origin);
+    assert.equal(lib.root, root);
+    assert.equal(t.starts(), 0, root + " 不得自动建库");
+    assert(i.blocked(lib));
+    assert.equal((await i.query("old")).hits.length, 0);
+    assert(!(await i.excerpt("k", 20, new AbortController().signal)).text);
+    assert(!(await i.validate("k")));
+    await previewBlocked(i, lib);
+    assert.equal(t.read(t.paths(root).stop), "paused");
+    assert(!t.files.has(t.paths("/A").cache));
+    if (n === 2) {
+      i.sync(lib, "rebuild");
+      assert(i.worker);
+      await i.close();
+      t.move("/D");
+      await t.relocate();
+      const fresh = await setup(null, t.snapshot());
+      const next = await fresh.boot(fresh.origin);
+      assert(next.i.worker);
+      await next.i.close();
+    }
+  }
+}
+const images = new Map();
+for (const cut of ["before", "source", "after"]) {
+  for (const root of cut === "after" ? ["/B"] : ["/B", "/C", "/A"]) {
+    test("登记交接中断后独立重载 " + cut + " " + root, async () => {
+      if (!images.has(cut)) images.set(cut, await interrupted(cut));
+      await verifyRestarts(images.get(cut), root);
+    });
+  }
+}
+for (const cut of [
+  "write",
+  "dir",
+  "profile",
+  "cancel",
+  "collision",
+  "target-A",
+  "registry-A",
+  "target-B",
+  "registry-B",
+]) {
+  test("双拒后交接拒绝 " + cut, async () => {
+    const t = await setup("volatile"),
+      a = t.paths("/A"),
+      b = t.paths("/B"),
+      before = t.raw();
+    if (cut === "collision") t.files.set(b.stop, { s: "paused", ino: 999 });
+    t.hooks.write = (p) => {
+      if (cut === "write" && p.startsWith(a.dir + "/")) throw Error("ENOSPC");
+    };
+    t.hooks.flushing = (d) => {
+      if (
+        (cut === "dir" && d === a.dir) ||
+        (cut === "profile" && d === profile && !t.files.has(b.stop))
+      )
+        throw Error("EIO");
+    };
+    t.hooks.flushed = (d) => {
+      if (d !== profile) return;
+      const marker = t.files.has(b.stop) ? "B" : "A";
+      if (cut === "target-" + marker) t.target.ino++;
+      if (cut === "registry-" + marker) t.conflict();
+    };
+    await assert.rejects(t.relocate(async () => cut !== "cancel"));
+    assert.equal(t.writes(), 0);
+    if (cut.startsWith("registry")) assert(JSON.parse(t.raw()).data.roots.two);
+    else assert.equal(t.raw(), before);
+    assert(t.files.has(a.cache) && !t.roots.has("/A"));
+    assert.equal(
+      t.read(b.stop),
+      cut === "collision"
+        ? "paused"
+        : cut.endsWith("-B")
+          ? "clearing"
+          : undefined,
+    );
+    if (["cancel", "collision", "write"].includes(cut))
+      assert(!t.files.has(a.request));
+    if (["write", "dir", "profile", "cancel"].includes(cut)) {
+      for (const key of Object.keys(t.hooks)) delete t.hooks[key];
+      await t.relocate();
+      await verifyRestarts(t.snapshot(), "/B");
+    }
+  });
+}
