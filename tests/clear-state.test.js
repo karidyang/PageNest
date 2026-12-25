@@ -649,6 +649,7 @@ function channel(t, answer = async () => true) {
     content: i,
     config: "/private",
     busy: false,
+    dirty: false,
     cancelled: false,
     accessToken: "t",
     tickets: new Map(),
@@ -1165,6 +1166,7 @@ function oldView(modal) {
   let notify;
   const ctx = {
     modal,
+    switching: false,
     accessToken: "t",
     analysisJob: {},
     draft: [],
@@ -1464,7 +1466,8 @@ async function delayedView() {
             return c.raw(name, cmd, arg, session);
           }
           assert.equal(name, "library");
-          const reply = await c.raw(name, cmd, arg, session);
+          // Electron 跨进程应答复制对象，避免渲染层的日期格式化写到内存主库。
+          const reply = structuredClone(await c.raw(name, cmd, arg, session));
           if (lost === cmd) throw Error("IPC closed");
           if (!hold || (typeof hold === "string" && hold !== cmd)) return reply;
           return new Promise((resolve) => replies.push(() => resolve(reply)));
@@ -2380,8 +2383,8 @@ for (const same of [false, true])
       ui.desktop.inspect = () => wait.promise;
       nodes.files = {};
       const pending = ui.addFiles([{ name: "A保密文件" }]);
-      nodes.files = {};
-      if (!same) await ui.act("open");
+      if (same) nodes.files = {};
+      else await ui.act("open");
       ui.msg("当前提示");
       wait.reject(Error("EIO"));
       await pending;
@@ -2457,4 +2460,125 @@ test("旧内部拖动不得移动新库同号记录或变成文字草稿", async
   v.listeners.drop(event);
   await new Promise((resolve) => setImmediate(resolve));
   assert(!v.b.writes && !v.ui.modal && !v.c.ctx.dirty);
+});
+for (const kind of ["archive", "trash"])
+  test(kind + " 同库记录已被后续操作替换时旧按钮不再生效", async () => {
+    const v = await noticeScene(kind),
+      button = await v.offer();
+    if (kind === "archive") v.a.db.undo.batch = "next";
+    else v.a.db.items[0].moveRev++;
+    v.ui.sync(structuredClone(v.a.db));
+    await v.click(button);
+    assert.equal(v.a.writes, 1);
+  });
+test("dirty 防线在主进程也先于选择和激活，继续编辑后仍可正常切库", async () => {
+  const v = await inputScene();
+  v.ui.capture(null, -1, "未保存");
+  const select = v.c.ctx.select;
+  let selected = 0;
+  v.c.ctx.select = () => {
+    selected++;
+    return null;
+  };
+  const result = await v.c.call("open");
+  assert.equal(selected, 0);
+  assert.match(result.error, /保存/);
+  assert(v.c.ctx.dirty);
+  v.c.ctx.select = select;
+  await v.ui.act("discard");
+  assert(!v.c.ctx.dirty);
+  await v.ui.act("open");
+  assert.equal(v.c.ctx.lib, v.b);
+});
+test("空窗内迟到查询不回填，取消后仍可重新查原库", async () => {
+  const v = await inputScene(),
+    gate = Promise.withResolvers();
+  v.ui.modal = "search";
+  const query = v.t.i.query.bind(v.t.i);
+  v.t.i.query = async (q) => ({
+    errors: [],
+    done: 1,
+    total: 1,
+    ...(await query(q)),
+  });
+  v.hold("contentQuery");
+  v.ui.lookup();
+  const pending = v.timers.shift()();
+  await new Promise((resolve) => setImmediate(resolve));
+  v.c.ctx.confirm = () => gate.promise;
+  const opening = v.ui.act("open");
+  await v.release();
+  await pending;
+  assert.equal(v.nodes.matches.innerHTML, "");
+  gate.resolve(false);
+  v.hold(false);
+  await opening;
+  await v.timers.at(-1)();
+  assert.equal(v.nodes.matches.innerHTML, "命中");
+});
+test("旧表单迟到的空检查结果不能继续读取剪贴板字节", async () => {
+  const v = await inputScene(),
+    wait = Promise.withResolvers();
+  vm.runInContext(
+    v.section("actions", "async function addFiles(", "function importOptions("),
+    v.ui,
+  );
+  v.nodes.files = {};
+  v.ui.desktop.inspect = () => wait.promise;
+  let reads = 0;
+  const pending = v.ui.addFiles([
+    {
+      arrayBuffer: async () => {
+        reads++;
+        return new ArrayBuffer(1);
+      },
+    },
+  ]);
+  v.nodes.files = {};
+  wait.resolve({ data: null });
+  await pending;
+  assert.equal(reads, 0);
+});
+test("切换取消后，粘贴、文件选择和检索仍走当前会话", async () => {
+  const v = await inputScene();
+  v.c.ctx.confirm = async () => false;
+  await v.ui.act("open");
+  v.listeners.paste({
+    clipboardData: { files: [], getData: () => "当前正文" },
+    target: {},
+    preventDefault() {},
+  });
+  assert.equal(v.nodes.text.value, "当前正文");
+  assert(v.c.ctx.dirty);
+  await v.ui.act("discard");
+  v.nodes.upload.onchange({ target: { files: [{}] } });
+  assert(v.ui.accepted && v.c.ctx.dirty);
+  await v.ui.act("discard");
+  await v.ui.act("search");
+  assert.equal(v.ui.modal, "search");
+});
+test("旧选择器回到同库另一表单也不能添加附件", async () => {
+  const v = await inputScene(),
+    input = v.nodes.upload;
+  v.nodes.files = {};
+  input.onclick?.();
+  v.nodes.files = {};
+  input.onchange({ target: { files: [{}] } });
+  assert(!v.ui.accepted && !v.c.ctx.dirty);
+});
+test("当前表单在检查成功与失败后分别接收附件和本次提示", async () => {
+  const v = await inputScene(),
+    { ui, nodes } = v;
+  vm.runInContext(
+    v.section("actions", "async function addFiles(", "function importOptions("),
+    ui,
+  );
+  nodes.files = {};
+  ui.desktop.inspect = async (file) =>
+    file.ok
+      ? { data: { name: "current.txt", size: 1 } }
+      : { error: "校验失败" };
+  await ui.addFiles([{ ok: true }, { name: "本次文件" }]);
+  assert.equal(ui.draft[0].name, "current.txt");
+  assert.match(nodes.toast.textContent, /本次文件.*校验失败/);
 });

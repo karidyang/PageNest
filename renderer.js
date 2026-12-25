@@ -220,10 +220,43 @@ const listed = (where = page) =>
               ? r.p === Number(where.slice(1))
               : true),
   );
-function msg(t) {
-  $("toast").textContent = t;
-  clearTimeout(timer);
-  timer = setTimeout(() => ($("toast").textContent = ""), 2600);
+function msg(t, command, execute) {
+  clearNotice();
+  const toast = $("toast"),
+    notice = (timer = {});
+  toast.textContent = t;
+  if (command) {
+    toast.insertAdjacentHTML("beforeend", btn(command, "撤销"));
+    const button = toast.lastElementChild,
+      session = accessToken;
+    // 提示区不随页面重绘，旧按钮不能借用新库的同号记录或归档历史。
+    button.dataset.notice = "1";
+    notice.run = (target) => {
+      if (
+        switching ||
+        timer !== notice ||
+        session !== accessToken ||
+        target !== button ||
+        !button.isConnected ||
+        button.dataset.a !== command
+      )
+        return;
+      clearNotice();
+      return execute(session);
+    };
+  }
+  notice.timeout = setTimeout(
+    () => {
+      if (timer === notice) clearNotice();
+    },
+    command ? 10000 : 2600,
+  );
+}
+function clearNotice() {
+  clearTimeout(timer?.timeout);
+  if (timer) timer.run = null;
+  timer = null;
+  $("toast").textContent = "";
 }
 
 function terms(s) {
@@ -1563,7 +1596,7 @@ function trashBar() {
   );
 }
 function lockForConfirm(html, focus = "stay") {
-  $("toast").textContent = "";
+  clearNotice();
   discarding = true;
   $("guard").innerHTML = '<div class="cover">' + html + "</div>";
   $("overlay").inert = true;
@@ -1859,7 +1892,7 @@ function openDialog(kind, title, html, wide = false) {
     render();
   }
   modal = kind;
-  $("toast").textContent = "";
+  clearNotice();
   $("body").parentNode && ($("body").parentNode.inert = true);
   $("side").inert = true;
   $("head").inert = true;
@@ -1997,6 +2030,7 @@ function capture(
   h = here,
   source = 0,
 ) {
+  if (switching || !accessToken) return;
   pinned = !!r || p >= 0 || source === 3;
   autoFilled = false;
   draftModel = train(r?.id || 0);
@@ -2160,6 +2194,7 @@ function freshFiles() {
   return draft.filter((f) => f.ticket);
 }
 async function showDetail(id, attach = -1, occurrence = 0) {
+  if (switching || !accessToken) return;
   const matched =
     modal === "search"
       ? $("matches").querySelector('.contentHit[data-a^="hit:' + id + ':"]')
@@ -2177,7 +2212,15 @@ async function showDetail(id, attach = -1, occurrence = 0) {
         )
       : null;
   if (snippet) {
-    const result = await call("contentQuery", $("q").value);
+    const token = lookupToken;
+    let result;
+    try {
+      result = await call("contentQuery", $("q").value);
+    } catch (error) {
+      if (switching || lookupToken !== token) return;
+      throw error;
+    }
+    if (switching || lookupToken !== token) return;
     if (
       !snippet.isConnected ||
       !result.hits.some(
@@ -2223,6 +2266,7 @@ async function showDetail(id, attach = -1, occurrence = 0) {
   }
 }
 function search() {
+  if (switching || !accessToken) return;
   limit = 60;
   openDialog(
     "search",
@@ -2534,7 +2578,7 @@ async function act(a) {
 }
 
 document.addEventListener("click", (e) => {
-  if (saving && !e.target.closest("#stop")) return;
+  if (switching || (saving && !e.target.closest("#stop"))) return;
   if (discarding && !e.target.closest("#guard")) return;
   if (e.target.classList.contains("cover")) {
     guard();
@@ -2549,16 +2593,43 @@ document.addEventListener("click", (e) => {
     return;
   }
   const b = e.target.closest("[data-a]");
-  if (b) act(b.dataset.a);
+  if (b?.dataset.notice) return timer?.run?.(b);
+  if (b?.isConnected) act(b.dataset.a);
 });
-$("upload").onchange = (e) => {
-  if (e.target.files.length) {
-    if (modal !== "capture") capture();
-    addFiles(e.target.files);
-  }
-  e.target.value = "";
-};
+function bindUpload() {
+  // 文件选择结果可能晚于换库，复用旧节点会把上次选择交给新会话的处理函数。
+  const old = $("upload"),
+    input = old.cloneNode(),
+    session = accessToken;
+  old.onchange = old.onclick = null;
+  old.replaceWith(input);
+  let form;
+  input.onclick = () => {
+    form = $("files");
+  };
+  input.onchange = (e) => {
+    if (session !== accessToken || input !== $("upload")) return;
+    if (form !== undefined && form !== $("files")) {
+      input.value = "";
+      return;
+    }
+    if (switching) {
+      input.value = "";
+      msg("切换期间未接收文件，请稍后重新选择");
+      return;
+    }
+    if (e.target.files.length) {
+      if (modal !== "capture") capture();
+      addFiles(e.target.files);
+    }
+    e.target.value = "";
+  };
+}
 document.addEventListener("keydown", (e) => {
+  if (switching) {
+    if (e.key === "Enter" || e.key.toLowerCase() === "k") e.preventDefault();
+    return;
+  }
   if (saving) {
     e.preventDefault();
     return;
@@ -2625,6 +2696,11 @@ document.addEventListener("keydown", (e) => {
   }
 });
 document.addEventListener("paste", (e) => {
+  if (switching) {
+    e.preventDefault();
+    msg("切换期间未接收粘贴内容，请稍后重试");
+    return;
+  }
   const c = e.clipboardData;
   if (!c || discarding) return;
   if (saving || ($("apply") && $("overlay").inert)) return;
@@ -2657,9 +2733,11 @@ function clearDrop() {
   clearTimeout(hide);
 }
 document.addEventListener("dragstart", (e) => {
+  if (switching) return e.preventDefault();
   const card = e.target.closest("[data-id]");
   if (card && !modal && !picks) {
     dragId = +card.dataset.id;
+    e.dataTransfer.setData("application/x-shiye-item", "1");
     e.dataTransfer.setData("text/plain", get(dragId).title);
     e.dataTransfer.effectAllowed = "move";
   } else if (e.target.tagName === "IMG") e.preventDefault();
@@ -2670,7 +2748,7 @@ document.addEventListener("dragend", () => {
 });
 document.addEventListener("dragover", (e) => {
   e.preventDefault();
-  if (discarding) return;
+  if (switching || discarding) return;
   clearDrop();
   hide = setTimeout(clearDrop, 350);
   const target = e.target.closest("[data-p]");
@@ -2690,6 +2768,13 @@ document.addEventListener("dragover", (e) => {
 document.addEventListener("drop", (e) => {
   e.preventDefault();
   clearDrop();
+  if (switching) {
+    msg("切换期间未接收拖入内容，请稍后重试");
+    return;
+  }
+  // 避免上个库的内部拖动在编号清空后被降级为普通文字收集。
+  if (!dragId && e.dataTransfer.types?.includes("application/x-shiye-item"))
+    return;
   if (discarding || saving) return;
   const target = e.target.closest("[data-p]"),
     p = target && !modal ? +target.dataset.p : projectId();

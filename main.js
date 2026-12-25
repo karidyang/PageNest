@@ -183,11 +183,14 @@ async function dispatch(cmd, a) {
       } catch (e) {
         error = "无法载入上次的资料库，请重连或重新定位。" + message(e);
       }
-      return {
-        error,
-        path: defaultPath,
-        free: await free(dirname(defaultPath)),
-      };
+      // 引导页的展示失败不能挡住重选库，实际写入仍由各操作独立核验空间。
+      let available = null;
+      try {
+        available = await free(dirname(defaultPath));
+      } catch {
+        error += " 无法读取默认位置的剩余空间，请检查磁盘或选择其他位置。";
+      }
+      return { error, path: defaultPath, free: available };
     }
     case "choose": {
       const choice = await select("选择可写的本地空目录");
@@ -358,6 +361,8 @@ async function dispatch(cmd, a) {
     case "organize":
     case "undo": {
       const undo = cmd === "undo";
+      if (undo)
+        ensure(lib.db.undo && a?.batch === lib.db.undo.batch, "撤销记录已变化");
       const result = await lib.organize(undo ? lib.db.undo.moves : a, undo);
       return { ...result, db: lib.db };
     }
@@ -524,6 +529,11 @@ async function dispatch(cmd, a) {
           r && (cmd === "restore" ? r.deleted : !r.deleted),
           "资料状态已改变",
         );
+        if (cmd === "restore" && a.deleted !== undefined)
+          ensure(
+            r.deleted === a.deleted && r.moveRev === a.moveRev,
+            "回收记录已变化",
+          );
         if (cmd === "fav") r.fav = !r.fav;
         else if (cmd === "del") {
           r.deleted = Date.now();
@@ -840,6 +850,8 @@ ipcMain.handle("library", async (e, cmd, arg, session) => {
     )
   )
     return { error: sessionError };
+  // 原生选择框可能在收集页仍有未保存内容时被触发，激活前必须保留原会话。
+  if (transition && lib && dirty) return { error: "请先保存或取消当前收集" };
   if (cmd === "contentQuery") {
     const data = await content.query(arg);
     return currentSession(session) ? { data } : { error: sessionError };

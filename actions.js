@@ -10,7 +10,7 @@ let accessToken,
   saving = false,
   setup,
   pick,
-  loading = 0;
+  loading = new WeakMap();
 const gb = (n) => (n / 1073741824).toFixed(1) + " GB";
 const btn = (cmd, label, cls = "outline") =>
   '<button class="' +
@@ -25,8 +25,8 @@ const unwrap = (r) => {
   return r.data;
 };
 let switching = false;
-const call = async (cmd, arg) => {
-  const session = accessToken;
+const call = async (cmd, arg, session = accessToken) => {
+  if (session !== accessToken) throw Error("资料库会话已变化");
   if (switching) {
     if (cmd === "release") return;
     throw Error("正在切换资料库");
@@ -37,7 +37,11 @@ const call = async (cmd, arg) => {
 };
 async function switchLibrary(cmd, arg) {
   if (switching) return;
+  if (modal === "capture") return msg("请先保存或取消当前收集");
   switching = true;
+  lookupToken++;
+  clearTimeout(lookupTimer);
+  if (modal === "search") $("matches").innerHTML = "";
   let reply;
   try {
     reply = await desktop.request(cmd, arg, accessToken);
@@ -46,6 +50,7 @@ async function switchLibrary(cmd, arg) {
     throw Error("资料库切换结果未收到，请退出后重新打开核对");
   }
   switching = false;
+  if (!reply.data && modal === "search") lookup();
   ready(unwrap(reply));
 }
 let migrationToken;
@@ -104,7 +109,10 @@ function ready(s) {
   // 旧对话框的关闭回调不能把释放票据或取消模型投给刚激活的库。
   switching = true;
   closeDialog();
+  clearNotice();
+  dragId = null;
   accessToken = s.accessToken;
+  bindUpload();
   switching = false;
   indexGeneration = s.indexGeneration;
   sync(s.db);
@@ -150,7 +158,8 @@ function setupDialog() {
     label +
     "</b><small>" +
     (info
-      ? esc(info.path) + " · 剩余 " + gb(info.free)
+      ? esc(info.path) +
+        (info.free == null ? " · 剩余空间未知" : " · 剩余 " + gb(info.free))
       : "需为可写的本地空文件夹，不会覆盖已有文件") +
     "</small></div></button>";
   openDialog(
@@ -227,12 +236,11 @@ async function applyPlan() {
       " 条";
     if (!errors.length) {
       closeDialog();
-      msg(summary);
-      if (count) {
-        $("toast").insertAdjacentHTML("beforeend", btn("undo", "撤销"));
-        clearTimeout(timer);
-        timer = setTimeout(() => ($("toast").textContent = ""), 10000);
-      }
+      const batch = db.undo?.batch;
+      msg(summary, count && "undo", (session) => {
+        if (batch && batch === settings.undo?.batch)
+          return undoAI(session, batch);
+      });
       return;
     }
     plan.forEach((v, j) => {
@@ -254,8 +262,8 @@ async function applyPlan() {
     if ($("apply")) batchCount();
   }
 }
-async function undoAI() {
-  const { db, count, errors } = await call("undo");
+async function undoAI(session = accessToken, batch = settings.undo?.batch) {
+  const { db, count, errors } = await call("undo", { batch }, session);
   sync(db);
   render();
   msg(
@@ -276,7 +284,7 @@ async function move(r, p, dir) {
   render();
   msg("已移至 " + pathName(p, dir));
 }
-async function recycle(r, cmd) {
+async function recycle(r, cmd, session = accessToken) {
   if (cmd === "del") {
     openDialog(
       "delete",
@@ -302,7 +310,13 @@ async function recycle(r, cmd) {
     );
     return;
   }
-  await change("restore", { id: r.id, p: r.p, dir: r.dir });
+  sync(
+    await call(
+      "restore",
+      { id: r.id, p: r.p, dir: r.dir, deleted: r.deleted, moveRev: r.moveRev },
+      session,
+    ),
+  );
   closeDialog();
   render();
   msg("已恢复至 " + pathName(r.p, r.dir));
@@ -362,15 +376,23 @@ async function extra(cmd, x) {
       await change("del", { id: +x });
       closeDialog();
       render();
-      const r = get(x);
+      const r = get(x),
+        { deleted, moveRev } = r;
       msg(
         "已回收 1 条资料，含 " +
           (r.files.length + r.removed.length) +
           " 个附件",
+        "restore:" + x,
+        (session) => {
+          const current = get(x);
+          if (
+            current?.deleted &&
+            current.deleted === deleted &&
+            current.moveRev === moveRev
+          )
+            return recycle(current, "restore", session);
+        },
       );
-      $("toast").insertAdjacentHTML("beforeend", btn("restore:" + x, "撤销"));
-      clearTimeout(timer);
-      timer = setTimeout(() => ($("toast").textContent = ""), 10000);
       break;
     }
     case "reveal":
@@ -538,20 +560,26 @@ async function addFiles(fs) {
     box = $("files"),
     arr = Array.from(fs),
     errors = [];
-  loading++;
+  const stale = () =>
+    switching || session !== accessToken || box !== $("files");
+  if (!box || stale()) return;
+  // 已关闭表单的异步检查不能阻塞新表单保存。
+  loading.set(box, (loading.get(box) || 0) + 1);
   try {
     for (const file of arr) {
       try {
-        if (switching || session !== accessToken) return;
-        const f = unwrap(await desktop.inspect(file, session)) || {
+        if (stale()) return;
+        const inspected = unwrap(await desktop.inspect(file, session));
+        if (!inspected && stale()) return;
+        const f = inspected || {
           name: file.name || "剪贴板.png",
           size: file.size,
           clip: true,
           bytes: new Uint8Array(await file.arrayBuffer()),
         };
-        if (session !== accessToken) return;
-        if (box !== $("files")) {
-          if (f.ticket) call("release", [f.ticket]);
+        if (stale()) {
+          if (f.ticket && session === accessToken)
+            call("release", [f.ticket], session);
           return;
         }
         if (f.owner) {
@@ -581,13 +609,15 @@ async function addFiles(fs) {
         if (isImg(f.name)) f.url = URL.createObjectURL(file);
         draft.push(f);
       } catch (e) {
+        if (stale()) return;
         errors.push(file.name + " · " + e.message);
       }
     }
-    if (box === $("files")) attachments();
+    if (stale()) return;
+    attachments();
     if (errors.length) msg(errors.join("、") + "，必要时请先另存至本地");
   } finally {
-    loading--;
+    loading.set(box, loading.get(box) - 1);
   }
 }
 function importOptions(n) {
@@ -720,7 +750,7 @@ desktop.progress((s) => {
   if ($("progress")) $("progress").textContent = s;
 });
 async function save() {
-  if (saving || loading) return msg("正在处理文件");
+  if (saving || loading.get($("files"))) return msg("正在处理文件");
   const text = $("text").value,
     note = $("note").value,
     src = $("src").value,
@@ -1119,6 +1149,7 @@ async function confirmSplit(r) {
 let lookupToken = 0,
   lookupTimer;
 function lookup() {
+  if (switching || !accessToken) return;
   const input = $("q"),
     token = ++lookupToken,
     q = input.value.trim().toLowerCase();
@@ -1126,9 +1157,16 @@ function lookup() {
   $("matches").setAttribute("aria-busy", "true");
   renderMatches(q, new Map(), Boolean(q));
   async function refresh() {
-    if (token !== lookupToken || input !== $("q")) return;
-    const result = await call("contentQuery", q);
-    if (token !== lookupToken || input !== $("q")) return;
+    const stale = () => switching || token !== lookupToken || input !== $("q");
+    if (stale()) return;
+    let result;
+    try {
+      result = await call("contentQuery", q);
+    } catch (error) {
+      if (stale()) return;
+      throw error;
+    }
+    if (stale()) return;
     const { hits, errors, done, total, failed } = result;
     const state = $("indexState");
     const files = new Map(
@@ -1189,6 +1227,7 @@ function highlight(h) {
   return esc(h.before) + "<mark>" + esc(h.match) + "</mark>" + esc(h.after);
 }
 function renderMatches(q, hits, pending = false) {
+  if (switching || !accessToken) return;
   const matches = listed("all").filter(
     (r) =>
       [
