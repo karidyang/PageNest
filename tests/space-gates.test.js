@@ -309,9 +309,24 @@ for (const cut of [
       realpath: (p) => p,
       statfs: () => ({ type: 0 }),
       lstat: async (p) => {
+        if (p.endsWith(".tmp"))
+          return {
+            dev: 1n,
+            ino: 2n,
+            birthtimeNs: 3n,
+            nlink: 1n,
+            isFile: () => true,
+          };
         if (/\.json$|\.intent$|\/x$/.test(p))
           throw Object.assign(Error(), { code: "ENOENT" });
-        return { isDirectory: () => true, uid: 501, mode: 448 };
+        return {
+          dev: 1n,
+          ino: 2n,
+          birthtimeNs: 3n,
+          isDirectory: () => true,
+          uid: 501,
+          mode: 448,
+        };
       },
       mkdir: () => event("mkdir"),
       unlink: async () => {},
@@ -320,6 +335,13 @@ for (const cut of [
         event(p.endsWith("changes.json") ? "diff-write" : "temp"),
       rename: () => event("renamed"),
       open: async (p) => ({
+        stat: async () => ({
+          dev: 1n,
+          ino: 2n,
+          birthtimeNs: 3n,
+          nlink: 1n,
+          isFile: () => true,
+        }),
         writeFile: async () =>
           event(
             p.endsWith("/x")
@@ -450,6 +472,12 @@ test("反复盘点目录仅抵扣新增块，身份不符不得抵扣", async ()
 });
 // 在文件系统调用内部制造竞入，确认失败处理没有把路径当成创建凭据。
 for (const cut of [
+  "root-low",
+  "base-race",
+  "key-race",
+  "hardlink",
+  "tmp-replace",
+  "published",
   "before",
   "after",
   "open",
@@ -491,6 +519,7 @@ for (const cut of [
       "/source/files/" + file.key,
     ])
       put(d, true);
+    if (cut === "root-low") tree.delete(target);
     const original = put("/source/files/" + file.key + "/x", false, "x"),
       other = put("/other", false, "keep");
     const absent = () => Object.assign(Error("missing"), { code: "ENOENT" });
@@ -507,7 +536,13 @@ for (const cut of [
       access: async () => {},
       readdir: async (p) => children(p),
       mkdir: async (p) => {
-        if (tree.has(p)) throw Error("EEXIST");
+        if (
+          (cut === "base-race" && p === base) ||
+          (cut === "key-race" && p === dir)
+        )
+          put(p, true);
+        if (tree.has(p))
+          throw Object.assign(Error("EEXIST"), { code: "EEXIST" });
         put(p, true);
       },
       unlink: async (p) => {
@@ -532,8 +567,18 @@ for (const cut of [
         return {
           stat: async () => v,
           close: async () => {},
-          sync: async () => {},
+          sync: async () => {
+            if (cut === "published" && p === target) throw Error("EIO");
+          },
           writeFile: async (data) => {
+            if (cut === "hardlink" && p === dest) {
+              v.nlink = 2n;
+              throw Error("EIO");
+            }
+            if (cut === "tmp-replace" && p.endsWith(".tmp")) {
+              put(p, false, "foreign");
+              throw Error("EIO");
+            }
             if (p !== dest) {
               v.value = String(data);
               return;
@@ -587,7 +632,9 @@ for (const cut of [
     library.Library.prototype.verify = async () => {};
     const saved = {
       record: { target: { block } },
-      account: async () => {},
+      account: async () => {
+        if (cut === "root-low") throw Error("差一块");
+      },
       verify: async () => {
         if (
           (cut === "before" && tree.has(base)) ||
@@ -607,7 +654,17 @@ for (const cut of [
         (e) => e,
       );
       assert(failure);
-      if (["race", "replace"].includes(cut))
+      if (cut === "base-race") assert(tree.has(base));
+      else if (cut === "key-race") assert(tree.has(dir));
+      else if (cut === "hardlink") assert.equal(get(dest).nlink, 2n);
+      else if (cut === "published")
+        assert(tree.has(target + "/backup.json") && tree.has(dest));
+      else if (cut === "tmp-replace")
+        assert.equal(
+          get(children(target).find((p) => p.endsWith(".tmp"))).value,
+          "foreign",
+        );
+      else if (["race", "replace"].includes(cut))
         assert.equal(get(dest).value, "foreign");
       else if (cut.endsWith("-swap")) assert(tree.has(dest));
       else if (cut === "unknown")
@@ -615,7 +672,7 @@ for (const cut of [
       else assert.deepEqual(children(target), []);
       if (children(target).length) assert.match(failure.message, /残留|保留/);
     }
-    assert(tree.has(target));
+    assert.equal(tree.has(target), cut !== "root-low");
     assert.equal(get("/other"), other);
     assert.equal(get("/source/files/" + file.key + "/x"), original);
   });

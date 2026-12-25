@@ -84,25 +84,26 @@ async function syncDir(p, verify) {
 }
 // 临时清单和差异日志也占用本次峰值。写入与刷盘分开，才能在两者之间按已付净额重查。
 async function writeBudgeted(p, data, budget, created) {
-  await budget.verify();
+  if (budget) await budget.verify();
   const h = await fs.open(p, "wx", 0o600);
   try {
-    created?.();
-    await budget.verify();
+    await created?.(h);
+    if (budget) await budget.verify();
     await h.writeFile(data);
-    await budget.account(p);
-    await budget.verify();
+    if (budget) await budget.account(p);
+    if (budget) await budget.verify();
     await h.sync();
   } finally {
     await h.close();
   }
 }
-async function atomic(p, data, beforeRename, budget) {
+async function atomic(p, data, beforeRename, budget, writes) {
   const t = p + "." + uuid() + ".tmp";
-  let owned = !budget;
+  let owned = !budget && !writes;
   try {
-    if (budget)
-      await writeBudgeted(t, JSON.stringify(data), budget, () => {
+    if (budget || writes)
+      await writeBudgeted(t, JSON.stringify(data), budget, (h) => {
+        if (writes) return writes.created(t, h);
         owned = true;
       });
     else
@@ -112,19 +113,25 @@ async function atomic(p, data, beforeRename, budget) {
         flush: true,
       });
     // 临时件刷盘可能让出执行权，登记的最终核验必须紧邻替换。
+    if (writes) {
+      await writes.confirm(t);
+      ensure(!(await exists(p)), "目标已有清单，拒绝覆盖");
+    }
     if (budget) await budget.verify();
     if (beforeRename) await beforeRename();
     await fs.rename(t, p);
+    if (writes) writes.published = true;
     await syncDir(dirname(p), budget?.verify);
   } finally {
     if (owned) await fs.unlink(t).catch(() => {});
   }
 }
-async function stream(src, dest, progress = () => {}, beforeSync) {
+async function stream(src, dest, progress = () => {}, beforeSync, writes) {
   const sha = createHash("sha256");
   const out = dest && (await fs.open(dest, "wx", 0o600));
   let n = 0;
   try {
+    if (out && writes) await writes.created(dest, out);
     for await (const chunk of createReadStream(src, {
       highWaterMark: 1024 * 1024,
     })) {
@@ -521,11 +528,70 @@ async function outsideLibraries(dir) {
     if (dirname(d) === d) break;
   }
 }
-async function empty(root, budget) {
-  await outsideLibraries(await fs.realpath(dirname(root)));
+// 路径只是计划，独占创建成功才有回收凭据。目录按创建顺序入账，逆序回收时父链必须仍在。
+class BackupWrites {
+  entries = new Map();
+  stamp(s, folder) {
+    ensure(
+      (folder ? s.isDirectory() : s.isFile() && s.nlink === 1n) &&
+        typeof s.dev === "bigint" &&
+        s.ino > 0n &&
+        typeof s.birthtimeNs === "bigint",
+      "无法确认备份对象身份",
+    );
+    return [s.dev, s.ino, s.birthtimeNs].join(":");
+  }
+  async created(p, h, keep = false) {
+    const e = { folder: !h, keep };
+    this.entries.set(p, e);
+    const stat = h
+      ? await h.stat({ bigint: true })
+      : await fs.lstat(p, { bigint: true });
+    e.tag = this.stamp(stat, e.folder);
+  }
+  async confirm(p) {
+    const e = this.entries.get(p);
+    ensure(e?.tag, "缺少备份创建凭据");
+    if (p !== this.root) await this.confirm(dirname(p));
+    else ensure((await fs.realpath(p)) === p, "备份位置已变化");
+    ensure(
+      this.stamp(await fs.lstat(p, { bigint: true }), e.folder) === e.tag,
+      "备份对象已被替换",
+    );
+  }
+  async cleanup(error) {
+    const left = [];
+    // 改名后目录刷盘也可能失败。即使此后清单消失，仍不能再按未发布回收。
+    for (const [p, e] of [...this.entries].reverse()) {
+      if (e.keep) continue;
+      try {
+        if (
+          this.published ||
+          (this.manifest && (await exists(this.manifest)))
+        ) {
+          left.push(this.root);
+          break;
+        }
+        await this.confirm(p);
+        if (e.folder) await fs.rmdir(p);
+        else await fs.unlink(p);
+      } catch {
+        left.push(p);
+      }
+    }
+    if (left.length || error.code === "EEXIST")
+      error.message +=
+        " · 已保留，请核对备份残留 " + (left.join("、") || this.root);
+  }
+}
+async function empty(root, budget, writes) {
+  const parent = await fs.realpath(dirname(root));
+  await outsideLibraries(parent);
   if (!(await exists(root))) {
     if (budget) await budget.verify();
-    await fs.mkdir(root, { mode: 0o700 });
+    if (writes) writes.root = join(parent, basename(root));
+    await fs.mkdir(writes?.root || root, { mode: 0o700 });
+    if (writes) await writes.created(writes.root);
     if (budget) {
       budget.root = root;
       await budget.account(root);
@@ -622,14 +688,16 @@ class Library {
     this.db = db;
     return result;
   }
-  async file(f, create = false, verify) {
+  async file(f, create = false, verify, writes) {
     ensure(validId(f.key) && safeName(f.name), "附件路径无效");
     const base = join(this.root, "files"),
       dir = join(base, f.key);
     ensure((await fs.lstat(base)).isDirectory(), "附件根目录异常");
     if (create) {
+      if (writes) await writes.confirm(base);
       if (verify) await verify();
       await fs.mkdir(dir);
+      if (writes) await writes.created(dir);
     }
     ensure((await fs.lstat(dir)).isDirectory(), "附件目录异常");
     const p = join(dir, f.name);
@@ -1389,33 +1457,41 @@ class Library {
           await space.account("target", budget.root);
       },
     };
-    const root = await empty(target, budget);
-    ensure(
-      !root.startsWith(this.root + path.sep) && root !== this.root,
-      "请选择库外目录",
-    );
-    const db = structuredClone(this.db);
-    delete db.stage;
-    delete db.garbage;
-    const manifest = join(root, restore ? "library.json" : "backup.json");
-    const copy = new Library(root, db);
-    const paths = [];
-    const files = join(root, "files");
-    if (budget) await budget.verify();
-    await fs.mkdir(files);
+    const writes = new BackupWrites();
     try {
+      const root = await empty(target, budget, writes);
+      if (!writes.root) {
+        writes.root = root;
+        await writes.created(root, null, true);
+      }
+      await writes.confirm(root);
+      ensure(
+        !root.startsWith(this.root + path.sep) && root !== this.root,
+        "请选择库外目录",
+      );
+      const db = structuredClone(this.db);
+      delete db.stage;
+      delete db.garbage;
+      const manifest = join(root, restore ? "library.json" : "backup.json");
+      const copy = new Library(root, db);
+      writes.manifest = manifest;
+      const files = join(root, "files");
+      if (budget) await budget.verify();
+      await fs.mkdir(files);
+      await writes.created(files);
       if (budget) await budget.account(files);
       for (const f of allFiles(db)) {
         delete f.pending;
         delete f.signature;
-        const dest = await copy.file(f, true, budget?.verify);
+        const dest = await copy.file(f, true, budget?.verify, writes);
         const src = await this.file(f);
+        await writes.confirm(dirname(dest));
         if (budget) {
           await budget.account(files);
           await budget.account(dirname(dest));
           await budget.verify();
         }
-        paths.push(dest);
+
         // 只抵扣已写完的逐键取整前缀，写到一半和未写入的附件不能预支。
         const beforeSync =
           budget &&
@@ -1427,7 +1503,7 @@ class Library {
             await budget.verify();
           });
         ensure(
-          (await stream(src, dest, undefined, beforeSync)) === f.hash,
+          (await stream(src, dest, undefined, beforeSync, writes)) === f.hash,
           f.name + " 校验失败",
         );
         await copy.verify(f);
@@ -1441,24 +1517,17 @@ class Library {
       if (budget) await budget.verify();
       if (!restore) await this.check();
       ensure(!(await exists(manifest)), "目标已有清单，拒绝覆盖");
-      await atomic(manifest, envelope(db), undefined, budget);
+      await atomic(manifest, envelope(db), undefined, budget, writes);
       const saved = await read(root, basename(manifest));
       ensure(
         saved.id === db.id && saved.items.length === db.items.length,
         "备份记录数量不一致",
       );
+      return db.items.length;
     } catch (error) {
-      // 仅回收本次创建的副本；清单可能已成功发布，此时不能删掉已登记的文件。
-      if (!(await exists(manifest))) {
-        for (const dest of paths) {
-          await fs.unlink(dest).catch(() => {});
-          await fs.rmdir(dirname(dest)).catch(() => {});
-        }
-        await fs.rmdir(join(root, "files")).catch(() => {});
-      }
+      await writes.cleanup(error);
       throw error;
     }
-    return db.items.length;
   }
   static async restore(source, target, space) {
     const db = await read(source, "backup.json");
