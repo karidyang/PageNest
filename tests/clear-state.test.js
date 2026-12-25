@@ -1450,8 +1450,9 @@ async function delayedView() {
     electron: {
       contextBridge: { exposeInMainWorld: (_, value) => (desktop = value) },
       ipcRenderer: {
-        send(k) {
+        send(k, ...args) {
           assert.equal(k, "dirty");
+          c.signal(k, ...args);
         },
         on(name, fn) {
           if (name === "indexDisabled") listener = fn;
@@ -1477,8 +1478,49 @@ async function delayedView() {
     q: { value: "old" },
     indexState: { querySelector() {} },
   };
+  const listeners = {};
+  const upload = () => ({
+    files: [],
+    cloneNode: upload,
+    replaceWith(n) {
+      nodes.upload = n;
+    },
+    click() {},
+  });
+  nodes.upload = upload();
+  nodes.toast = {
+    set textContent(text) {
+      this.text = text;
+      if (this.button) this.button.isConnected = false;
+      this.button = null;
+    },
+    get textContent() {
+      return this.text;
+    },
+    insertAdjacentHTML(_, html) {
+      this.button = {
+        isConnected: true,
+        dataset: { a: html.match(/data-a="([^"]+)"/)[1] },
+        classList: { contains: () => false },
+        closest() {
+          return this;
+        },
+      };
+    },
+    get lastElementChild() {
+      return this.button;
+    },
+  };
   const ui = {
     desktop,
+    timer: undefined,
+    innerWidth: 1000,
+    picks: null,
+    discarding: false,
+    document: {
+      addEventListener: (k, f) => (listeners[k] = f),
+      querySelectorAll: () => [],
+    },
     modal: "",
     analysisJob: null,
     draft: [],
@@ -1517,7 +1559,16 @@ async function delayedView() {
         "function loadAttachments(",
         "async function addFiles(",
       ),
+      section("renderer", "function msg(", "function terms("),
       section("renderer", "function closeDialog(", "function options("),
+      section(
+        "renderer",
+        'document.addEventListener("click"',
+        "let compactWidth",
+      ),
+      section("renderer", "function go(", "function openDialog("),
+      section("renderer", "function capture(", "function newDiskName("),
+      section("actions", "async function applyPlan(", "async function purge("),
       section(
         "renderer",
         "async function act(",
@@ -1568,6 +1619,8 @@ async function delayedView() {
     snapshot,
     timers,
     nodes,
+    listeners,
+    section,
     lose: (cmd) => (lost = cmd),
     hold: (v) => (hold = v),
     release: async () => {
@@ -2096,4 +2149,312 @@ test("有权的当前预览和真正缺件仍保留原有提示", async () => {
   v.ui.loadAttachments({ files: [f] });
   await new Promise((resolve) => setImmediate(resolve));
   assert.match(el.innerHTML, /重新定位/);
+});
+
+// 同号记录和独立归档历史让错投产生可观察写入，不能仅凭提示消失判断撤销安全。
+async function noticeScene(kind, id = "B") {
+  const v = await delayedView(),
+    { ctx } = v.c,
+    { ui, section } = v;
+  const { organize } = vm.runInNewContext(
+    "({" + section("library", "  async organize(", "  async backup(") + "})",
+    {
+      uuid: ctx.randomUUID,
+      ensure: ctx.ensure,
+      validDest: () => true,
+      checkDest() {},
+    },
+  );
+  const make = (root, id) => ({
+    root,
+    bound: true,
+    warnings: [],
+    writes: 0,
+    organize,
+    db: {
+      id,
+      rev: 1,
+      items: [
+        {
+          id: 1,
+          title: root,
+          p: -1,
+          dir: 0,
+          files: [],
+          removed: [],
+          deleted: false,
+          moveRev: 0,
+        },
+      ],
+      projects: [{}],
+      folders: [],
+    },
+    async commit(fn) {
+      const db = structuredClone(this.db),
+        result = fn(db);
+      db.rev++;
+      this.db = db;
+      this.writes++;
+      return result;
+    },
+  });
+  const a = make("/A", "A"),
+    b = make("/B", id);
+  Object.assign(ctx, {
+    validDest: () => true,
+    fs: { realpath: async (p) => p },
+    protectedMigration: () => assert.fail(),
+    select: async () => (ctx.lib === a ? b.root : a.root),
+  });
+  ctx.protection.bind = async () => {};
+  ctx.protection.registered = async (_, root) => (root === a.root ? a : b);
+  Object.assign(ui, {
+    pathName: () => "",
+    get: (n) => vm.runInContext("items", ui).find((r) => r.id == n),
+    batchCount() {},
+    projectId: () => -1,
+  });
+  await ctx.activate(a);
+  v.t.i.sync(a);
+  ui.ready(await ctx.state());
+  const move = { id: 1, fp: -1, fh: 0, tp: 0, th: 0, rev: 0 };
+  if (kind === "archive") await b.organize([move]);
+  else Object.assign(b.db.items[0], { deleted: 123, moveRev: 1 });
+  async function offer() {
+    if (kind === "archive") {
+      ui.plan = [{ r: ui.get(1), to: "0|0", before: "-1|0" }];
+      await ui.applyPlan();
+    } else await ui.act("trashIt:1");
+    const button = v.nodes.toast.button;
+    assert(button);
+    await ui.act("go:settings");
+    return button;
+  }
+  async function click(button) {
+    v.listeners.click({ target: button });
+    await new Promise((r) => setImmediate(r));
+  }
+  return { ...v, a, b, offer, click };
+}
+for (const kind of ["archive", "trash"]) {
+  for (const id of ["A", "B"])
+    test(kind + " 旧提示不改新库同号记录 " + id, async () => {
+      const v = await noticeScene(kind, id),
+        button = await v.offer();
+      const writes = v.b.writes,
+        db = structuredClone(v.b.db);
+      await v.ui.act("open");
+      assert.equal(v.c.ctx.lib, v.b);
+      await v.click(button);
+      assert.deepEqual(
+        [v.b.writes, structuredClone(v.b.db), !!v.nodes.toast.button],
+        [writes, db, false],
+      );
+    });
+  test(kind + " 取消切换保留同库撤销", async () => {
+    const v = await noticeScene(kind),
+      button = await v.offer();
+    v.c.ctx.confirm = async () => false;
+    await v.ui.act("open");
+    await v.click(button);
+    assert.equal(v.a.writes, 2);
+    assert(!v.a.db.items[0].deleted && v.a.db.items[0].p === -1);
+  });
+  test(kind + " 回原根后旧按钮及旧计时器均无效", async () => {
+    const v = await noticeScene(kind),
+      button = await v.offer(),
+      expire = v.timers.at(-1);
+    await v.ui.act("open");
+    await v.ui.act("open");
+    v.ui.msg("新会话提示");
+    expire();
+    await v.click(button);
+    assert.deepEqual(
+      [v.nodes.toast.textContent, v.a.writes],
+      ["新会话提示", 1],
+    );
+  });
+}
+async function inputScene() {
+  const v = await noticeScene("trash"),
+    { ui, nodes } = v;
+  Object.assign(ui, {
+    train() {},
+    pathValue() {},
+    i() {},
+    options() {},
+    kinds: [],
+    openDialog: (k) => (ui.modal = k),
+    syncKind() {},
+    renameUI() {},
+    attachments() {},
+    draftHints() {},
+    formState: () => "draft",
+    search: () => (ui.modal = "search"),
+    addFiles: () => (ui.accepted = true),
+  });
+  for (const n of [
+    "title",
+    "text",
+    "note",
+    "tags",
+    "summary",
+    "src",
+    "kind",
+    "dest",
+    "drop",
+  ])
+    nodes[n] = { focus() {} };
+  return v;
+}
+for (const type of ["paste", "drop", "keydown", "upload", "capture"])
+  test("扣住打开回执时拒收 " + type, async () => {
+    const v = await inputScene();
+    v.hold("open");
+    const pending = v.ui.act("open");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(v.c.ctx.lib, v.b);
+    const data = { files: [], getData: () => "临时原文" },
+      event = {
+        target: { closest() {}, files: [{}] },
+        clipboardData: data,
+        dataTransfer: data,
+        key: "k",
+        metaKey: true,
+        preventDefault() {
+          this.prevented = true;
+        },
+      };
+    if (type === "upload") v.nodes.upload.onchange(event);
+    else if (type === "capture") v.ui.capture();
+    else v.listeners[type](event);
+    const snapshot = [v.ui.modal, !!v.ui.accepted, !!v.c.ctx.dirty];
+    await v.release();
+    await pending;
+    assert.deepEqual(snapshot, ["", false, false]);
+  });
+for (const failure of ["hold", "lost"]) {
+  test(failure + " 切换时直接搜索也不能输出本地字段", async () => {
+    const v = await inputScene(),
+      { ui, nodes, section } = v;
+    Object.assign(ui, {
+      listed: () => [v.a.db.items[0]],
+      row: (r) => r.title,
+      limit: 60,
+    });
+    Object.assign(v.a.db.items[0], { text: "A旧正文", note: "", kind: "笔记" });
+    nodes.q.focus = () => {};
+    vm.runInContext(
+      section("renderer", "function search(", "async function act(") +
+        section("actions", "function highlight(", "let limit ="),
+      ui,
+    );
+    if (failure === "lost") v.lose("open");
+    else v.hold("open");
+    const pending = ui.act("open").catch((e) => e.message);
+    await new Promise((resolve) => setImmediate(resolve));
+    nodes.q.value = "旧正文";
+    await ui.act("search");
+    ui.search();
+    ui.lookup();
+    assert.doesNotMatch(nodes.matches.innerHTML || "", /旧正文/);
+    if (failure === "hold") await v.release();
+    await pending;
+  });
+}
+for (const same of [false, true])
+  test(
+    "inspect 失败不把文件名显示在" + (same ? "新表单" : "新库"),
+    async () => {
+      const v = await inputScene(),
+        { ui, nodes, section } = v;
+      vm.runInContext(
+        section(
+          "actions",
+          "async function addFiles(",
+          "function importOptions(",
+        ),
+        ui,
+      );
+      const wait = Promise.withResolvers();
+      ui.desktop.inspect = () => wait.promise;
+      nodes.files = {};
+      const pending = ui.addFiles([{ name: "A保密文件" }]);
+      nodes.files = {};
+      if (!same) await ui.act("open");
+      ui.msg("当前提示");
+      wait.reject(Error("EIO"));
+      await pending;
+      assert.equal(nodes.toast.textContent, "当前提示");
+    },
+  );
+test("未保存草稿的 dirty 已被主进程接受，切换和窗口关闭均保留", async () => {
+  const v = await inputScene(),
+    { ctx } = v.c;
+  v.ui.capture(null, -1, "草稿");
+  assert.equal(ctx.dirty, true);
+  await v.ui.act("open");
+  let asked = false,
+    prevented = false;
+  ctx.win.on = (name, fn) => fn({ preventDefault: () => (prevented = true) });
+  ctx.dialog = {
+    showMessageBoxSync() {
+      asked = true;
+      return 0;
+    },
+  };
+  vm.runInContext(
+    v.section("main", '    win.on("close",', "    await win.loadFile("),
+    ctx,
+  );
+  assert.deepEqual(
+    [ctx.lib.root, v.ui.modal, ctx.dirty, asked, prevented],
+    ["/A", "capture", true, true, true],
+  );
+});
+test("无库时首次 statfs 失败仍返回引导及明确的未知容量", async () => {
+  const v = await delayedView(),
+    { ctx } = v.c;
+  ctx.lib = null;
+  ctx.protection.registered = async () => null;
+  ctx.protectedMigration = () => assert.fail();
+  ctx.defaultPath = "/synthetic/new";
+  ctx.dirname = require("node:path").dirname;
+  ctx.free = async () => {
+    throw Error("statfs EIO");
+  };
+  const result = await v.c.raw("library", "start");
+  assert.equal(result.data?.path, ctx.defaultPath);
+  assert.equal(result.data.free, null);
+  assert.match(result.data.error, /空间/);
+});
+test("旧文件选择回调不得在 B 创建草稿", async () => {
+  const v = await inputScene(),
+    upload = v.nodes.upload,
+    callback = upload.onchange;
+  await v.ui.act("open");
+  callback({ target: Object.assign(upload, { files: [{}] }) });
+  assert(!v.ui.modal && !v.ui.accepted && !v.c.ctx.dirty);
+});
+test("旧内部拖动不得移动新库同号记录或变成文字草稿", async () => {
+  const v = await inputScene(),
+    data = new Map();
+  const event = {
+    preventDefault() {},
+    target: { closest: () => ({ dataset: { id: "1", p: "0" } }) },
+    dataTransfer: {
+      setData: (k, t) => data.set(k, t),
+      getData: (k) => data.get(k),
+      files: [],
+      get types() {
+        return [...data.keys()];
+      },
+    },
+  };
+  v.b.db.items[0].deleted = false;
+  v.listeners.dragstart(event);
+  await v.ui.act("open");
+  v.listeners.drop(event);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert(!v.b.writes && !v.ui.modal && !v.c.ctx.dirty);
 });
