@@ -1124,3 +1124,119 @@ for (const cmd of ["pauseIndex", "clearIndex", "cancelPending"]) {
       assert.deepEqual(a, [1, true, true, true, true, true]);
   });
 }
+
+// 分别装入详情和搜索窗口的实际撤权回调。仅替换 DOM、计时器和传输，避免用查询零命中代替旧视图消失。
+function oldView(modal) {
+  const part = (name, a, b) => {
+    const s = readFileSync(join(__dirname, "..", name), "utf8");
+    return s.slice(s.indexOf(a), s.indexOf(b, s.indexOf(a)));
+  };
+  const nodes = {
+    overlay: { innerHTML: "旧详情" },
+    matches: { innerHTML: "旧命中", setAttribute() {} },
+    q: { value: "old" },
+  };
+  let notify;
+  const ctx = {
+    modal,
+    analysisJob: {},
+    draft: [],
+    modelCall: () => {},
+    desktop: { dirty() {}, indexDisabled: (f) => (notify = f) },
+    $: (id) => nodes[id] ?? {},
+    clearTimeout() {},
+    setTimeout() {},
+    renderMatches: (q, hits) => {
+      if (!hits.size) nodes.matches.innerHTML = "";
+    },
+  };
+  vm.runInNewContext(
+    [
+      part("model-ui.js", "function stopAnalysis(", "function modelButtons("),
+      part("renderer.js", "function closeDialog(", "function options("),
+      part("actions.js", "let lookupToken =", "function highlight("),
+      part(
+        "actions.js",
+        "let previewGeneration =",
+        "function loadAttachments(",
+      ),
+    ].join("\n"),
+    ctx,
+  );
+  return {
+    notify,
+    visible: () =>
+      !!nodes[modal === "detail" ? "overlay" : "matches"].innerHTML,
+    active: () => !!ctx.analysisJob,
+  };
+}
+for (const cmd of ["pauseIndex", "clearIndex"])
+  for (const cut of ["before", "published", "flush"]) {
+    test(
+      cmd + " 预置故障只在留下保护时撤回旧视图和本地授权 " + cut,
+      async () => {
+        const t = fixture(),
+          c = channel(t, async () => assert.fail("不得进入确认"));
+        const views = ["detail", "search"].map(oldView);
+        let cancelled = 0;
+        c.ctx.models.cancel = () => cancelled++;
+        c.ctx.win.webContents.send = (name) => {
+          assert.equal(name, "indexDisabled");
+          for (const v of views) v.notify();
+        };
+        t.i.sync(t.lib);
+        const { prepareAttachments } = load("ai-content.js", {
+          "node:fs/promises": {},
+          "node:os": {},
+          "./read-text": {},
+          "./model-cli": {
+            check: (ok, msg) => {
+              if (!ok) throw Error(msg);
+            },
+            ModelError: Error,
+          },
+        });
+        const prepared = await prepareAttachments(
+          t.lib,
+          t.i,
+          new Map(),
+          { library: "A", rev: 1, files: [{ key: "k" }] },
+          new AbortController().signal,
+        );
+        assert.equal(prepared.attachments[0].text, "old");
+        const gate = Promise.withResolvers();
+        c.ctx.models.run = () => gate.promise;
+        const pending = c.suggest();
+        t.hooks[cut === "before" ? "publish" : cut] = () => {
+          throw Error("EIO");
+        };
+        const reply = await c.call(cmd);
+        gate.resolve(true);
+        const result = await pending;
+        const blocked = cut !== "before";
+        assert.match(reply.error, /未受理/);
+        assert.equal(t.files.has(t.p.question), blocked);
+        assert(
+          t.files.has(t.p.cache) &&
+            !t.files.has(t.p.stop) &&
+            !t.files.has(t.p.request),
+        );
+        if (blocked) {
+          await assert.rejects(prepared.revalidate(), /失效/);
+          assert.match(result.error, /失效/);
+          assert.deepEqual(await access(t, c), deniedAccess);
+        } else {
+          await prepared.revalidate();
+          assert.equal(result.data, true);
+          assert.doesNotMatch(reply.error, /已禁读|已停用/);
+        }
+        assert.deepEqual(
+          [cancelled, ...views.flatMap((v) => [v.visible(), v.active()])],
+          blocked
+            ? [1, false, false, false, false]
+            : [0, true, true, true, true],
+        );
+        if (blocked) assert.match(reply.error, /已禁读/);
+      },
+    );
+  }
