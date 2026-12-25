@@ -1058,3 +1058,69 @@ test("助手询问、取消与正式请求不能混用命令或落点", () => {
   g.publishRequest(dir, q, "cancel");
   assert.deepEqual(calls, ["guard-request", "cancel-request"]);
 });
+
+// 设置页只根据 indexStatus.awaiting 显示取消按钮。若显示，实际点击必须能走完验证。
+async function cancellationStatus(c) {
+  const { data } = await c.call("indexStatus");
+  const renderer = readFileSync(join(__dirname, "..", "renderer.js"), "utf8");
+  const button = {};
+  vm.runInNewContext(
+    renderer.slice(
+      renderer.indexOf("cancelPending.hidden ="),
+      renderer.indexOf(";", renderer.indexOf("cancelPending.hidden =")) + 1,
+    ),
+    { cancelPending: button, r: data },
+  );
+  return { shown: !button.hidden, paused: data.paused };
+}
+for (const cmd of ["pauseIndex", "clearIndex", "cancelPending"]) {
+  test(cmd + " 取消已提交，退役二刷和重发均拒时不能提供空令牌", async () => {
+    const t = fixture(),
+      alerts = [];
+    let writes = 0,
+      flushes = 0;
+    const c = channel(t, async () => {
+      t.hooks.flush = () => {
+        if (++flushes === 2) {
+          t.hooks.deny = () => {
+            writes++;
+            return true;
+          };
+          throw Error("EIO");
+        }
+      };
+      return cmd === "cancelPending";
+    });
+    c.ctx.dialog = {
+      showMessageBox: async (_, o) => alerts.push(o.message + " " + o.detail),
+    };
+    t.i.sync(t.lib);
+    if (cmd === "cancelPending") t.i.prepareClear(t.lib);
+    const reply = await c.call(cmd);
+    assert.equal(flushes, 2);
+    assert(
+      !t.files.has(t.p.question) &&
+        !t.files.has(t.p.cancelling) &&
+        t.files.has(t.p.cache),
+    );
+    const status = await cancellationStatus(c);
+    const image = structuredClone(t.files);
+    const restarts = [];
+    for (let n = 0; n < 2; n++) {
+      const r = restart(image),
+        d = channel(r);
+      await r.i.resume(r.lib);
+      r.i.sync(r.lib);
+      restarts.push(await access(r, d));
+    }
+    const live = await access(t, c);
+    const retry = status.shown ? await c.call("cancelPending") : null;
+    console.log({ cmd, status, writes, live, restarts, retry: retry?.error });
+    assert.deepEqual(status, { shown: false, paused: false });
+    assert.equal(reply.data, cmd === "cancelPending");
+    assert.equal(writes, 0);
+    assert.match(alerts.join(" "), /取消已提交.*退役.*重启/);
+    for (const a of [live, ...restarts])
+      assert.deepEqual(a, [1, true, true, true, true, true]);
+  });
+}
