@@ -24,7 +24,21 @@ async function launch(round, work) {
   const child = app.process();
   try {
     const actual = await app.evaluate(({ app, dialog }) => {
-      dialog.showMessageBox = async () => ({ response: 1 });
+      dialog.showMessageBox = async (...args) => {
+        const o = args.at(-1);
+        if (
+          !globalThis.clearOnce ||
+          o.signal?.aborted ||
+          o.message !== "清空本库索引并停止建索引？" ||
+          o.detail !== "原件与备份保留。显式重建后才恢复。" ||
+          o.defaultId !== 0 ||
+          o.cancelId !== 0 ||
+          JSON.stringify(o.buttons) !== JSON.stringify(["取消", "确认"])
+        )
+          throw Error("未授权提示");
+        globalThis.clearOnce = false;
+        return { response: 1 };
+      };
       const req = process
         .getBuiltinModule("module")
         .createRequire(app.getAppPath() + "/main.js");
@@ -146,6 +160,7 @@ async function launch(round, work) {
   await launch("清理中断", async ({ app, call, ready }) => {
     await ready(changed);
     await app.evaluate((_, cache) => {
+      globalThis.clearOnce = true;
       const fs = process.getBuiltinModule("fs"),
         unlink = fs.unlinkSync;
       fs.unlinkSync = function (file) {
@@ -164,11 +179,63 @@ async function launch(round, work) {
     await launch("清理后" + i, async ({ hit, call }) => {
       assert.equal(await hit(changed), 0);
       assert(!fs.existsSync(cache));
-      if (i === 1) {
-        assert.match((await call("rebuildIndex")).error, /清理/);
-        assert(!(await call("clearIndex")).error);
-      }
+      // 首态不得依赖手动重试；若仍是 clearing，必须保留失败证据。
+      const status = (await call("indexStatus")).data;
+      console.log(
+        JSON.stringify({ i, status, stop: fs.readFileSync(stop, "utf8") }),
+      );
+      assert(status.paused && !status.residual);
+      for (const suffix of ["-wal", "-journal", "-shm"])
+        assert(!fs.existsSync(cache + suffix));
       assert.equal(fs.readFileSync(stop, "utf8"), "paused");
+    });
+  await launch("意图目录刷盘失败", async ({ app, call, ready, hit }) => {
+    const state = (await call("start")).data;
+    assert.equal((await call("rebuildIndex")).data, true);
+    await ready(changed);
+    const arg = { key: f.key, rev: state.db.rev, token: state.accessToken };
+    assert.equal((await call("preview", arg)).data, changed);
+    await app.evaluate((_, stop) => {
+      const fs = process.getBuiltinModule("fs"),
+        sync = fs.fsyncSync;
+      globalThis.clearOnce = true;
+      // 只拦截本次 clearing 改名后的目录刷盘，实际文件刷盘和之后的补写仍交产品执行。
+      fs.fsyncSync = function (fd) {
+        if (
+          fs.fstatSync(fd).isDirectory() &&
+          fs.existsSync(stop) &&
+          fs.readFileSync(stop, "utf8") === "clearing"
+        ) {
+          fs.fsyncSync = sync;
+          globalThis.injected = true;
+          throw Object.assign(Error("EIO"), { code: "EIO" });
+        }
+        return sync(fd);
+      };
+    }, stop);
+    const result = await call("clearIndex");
+    assert.match(result.error, /EIO/);
+    const status = (await call("indexStatus")).data;
+    assert(
+      await app.evaluate(
+        () => globalThis.injected && !globalThis.testIndex.worker,
+      ),
+    );
+    assert.equal(await hit(changed), 0);
+    assert((await call("preview", arg)).error);
+    assert(fs.existsSync(cache) && status.paused && status.residual);
+    assert.equal(fs.readFileSync(stop, "utf8"), "clearing");
+    console.log(JSON.stringify({ injected: "EIO", status, result }));
+  });
+  for (let i = 1; i <= 2; i++)
+    await launch("刷盘失败后" + i, async ({ call, hit }) => {
+      const status = (await call("indexStatus")).data;
+      console.log(
+        JSON.stringify({ i, status, stop: fs.readFileSync(stop, "utf8") }),
+      );
+      assert(status.paused && !status.residual && !fs.existsSync(cache));
+      assert.equal(fs.readFileSync(stop, "utf8"), "paused");
+      assert.equal(await hit(changed), 0);
     });
   assert.equal((await inspect(backup)).evidence, initial);
   assert.equal(fs.readFileSync(path, "utf8"), changed);

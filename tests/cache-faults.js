@@ -31,7 +31,7 @@ async function run() {
   const root = fs.mkdtempSync(resolve(".test-cache-")),
     profile = join(root, "profile");
   fs.mkdirSync(profile, { mode: 0o700 });
-  const index = new ContentIndex(profile);
+  let index = new ContentIndex(profile);
   async function make(name) {
     const lib = await Library.create(join(root, name)),
       dir = join(root, name + "-input");
@@ -119,12 +119,28 @@ async function run() {
     assert.equal(fs.readFileSync(stop, "utf8"), "clearing");
     assert(!fs.existsSync(cache) && fs.existsSync(cache + "-wal"));
     assert(!fs.existsSync(tmp) && !fs.existsSync(pending));
-    assert.throws(() => index.sync(lib, "rebuild"), /清理/);
+    // 模拟权限异常，先观察自动续清首态，禁止先手动清理掩盖缺口。
     fs.chmodSync(legacy + "-wal", 0o644);
-    await assert.rejects(index.stop(lib, true), /残留.*-wal/);
+    index = new ContentIndex(profile);
+    await assert.rejects(
+      index.resume(await registered(profile, next)),
+      /残留.*-wal/,
+    );
+    const status = await index.query("保护标记A");
+    console.log(
+      JSON.stringify({ first: status, stop: fs.readFileSync(stop, "utf8") }),
+    );
+    assert(
+      status.paused &&
+        status.residual.includes(legacy + "-wal") &&
+        !index.worker,
+    );
+    assert.throws(() => index.sync(lib, "rebuild"), /清理/);
     assert.equal((await index.query("保护标记A")).hits.length, 0);
     fs.chmodSync(legacy + "-wal", 0o600);
-    await index.stop(lib, true);
+    index = new ContentIndex(profile);
+    await index.resume(await registered(profile, next));
+    assert.equal(fs.readFileSync(stop, "utf8"), "paused");
     for (const base of [old.legacy, old.cache, cache, legacy])
       for (const s of ["", "-wal", "-journal", "-shm"])
         assert(!fs.existsSync(base + s));
@@ -132,7 +148,9 @@ async function run() {
     assert.deepEqual(fs.readFileSync(index.paths(b).cache), bdata);
     for (let i = 0; i < 2; i++) {
       const again = new ContentIndex(profile);
-      again.sync(await registered(profile, next));
+      const reopened = await registered(profile, next);
+      await again.resume(reopened);
+      again.sync(reopened);
       assert.equal((await again.query("保护标记A")).hits.length, 0);
       assert(!fs.existsSync(cache));
       await again.close();
