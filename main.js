@@ -635,6 +635,122 @@ ipcMain.on("cancelMigration", (event, token) => {
 });
 ipcMain.on("cancel", () => (cancelled = true));
 ipcMain.on("dirty", (_, v) => (dirty = v));
+// 只有本进程明确确认过的分区才进补交表。切库、普通 close 和弹窗中断都不产生清理授权。
+const handoffs = new Map();
+async function clearBinding(current, expected) {
+  const row = (await protection.load(config)).roots[current.db.id];
+  ensure(
+    row &&
+      row.root === current.root &&
+      row.secret &&
+      row.secret === current.secret &&
+      row.identity === (await protection.rootId(current.root)) &&
+      (!expected || row.identity === expected) &&
+      row.rev === current.db.rev &&
+      row.checksum === hash(current.db) &&
+      guard.manifest(current.root, row.checksum),
+    "清理绑定已变化，请重开原库核对",
+  );
+  return row.identity;
+}
+async function requestClear(cmd) {
+  const current = lib;
+  const owner = win.webContents;
+  const checkWindow = () =>
+    ensure(
+      !win.isDestroyed() &&
+        owner === win.webContents &&
+        !owner.isDestroyed() &&
+        !owner.isCrashed(),
+      "窗口已中断，请重开核对待确认清理",
+    );
+  const bound = await clearBinding(current);
+  if (cmd === "cancelPending") {
+    ensure(content.stopState(current) === "question", "没有可取消的待确认请求");
+    const token = { identity: content.questionId(current) };
+    if (
+      !(await confirm(
+        "取消待确认清理？",
+        "将恢复此前的索引设置，可能重新读取旧缓存。",
+      ))
+    )
+      return false;
+    await clearBinding(current, bound);
+    checkWindow();
+    content.cancelClear(current, token);
+    return true;
+  }
+  let token;
+  try {
+    token = content.prepareClear(current);
+  } catch (e) {
+    throw Error("清理未受理，请核对权限和空间后重试 · " + e.message);
+  }
+  models.cancel();
+  content.suspend();
+  if (!win.isDestroyed()) win.webContents.send("indexDisabled");
+  await clearBinding(current, bound);
+  content.checkQuestion(current, token);
+  checkWindow();
+  if (
+    !(await confirm(
+      cmd === "clearIndex"
+        ? "清空本库索引并停止建索引？"
+        : "暂停建索引并清理本库缓存？",
+      "原件与备份保留。显式重建后才恢复。",
+    ))
+  ) {
+    await clearBinding(current, bound);
+    checkWindow();
+    if (token?.created) content.cancelClear(current, token);
+    return false;
+  }
+  await clearBinding(current, bound);
+  content.checkQuestion(current, token);
+  checkWindow();
+  const key = content.paths(current).stop;
+  handoffs.set(key, { current, bound, token });
+  await content.stop(current, cmd === "clearIndex", token);
+  handoffs.delete(key);
+  return true;
+}
+async function finishClears() {
+  await content.close();
+  const errors = [];
+  for (const [key, { current, bound, token }] of handoffs) {
+    try {
+      if (content.needsHandoff(current)) {
+        await clearBinding(current, bound);
+        content.handoff(current, token);
+      }
+      handoffs.delete(key);
+    } catch (e) {
+      errors.push(key + " · " + e.message);
+    }
+  }
+  if (errors.length) throw Error(errors.join("\n"));
+}
+let closing = false,
+  allowClose = false;
+function closeWithIntent(e) {
+  if (allowClose || !handoffs.size) return;
+  e.preventDefault();
+  if (closing || busy) return;
+  closing = busy = true;
+  models.cancel();
+  finishClears()
+    .catch((error) => {
+      dialog.showErrorBox(
+        "清理未完成，缓存可能残留",
+        "请重开原库核对待确认状态并重试清理。" + error.message,
+      );
+    })
+    .finally(() => {
+      allowClose = true;
+      if (win.isDestroyed()) app.quit();
+      else win.close();
+    });
+}
 ipcMain.handle("library", async (e, cmd, arg) => {
   ensure(
     e.sender === win.webContents && e.senderFrame === win.webContents.mainFrame,
@@ -660,24 +776,8 @@ ipcMain.handle("library", async (e, cmd, arg) => {
     cancelled = false;
   }
   try {
-    if (["clearIndex", "pauseIndex"].includes(cmd)) {
-      if (
-        cmd === "clearIndex" &&
-        !(await confirm(
-          "清空本库索引并停止建索引？",
-          "原件与备份保留。显式重建后才恢复。",
-        ))
-      )
-        return { data: false };
-      models.cancel();
-      const stopped = content.stop(lib, cmd === "clearIndex");
-      try {
-        if (!win.isDestroyed()) win.webContents.send("indexDisabled");
-      } finally {
-        await stopped;
-      }
-      return { data: true };
-    }
+    if (["clearIndex", "pauseIndex", "cancelPending"].includes(cmd))
+      return { data: await requestClear(cmd) };
     if (cmd === "rebuildIndex" || cmd === "retryIndex") {
       content.sync(lib, cmd === "rebuildIndex" ? "rebuild" : "retry");
       return { data: true };
@@ -790,7 +890,12 @@ else
     });
     win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     win.webContents.on("will-navigate", (e) => e.preventDefault());
+    // 正常退出会经过窗口关闭。窗口已销毁时，退出事件是最后一次受控补交机会。
+    app.on("before-quit", (e) => {
+      if (win.isDestroyed()) closeWithIntent(e);
+    });
     win.on("close", (e) => {
+      if (allowClose) return;
       if (busy) {
         cancelMigration();
         e.preventDefault();
@@ -805,7 +910,8 @@ else
           cancelId: 0,
         }) === 0
       )
-        e.preventDefault();
+        return e.preventDefault();
+      closeWithIntent(e);
     });
     await win.loadFile("index.html");
   });

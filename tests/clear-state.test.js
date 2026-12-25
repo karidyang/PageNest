@@ -38,6 +38,7 @@ function fixture(failure) {
   let denied = 0;
   const hooks = {};
   const fs = {
+    constants: { O_RDWR: 2, O_NOFOLLOW: 256 },
     realpathSync: (p) => p,
     lstatSync(p, options) {
       if (!files.has(p) && !options)
@@ -117,7 +118,9 @@ function fixture(failure) {
           hooks.flush?.(dir);
           fault("dir");
         },
-        owned: (p) => p,
+        owned: (p) =>
+          p.replace("cancel.pending", "guard.pending") +
+          (hooks.identity?.(p) ?? 1),
         publishRequest(dir, tmp, kind = "clear") {
           hooks.publish?.();
           const to = join(dir, kind + ".pending");
@@ -624,7 +627,12 @@ function channel(t, answer = async () => true) {
   lib.secret = "synthetic";
   lib.db.items = [{ files: [{ key: "k", name: "doc.txt" }] }];
   const code = readFileSync(join(__dirname, "..", "main.js"), "utf8");
-  const sender = { mainFrame: {}, send() {} },
+  const sender = {
+      mainFrame: {},
+      send() {},
+      isCrashed: () => false,
+      isDestroyed: () => false,
+    },
     event = { sender, senderFrame: sender.mainFrame },
     handlers = {};
   const row = {
@@ -721,4 +729,332 @@ test("真实确认后三写均拒，直接中断的两次独立重载禁读且�
     image = structuredClone(r.files);
   }
   assert.deepEqual(actual, [deniedAccess, deniedAccess]);
+});
+
+for (const cmd of ["pauseIndex", "clearIndex"]) {
+  test(cmd + " 询问前先持久禁读，正常取消仅撤销本次保护", async () => {
+    const t = fixture();
+    t.i.sync(t.lib);
+    let seen = 0;
+    const c = channel(t, async () => {
+      seen++;
+      assert.equal(t.files.get(t.p.question), "question:" + t.p.id);
+      assert(t.i.blocked(t.lib));
+      assert(!t.files.has(t.p.stop) && !t.files.has(t.p.request));
+      return false;
+    });
+    const late = t.i.query("old");
+    assert.equal((await c.call(cmd)).data, false);
+    await late;
+    assert.equal(seen, 1);
+    assert(!t.files.has(t.p.question) && t.files.has(t.p.cache));
+    assert.equal((await t.i.query("old")).hits.length, 1);
+  });
+  test(cmd + " 预置失败不显示确认框也不接受清理", async () => {
+    const t = fixture("all");
+    const c = channel(t, async () => assert.fail());
+    assert.match((await c.call(cmd)).error, /未受理/);
+    assert(!t.files.has(t.p.question) && t.files.has(t.p.cache));
+  });
+}
+test("弹窗中断只禁读，两次重载不删除不重建，明确取消才恢复", async () => {
+  const t = fixture();
+  let image;
+  const c = channel(t, async () => {
+    image = structuredClone(t.files);
+    throw Error("cut");
+  });
+  assert.match((await c.call("clearIndex")).error, /cut/);
+  await c.ctx.finishClears();
+  assert.deepEqual(t.files, image);
+  for (let n = 0; n < 2; n++) {
+    const r = restart(image),
+      d = channel(r);
+    await r.i.resume(r.lib);
+    r.i.sync(r.lib);
+    const q = await r.i.query("");
+    assert(q.awaiting && q.paused && q.residual.includes("待确认"));
+    assert.deepEqual(await access(r, d), deniedAccess);
+    assert.throws(() => r.i.sync(r.lib, "rebuild"), /清理/);
+    await assert.rejects(r.i.stop(r.lib, true), /待确认/);
+    assert.deepEqual(r.files, image);
+    if (n) {
+      assert.equal((await d.call("cancelPending")).data, true);
+      assert.equal((await r.i.query("old")).hits.length, 1);
+    }
+  }
+});
+test("待确认重开再次取消询问不能撤旧保护，重新确认后显式重建", async () => {
+  const t = fixture();
+  t.i.prepareClear(t.lib);
+  const r = restart(t.files);
+  let answer = false;
+  const c = channel(r, async () => answer);
+  assert.equal((await c.call("clearIndex")).data, false);
+  assert(r.files.has(r.p.question));
+  answer = true;
+  assert.equal((await c.call("clearIndex")).data, true);
+  assert(!r.files.has(r.p.question) && !r.files.has(r.p.cache));
+  assert.equal(r.files.get(r.p.stop), "paused");
+  assert.deepEqual(await access(r, c), deniedAccess);
+  assert.equal((await c.call("rebuildIndex")).data, true);
+  assert.equal((await r.i.query("old")).hits.length, 1);
+});
+for (const failure of [
+  "write",
+  "foreign",
+  "mode",
+  "link",
+  "parent",
+  "flush",
+  "cancel",
+  "late-cancel",
+  "swap",
+]) {
+  test("待确认异常保全 " + failure, async () => {
+    const t = fixture(),
+      { i, lib, p, files, hooks } = t;
+    let offers = 0;
+    const c = channel(t, async () => {
+      offers++;
+      if (failure === "cancel" || failure === "late-cancel") {
+        let n = 0;
+        hooks.flush = () => {
+          if (++n === (failure === "cancel" ? 1 : 2)) throw Error("EIO");
+        };
+      }
+      if (failure === "swap") hooks.identity = () => 2;
+      return false;
+    });
+    if (["foreign", "mode", "link", "parent"].includes(failure))
+      files.set(
+        p.question,
+        "question:" + (failure === "foreign" ? "b".repeat(64) : p.id),
+      );
+    if (failure === "mode")
+      hooks.mode = (x) => (x === p.question ? 420 : undefined);
+    if (failure === "link") hooks.links = (x) => (x === p.question ? 2 : 1);
+    if (failure === "parent")
+      hooks.mode = (x) => (x === p.dir ? 493 : undefined);
+    if (failure === "write")
+      hooks.write = () => {
+        throw Error("ENOSPC");
+      };
+    if (failure === "flush")
+      hooks.flush = () => {
+        throw Error("EIO");
+      };
+    assert((await c.call("clearIndex")).error);
+    assert.equal(
+      offers,
+      ["cancel", "late-cancel", "swap"].includes(failure) ? 1 : 0,
+    );
+    assert(files.has(p.cache) && !files.has(p.stop) && !files.has(p.request));
+    if (failure !== "write") {
+      assert(
+        i.blocked(lib) && (files.has(p.question) || files.has(p.cancelling)),
+      );
+      const r = restart(files);
+      await r.i.resume(r.lib).catch(() => {});
+      r.i.sync(r.lib);
+      assert(!r.i.worker && r.files.has(p.cache));
+    }
+  });
+}
+for (const kind of ["恢复", "持续拒写", "身份改变", "切库"]) {
+  test("可控关闭仅补交，关库后再退出 " + kind, async () => {
+    const { t, c } = await refuseThree();
+    if (kind !== "持续拒写") delete t.hooks.deny;
+    if (kind === "身份改变") c.row.identity = "other";
+    if (kind === "切库") {
+      const b = { root: "/B", db: { id: "B", rev: 1, items: [] } };
+      c.ctx.lib = b;
+      await t.i.resume(b);
+      t.i.sync(b);
+      assert(t.i.worker && !t.i.blocked(b));
+    }
+    const gate = Promise.withResolvers(),
+      finish = Promise.withResolvers();
+    t.i.closing = gate.promise;
+    let alarms = 0,
+      exits = 0;
+    c.ctx.dialog = { showErrorBox: () => alarms++ };
+    c.ctx.win.close = () => {
+      exits++;
+      finish.resolve();
+    };
+    for (let n = 0; n < 2; n++) c.ctx.closeWithIntent({ preventDefault() {} });
+    await Promise.resolve();
+    assert.equal(exits, 0);
+    assert(!t.files.has(t.p.request));
+    gate.resolve();
+    await finish.promise;
+    c.ctx.closeWithIntent({ preventDefault: () => assert.fail() });
+    const saved = kind === "恢复" || kind === "切库";
+    assert.equal(exits, 1);
+    assert.equal(alarms, saved ? 0 : 1);
+    assert.equal(t.files.has(t.p.request), saved);
+    assert(t.files.has(t.p.cache));
+    let image = t.files;
+    for (let n = 0; n < 2; n++) {
+      const r = restart(image),
+        d = channel(r);
+      await r.i.resume(r.lib);
+      r.i.sync(r.lib);
+      assert.deepEqual(await access(r, d), deniedAccess);
+      assert.equal(r.files.has(r.p.cache), !saved);
+      assert.equal(r.files.has(r.p.question), !saved);
+      assert.equal(r.files.get(r.p.cache + "-unknown"), "keep");
+      image = r.files;
+    }
+  });
+}
+
+test("确认窗口异常消失不解释为取消或已授权删除", async () => {
+  const t = fixture();
+  const c = channel(t, async () => {
+    c.ctx.win.webContents.isCrashed = () => true;
+    return false;
+  });
+  assert.match((await c.call("clearIndex")).error, /窗口已中断/);
+  await c.ctx.finishClears();
+  assert(
+    t.files.has(t.p.question) &&
+      t.files.has(t.p.cache) &&
+      !t.files.has(t.p.request),
+  );
+});
+test("既有停建在取消后保留，可靠意图与询问并存时优先续清", async () => {
+  const t = fixture();
+  t.files.set(t.p.stop, "paused");
+  const c = channel(t, async () => false);
+  assert.equal((await c.call("pauseIndex")).data, false);
+  assert.equal(t.files.get(t.p.stop), "paused");
+  assert(!t.files.has(t.p.question));
+  assert(t.i.blocked(t.lib));
+  t.i.prepareClear(t.lib);
+  t.files.set(t.p.stop, "clearing");
+  const r = restart(t.files);
+  await r.i.resume(r.lib);
+  assert(!r.files.has(r.p.question) && !r.files.has(r.p.cache));
+  assert.equal(r.files.get(r.p.stop), "paused");
+});
+test("正式两错保留备用请求，确认保护不得抢走续清优先级", async () => {
+  const t = fixture("primary"),
+    c = channel(t);
+  assert.match((await c.call("clearIndex")).error, /未完成/);
+  assert(t.files.has(t.p.question) && t.files.has(t.p.request));
+  assert.match((await c.call("cancelPending")).error, /没有可取消/);
+  const r = restart(t.files);
+  await r.i.resume(r.lib);
+  assert.equal(r.files.get(r.p.stop), "paused");
+  assert(
+    !r.files.has(r.p.cache) &&
+      !r.files.has(r.p.question) &&
+      !r.files.has(r.p.request),
+  );
+});
+test("关窗之外的退出等待关库，恢复写入只提交请求，不递归退出", async () => {
+  const { t, c } = await refuseThree();
+  delete t.hooks.deny;
+  const done = Promise.withResolvers();
+  c.ctx.win.isDestroyed = () => true;
+  c.ctx.app = {
+    quit() {
+      c.ctx.closeWithIntent({ preventDefault: () => assert.fail() });
+      done.resolve();
+    },
+  };
+  c.ctx.closeWithIntent({ preventDefault() {} });
+  await done.promise;
+  assert(t.files.has(t.p.request) && t.files.has(t.p.cache));
+});
+test("取消改名后刷盘失败且拒绝创建文件，两个独立重载仍禁读", async () => {
+  const t = fixture(),
+    c = channel(t, async () => {
+      let n = 0;
+      t.hooks.flush = () => {
+        if (++n === 1) {
+          t.hooks.deny = () => true;
+          throw Error("EIO");
+        }
+      };
+      return false;
+    });
+  assert.match((await c.call("clearIndex")).error, /EIO/);
+  assert(t.files.has(t.p.cancelling));
+  for (let n = 0; n < 2; n++) {
+    const r = restart(t.files);
+    await r.i.resume(r.lib);
+    r.i.sync(r.lib);
+    assert(
+      !r.i.worker && r.files.has(r.p.cache) && r.files.has(r.p.cancelling),
+    );
+    if (n) assert.equal((await channel(r).call("cancelPending")).data, true);
+  }
+});
+
+test("取消落点竞入，两个同值保护也不得择一接管", async () => {
+  const t = fixture(),
+    c = channel(t, async () => {
+      t.hooks.publish = () =>
+        t.files.set(t.p.cancelling, t.files.get(t.p.question));
+      return false;
+    });
+  assert.match((await c.call("clearIndex")).error, /EEXIST/);
+  const r = restart(t.files);
+  await assert.rejects(r.i.resume(r.lib), /冲突/);
+  r.i.sync(r.lib);
+  assert(
+    !r.i.worker &&
+      r.files.has(r.p.question) &&
+      r.files.has(r.p.cancelling) &&
+      r.files.has(r.p.cache),
+  );
+  assert.throws(() => r.i.sync(r.lib, "rebuild"), /清理/);
+});
+test("预置后登记被换，拒绝提交或清退", async () => {
+  const t = fixture(),
+    c = channel(t, async () => {
+      c.row.secret = "other";
+      return true;
+    });
+  assert.match((await c.call("clearIndex")).error, /绑定/);
+  await c.ctx.finishClears();
+  assert(t.files.has(t.p.question) && t.files.has(t.p.cache));
+  assert(!t.files.has(t.p.stop) && !t.files.has(t.p.request));
+});
+test("助手询问、取消与正式请求不能混用命令或落点", () => {
+  const dir = "/private/index-" + "a".repeat(64),
+    tmp = join(dir, "guard-" + require("node:crypto").randomUUID() + ".tmp"),
+    q = join(dir, "guard.pending");
+  const calls = [];
+  const g = load("guard.js", {
+    "./chunks": {},
+    "node:fs": {
+      lstatSync: (p) => ({
+        dev: 1n,
+        ino: p === dir ? 2n : 3n,
+        birthtimeNs: 5n,
+        mode: p === dir ? 448n : 384n,
+        nlink: 1n,
+        uid: 501n,
+        isFile: () => p !== dir,
+        isDirectory: () => p === dir,
+      }),
+    },
+    "node:child_process": {
+      execFileSync: (path, args) => {
+        assert.equal(path, "/app/publish");
+        calls.push(args[0]);
+      },
+    },
+  });
+  assert.throws(() => g.publishRequest(dir, tmp));
+  assert.throws(() => g.publishRequest(dir, tmp, "cancel"));
+  assert.throws(() => g.publishRequest(dir, q, "clear"));
+  assert.throws(() => g.publishRequest(dir, q, "guard"));
+  g.publishRequest(dir, tmp, "guard");
+  g.publishRequest(dir, q, "cancel");
+  assert.deepEqual(calls, ["guard-request", "cancel-request"]);
 });

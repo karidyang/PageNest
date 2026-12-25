@@ -6,6 +6,8 @@ const { hash } = require("./chunks");
 const offline = { done: 0, total: 0, errors: [], hits: [], failed: true };
 // 登记预检和当前窗口使用不同实例。只共享已确认且未完成的撤权，键同时绑定配置、规范根和库 ID。
 const revoked = new Set();
+// 取消与清理授权必须分开；即使取消落盘和恢复写入同时失败，也不能让本进程改走自动清理。
+const uncertain = new Set();
 const suffixes = ["", "-journal", "-wal", "-shm"];
 function present(path) {
   return !!fs.lstatSync(path, { throwIfNoEntry: false });
@@ -38,6 +40,8 @@ class ContentIndex {
       dir,
       stop: join(this.profile, "paused-" + id),
       request: join(dir, "clear.pending"),
+      question: join(dir, "guard.pending"),
+      cancelling: join(dir, "cancel.pending"),
       cache: join(dir, "content.sqlite"),
       legacy: join(this.profile, "content-v1-" + id + ".sqlite"),
     };
@@ -51,8 +55,8 @@ class ContentIndex {
     this.verifyRequest(request, id);
     return true;
   }
-  verifyRequest(path, id) {
-    const expected = "clearing:" + id;
+  verifyRequest(path, id, kind = "clear") {
+    const expected = (kind === "guard" ? "question:" : "clearing:") + id;
     try {
       const s = check(path);
       if (
@@ -68,52 +72,200 @@ class ContentIndex {
     }
     throw Error("清理请求归属不明，请保留并人工核对 " + path);
   }
+  // 同一分区的两种凭据只共用独占发布机制，询问中的状态从不授予删除权。
+  publish(lib, kind) {
+    const { dir, id, question, request } = this.paths(lib);
+    const tmp = join(
+      dir,
+      kind + "-" + require("node:crypto").randomUUID() + ".tmp",
+    );
+    const asking = kind === "guard";
+    try {
+      fs.writeFileSync(tmp, (asking ? "question:" : "clearing:") + id, {
+        flag: "wx",
+        mode: 0o600,
+        flush: true,
+      });
+      this.verifyRequest(tmp, id, kind);
+      guard.publishRequest(dir, tmp, kind);
+      guard.flush(dir);
+      this.verifyRequest(asking ? question : request, id, kind);
+    } catch (error) {
+      throw Error(error.message + " · 请人工核对临时件 " + tmp);
+    }
+  }
   rememberClear(lib) {
-    const { dir, request, id } = this.paths(lib);
+    const { dir } = this.paths(lib);
     if (!present(dir)) {
       fs.mkdirSync(dir, { mode: 0o700 });
       guard.flush(this.profile);
     }
-    if (!this.clearRequest(lib)) {
-      // 直接写最终名会把短写永久变成未知请求。只有核准的完整临时件才可独占发布。
-      const tmp = join(
-        dir,
-        "clear-" + require("node:crypto").randomUUID() + ".tmp",
+    if (!this.clearRequest(lib)) this.publish(lib, "clear");
+  }
+  privateParent() {
+    const parent = fs.lstatSync(this.profile);
+    if (
+      !parent.isDirectory() ||
+      parent.uid !== process.getuid() ||
+      parent.mode & 0o022 ||
+      fs.realpathSync(this.profile) !== this.profile
+    )
+      throw Error("请核对缓存父目录 " + this.profile);
+  }
+  privateFolder(dir) {
+    this.privateParent();
+    if ((check(dir, true).mode & 0o7777) !== 0o700)
+      throw Error("请核对私有缓存目录 " + dir);
+    return guard.owned(dir, true);
+  }
+  questionFile(lib) {
+    const { question, cancelling } = this.paths(lib);
+    if (!present(cancelling)) return question;
+    if (present(question))
+      throw Error(
+        "待确认凭据冲突，请人工核对 " + question + " · " + cancelling,
+      );
+    return cancelling;
+  }
+  questionId(lib) {
+    const { dir, id } = this.paths(lib);
+    const question = this.questionFile(lib);
+    if (!present(question)) return null;
+    const folder = this.privateFolder(dir),
+      file = guard.owned(question);
+    this.verifyRequest(question, id, "guard");
+    if (folder !== this.privateFolder(dir) || file !== guard.owned(question))
+      throw Error("待确认凭据变化，请人工核对 " + question);
+    return folder + "/" + file;
+  }
+  prepareClear(lib) {
+    const { dir } = this.paths(lib);
+    this.privateParent();
+    const previous = this.diskStop(lib);
+    if (previous === "clearing") {
+      if (present(dir)) guard.flush(dir);
+      guard.flush(this.profile);
+      return null;
+    }
+    if (!present(dir)) fs.mkdirSync(dir, { mode: 0o700 });
+    const folder = this.privateFolder(dir);
+    const existing = this.questionId(lib);
+    if (!existing) this.publish(lib, "guard");
+    else {
+      const fd = fs.openSync(
+        this.questionFile(lib),
+        fs.constants.O_RDWR | fs.constants.O_NOFOLLOW,
       );
       try {
-        fs.writeFileSync(tmp, "clearing:" + id, {
-          flag: "wx",
-          mode: 0o600,
-          flush: true,
-        });
-        this.verifyRequest(tmp, id);
-        guard.publishRequest(dir, tmp);
-        guard.flush(dir);
-        this.verifyRequest(request, id);
-      } catch (error) {
-        // 崩溃后没有临时件的创建凭据，不能凭文件名前缀接管或清扫。
-        throw Error(error.message + " · 请人工核对临时件 " + tmp);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
       }
     }
+    guard.flush(dir);
+    guard.flush(this.profile);
+    const identity = this.questionId(lib);
+    if (
+      !identity ||
+      folder !== this.privateFolder(dir) ||
+      (existing && identity !== existing)
+    )
+      throw Error("待确认凭据变化");
+    uncertain.delete(this.paths(lib).stop);
+    return { identity, created: !existing };
+  }
+  checkQuestion(lib, token) {
+    if (
+      token
+        ? this.questionId(lib) !== token.identity
+        : this.diskStop(lib) !== "clearing"
+    )
+      throw Error("清理凭据变化，请核对后重试");
+  }
+  removeQuestion(lib, identity, cancel = false) {
+    const { dir, question, cancelling, stop } = this.paths(lib);
+    const verify = () => {
+      if (!identity || this.questionId(lib) !== identity)
+        throw Error("待确认凭据变化，请人工核对 " + dir);
+    };
+    verify();
+    // 取消先独占改名并持久化。此时只要中断，新旧两个固定位置都能禁读，均不代表同意清理。
+    if (cancel && present(question))
+      guard.publishRequest(dir, question, "cancel");
+    guard.flush(dir);
+    verify();
+    const file = this.questionFile(lib);
+    if (cancel && file !== cancelling) throw Error("取消尚未提交，请重试");
+    fs.unlinkSync(file);
+    try {
+      guard.flush(dir);
+      if (present(question) || present(cancelling))
+        throw Error("待确认凭据已变化");
+    } catch (error) {
+      if (cancel && !present(question) && !present(cancelling)) {
+        uncertain.add(stop);
+        try {
+          this.publish(lib, "guard");
+        } catch (e) {
+          throw Error(
+            "取消已提交但无法确认保护件退役，请保留现场并重试 " +
+              dir +
+              " · " +
+              e.message,
+          );
+        }
+      }
+      throw error;
+    }
+    uncertain.delete(stop);
+  }
+  cancelClear(lib, token) {
+    if (this.stopState(lib) !== "question")
+      throw Error("没有可取消的待确认请求");
+    this.removeQuestion(lib, token.identity, true);
+  }
+  needsHandoff(lib) {
+    return revoked.has(this.paths(lib).stop);
+  }
+  // 退出只补交已确认的请求，不能在退出路径替用户删除任何一代缓存。
+  handoff(lib, token) {
+    if (!this.needsHandoff(lib)) return;
+    const { dir } = this.paths(lib);
+    if (this.diskStop(lib) !== "clearing") {
+      this.checkQuestion(lib, token);
+      this.rememberClear(lib);
+    }
+    if (present(dir)) guard.flush(dir);
+    guard.flush(this.profile);
+    if (this.diskStop(lib) !== "clearing") throw Error("清理请求未能持久化");
   }
   stopState(lib) {
     const stored = this.diskStop(lib);
-    return revoked.has(this.paths(lib).stop) ? "clearing" : stored;
+    const { stop } = this.paths(lib);
+    if (revoked.has(stop) || stored === "clearing") return "clearing";
+    return uncertain.has(stop) ? "question" : stored;
   }
   diskStop(lib) {
     const { stop } = this.paths(lib);
     const pending = this.clearRequest(lib);
-    if (!present(stop)) return pending ? "clearing" : null;
+    const asking = this.questionId(lib);
+    if (!present(stop))
+      return pending ? "clearing" : asking ? "question" : null;
     const s = check(stop);
     if (s.size > 8) throw Error("停建标记异常 " + stop);
     const value = fs.readFileSync(stop, "utf8");
     if (!["paused", "clearing"].includes(value))
       throw Error("停建标记异常 " + stop);
-    return pending ? "clearing" : value;
+    return pending || value === "clearing"
+      ? "clearing"
+      : asking
+        ? "question"
+        : value;
   }
   checkTransfer(previous, next, from) {
     // 只有刚核准的当前根代表用户意图；历史根在退役清理后也有 paused。
     const { dir, legacy } = this.paths(next);
+    if (from === "question") throw Error("请先在原位置处理待确认清理");
     const target = this.stopState(next);
     if (this.stopState(previous) !== from)
       throw Error("确认期间停建状态变化，请重新定位");
@@ -183,7 +335,12 @@ class ContentIndex {
     this.rev = null;
   }
   async temporary(lib, name, bytes, fn) {
-    if (this.lib !== lib || !this.worker || this.rev !== lib.db.rev)
+    if (
+      this.blocked(lib) ||
+      this.lib !== lib ||
+      !this.worker ||
+      this.rev !== lib.db.rev
+    )
       throw Error("索引会话已失效");
     const worker = this.worker;
     const task = guard.staged(this.paths(lib).dir, "excerpt", name, bytes, fn);
@@ -194,20 +351,27 @@ class ContentIndex {
     } finally {
       this.temporaryJobs.delete(task);
     }
-    if (this.worker !== worker || this.rev !== lib.db.rev)
+    if (this.blocked(lib) || this.worker !== worker || this.rev !== lib.db.rev)
       throw Error("资料库已变化");
     return result;
   }
   sync(lib, action) {
     if (!lib) return;
-    const { id, dir, cache, stop, request } = this.paths(lib);
+    const { id, dir, cache, stop, request, question, cancelling } =
+      this.paths(lib);
     // 写入标记本身也可能失败；仅看磁盘会让 IPC 的 finally 重启旧任务。
     if (this.stopping || this.failures.has(stop)) {
       if (action === "rebuild") throw Error("清理尚未完成，请重新清理残留");
       return;
     }
     if (this.unavailable.has(stop) && !action) return;
-    const stopped = revoked.has(stop) || present(stop) || present(request);
+    const stopped =
+      uncertain.has(stop) ||
+      revoked.has(stop) ||
+      present(stop) ||
+      present(request) ||
+      present(question) ||
+      present(cancelling);
     if (this.lib !== lib || !this.worker || stopped) {
       this.close();
       this.lib = lib;
@@ -294,13 +458,16 @@ class ContentIndex {
   }
   blocked(lib) {
     if (!lib || this.stopping) return true;
-    const { stop, request } = this.paths(lib);
+    const { stop, request, question, cancelling } = this.paths(lib);
     return (
+      uncertain.has(stop) ||
       revoked.has(stop) ||
       this.failures.has(stop) ||
       this.unavailable.has(stop) ||
       present(stop) ||
-      present(request)
+      present(request) ||
+      present(question) ||
+      present(cancelling)
     );
   }
   // 只有主进程完成库登记和根身份核对后才能调用；查询本身绝不触发删除。
@@ -308,7 +475,9 @@ class ContentIndex {
     const { stop } = this.paths(lib);
     this.lib = lib;
     try {
-      if (this.stopState(lib) === "clearing") return await this.stop(lib, true);
+      const state = this.stopState(lib);
+      if (state === "question") return;
+      if (state === "clearing") return await this.stop(lib, true);
       for (const root of lib.priorRoots || [])
         await this.stop({ root, db: lib.db }, true);
     } catch (e) {
@@ -316,7 +485,16 @@ class ContentIndex {
       throw e;
     }
   }
-  async stop(lib, clear) {
+  async stop(lib, clear, token) {
+    if (
+      (present(this.paths(lib).question) ||
+        present(this.paths(lib).cancelling) ||
+        uncertain.has(this.paths(lib).stop)) &&
+      this.stopState(lib) === "question"
+    ) {
+      if (!token) throw Error("待确认，不能自动清理");
+      this.checkQuestion(lib, token);
+    }
     if (this.stopping) throw Error("正在清理，请稍后重试");
     this.stopping = true;
     // 在任何可失败的磁盘操作之前撤销消息代次，先禁读，等线程及摘录退出后才删除。
@@ -338,6 +516,9 @@ class ContentIndex {
   }
   async cleanPartition(lib, closeCurrent = false) {
     const { dir, cache, legacy, stop, request } = this.paths(lib);
+    const question = this.questionId(lib);
+    if ((question || uncertain.has(stop)) && this.stopState(lib) === "question")
+      throw Error("待确认，不能自动清理");
     const mark = (value) => {
       if (present(stop)) {
         check(stop);
@@ -362,7 +543,9 @@ class ContentIndex {
         }
       } catch (e) {
         fallback =
-          "无法确认分区清理请求，下次启动可能恢复索引 " +
+          (question
+            ? "清理请求未提交，重开后请处理待确认状态 "
+            : "无法确认分区清理请求，下次启动可能恢复索引 ") +
           request +
           " · " +
           e.message;
@@ -383,6 +566,7 @@ class ContentIndex {
       if (closeCurrent) await this.close();
     }
     // 重开也要走同一持久化关口。正式 clearing 已落盘且关库成功后，才可以移除已核对的请求。
+    if (question) this.removeQuestion(lib, question);
     if (this.clearRequest(lib)) {
       fs.unlinkSync(request);
       guard.flush(dir);
@@ -420,6 +604,7 @@ class ContentIndex {
       try {
         mark("paused");
         revoked.delete(stop);
+        uncertain.delete(stop);
       } catch (e) {
         mark("clearing");
         throw e;
@@ -432,19 +617,29 @@ class ContentIndex {
     const generation = this.generation;
     const result = await this.request({ q: String(q).trim().slice(0, 256) });
     if (!this.lib) return result;
-    const { cache, stop } = this.paths(this.lib);
+    const { cache, stop, question, cancelling } = this.paths(this.lib);
     let size = 0;
     for (const s of suffixes)
       try {
         size += check(cache + s).size;
       } catch {}
+    let awaiting = false;
+    try {
+      awaiting =
+        (present(question) || present(cancelling) || uncertain.has(stop)) &&
+        this.stopState(this.lib) === "question";
+    } catch {}
     return {
+      awaiting,
       ...(generation === this.generation ? result : offline),
       cache,
       size,
       paused: this.blocked(this.lib),
       residual:
         this.failures.get(stop) ||
+        (awaiting
+          ? "清理待确认，已禁读停建。请在设置重新确认或取消待确认清理。"
+          : null) ||
         (this.unavailable.has(stop)
           ? "索引或空间回收失败，请核对空间后重建或清理 " + cache
           : undefined),

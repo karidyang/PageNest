@@ -378,17 +378,21 @@ static int locked(int parent,int profile) {
   }
   return 0;
 }
-// 仅用于正式标记写入失败后的独占补写。按目录句柄限定分区，不能借此替换任意目的文件。
+// 询问前的保护不能被当成删除授权。命令、前缀、内容和独占落点必须成套匹配。
 static int requestIdentity(const struct stat *s,const char *expected){
   char tag[128];
   snprintf(tag,sizeof tag,"%llu:%llu:%lld%09ld",(unsigned long long)s->st_dev,
     (unsigned long long)s->st_ino,(long long)s->st_birthtimespec.tv_sec,s->st_birthtimespec.tv_nsec);
   return s->st_uid==getuid()&&!strcmp(tag,expected);
 }
-static int clearRequest(const char *path,const char *folder,const char *name,const char *file){
+enum requestKind { Clear, Guard, Cancel };
+static int publishRequest(enum requestKind kind,const char *path,const char *folder,const char *name,const char *file){
   const char *leaf=strrchr(path,'/');
+  const char *dest=kind==Cancel?"cancel.pending":kind==Guard?"guard.pending":"clear.pending";
   if(!leaf||strncmp(leaf+1,"index-",6)||strlen(leaf+7)!=64||
-     strspn(leaf+7,"0123456789abcdef")!=64||strlen(name)!=46||strncmp(name,"clear-",6)||
+     strspn(leaf+7,"0123456789abcdef")!=64)return 64;
+  if(kind==Cancel){if(strcmp(name,"guard.pending"))return 64;}
+  else if(strlen(name)!=46||strncmp(name,kind==Guard?"guard-":"clear-",6)||
      strspn(name+6,"0123456789abcdef-")!=36||strcmp(name+42,".tmp"))return 64;
   int dir=open(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW_ANY);
   struct stat s;
@@ -397,13 +401,15 @@ static int clearRequest(const char *path,const char *folder,const char *name,con
   char bytes[74];
   if(fd<0||fstat(fd,&s)||!S_ISREG(s.st_mode)||s.st_nlink!=1||(s.st_mode&07777)!=0600||
      !requestIdentity(&s,file)||read(fd,bytes,sizeof bytes)!=73||
-     memcmp(bytes,"clearing:",9)||memcmp(bytes+9,leaf+7,64)||!samePath(dir,path)||
+     memcmp(bytes,kind==Clear?"clearing:":"question:",9)||memcmp(bytes+9,leaf+7,64)||!samePath(dir,path)||
      fstatat(dir,name,&s,AT_SYMLINK_NOFOLLOW)||!requestIdentity(&s,file)||s.st_nlink!=1||
-     renameatx_np(dir,name,dir,"clear.pending",RENAME_EXCL|RENAME_NOFOLLOW_ANY)||fsync(dir))return 81;
+     renameatx_np(dir,name,dir,dest,RENAME_EXCL|RENAME_NOFOLLOW_ANY)||fsync(dir))return 81;
   return 0;
 }
 int main(int n,char **v) {
-  if(n==6&&!strcmp(v[1],"clear-request"))return clearRequest(v[2],v[3],v[4],v[5]);
+  if(n==6&&!strcmp(v[1],"clear-request"))return publishRequest(Clear,v[2],v[3],v[4],v[5]);
+  if(n==6&&!strcmp(v[1],"guard-request"))return publishRequest(Guard,v[2],v[3],v[4],v[5]);
+  if(n==6&&!strcmp(v[1],"cancel-request"))return publishRequest(Cancel,v[2],v[3],v[4],v[5]);
   if(n<4)return 64;
   caller=getppid();parentPath=v[2];profilePath=n==7?v[4]:NULL;
   sessionId=n==7?v[6]:NULL;

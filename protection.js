@@ -453,6 +453,10 @@ async function registered(p, root, confirm, protect = (run) => run()) {
       const { ContentIndex } = require("./content");
       approval.index = new ContentIndex(p);
       approval.state = approval.index.stopState({ root: old.root, db });
+      ensure(
+        approval.state !== "question",
+        "清理待确认，请将资料库放回原位置后重新确认或取消",
+      );
     }
     ensure(digest(proof.db) === digest(db), "预检期间清单已变化");
     await unchanged(p, approval, root, db);

@@ -60,6 +60,7 @@ async function setup(state, disk) {
   const write = (p, s) => files.set(p, { ino: ++serial, s });
   const fs = {
     constants: { O_RDWR: 2, R_OK: 4, X_OK: 1 },
+    realpathSync: (p) => p,
     lstatSync(p, o) {
       if (!files.has(p)) {
         if (o?.throwIfNoEntry === false) return;
@@ -71,7 +72,7 @@ async function setup(state, disk) {
         isFile: () => s !== null,
         nlink: 1,
         uid: 501,
-        mode: 384,
+        mode: s === null ? 448 : 384,
         dev: 3,
         ino,
         size: s?.length,
@@ -144,8 +145,9 @@ async function setup(state, disk) {
     "node:worker_threads": { Worker },
     "./guard": {
       clean() {},
-      publishRequest(dir, tmp) {
-        const to = join(dir, "clear.pending");
+      owned: (p) => files.get(p).ino,
+      publishRequest(dir, tmp, kind = "clear") {
+        const to = join(dir, kind + ".pending");
         assert(!files.has(to));
         fs.renameSync(tmp, to);
       },
@@ -925,4 +927,40 @@ test("原请求已改名但目录刷盘失败，重载后必须重新刷盘才�
     assert.equal(fresh.starts(), 0);
   }
   await verifyRestarts(disk, "/B");
+});
+
+test("只留询问保护时拒绝迁址，原位置取消后可重开", async () => {
+  const t = await setup(null);
+  t.move("/A");
+  t.files.set(profile, { s: null, ino: 900 });
+  const token = t.origin.prepareClear(t.original);
+  t.move("/B");
+  const fresh = await setup(null, t.snapshot());
+  await assert.rejects(
+    fresh.relocate(async () => assert.fail()),
+    /待确认/,
+  );
+  assert.equal(t.raw(), fresh.raw());
+  assert(!fresh.files.has(t.paths("/B").stop));
+  fresh.move("/A");
+  const { i, lib } = await fresh.boot();
+  assert(!i.worker);
+  i.cancelClear(lib, token);
+  i.sync(lib);
+  assert(i.worker);
+  await i.close();
+});
+test("询问保护后明确确认且三写拒绝，迁址先交接已确认意图", async () => {
+  const t = await setup(null);
+  t.move("/A");
+  t.files.set(profile, { s: null, ino: 900 });
+  const token = t.origin.prepareClear(t.original);
+  t.fail("deny-all");
+  await assert.rejects(t.origin.stop(t.original, true, token), /未完成/);
+  t.fail(null);
+  t.move("/B");
+  await t.relocate();
+  assert(t.files.has(t.paths("/A").request));
+  assert.equal(t.read(t.paths("/B").stop), "clearing");
+  await verifyRestarts(t.snapshot(), "/B");
 });
