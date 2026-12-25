@@ -2253,15 +2253,22 @@ async function act(a) {
     case "pauseIndex":
     case "clearIndex":
     case "retryIndex":
-    case "rebuildIndex":
+    case "rebuildIndex": {
+      const session = accessToken,
+        started = indexGeneration;
       if ($("indexState")) $("indexState").textContent = "正在准备索引…";
-      try {
-        await call(cmd);
-      } finally {
-        if (modal === "search") lookup();
-        else if (page === "settings") render();
-      }
+      const reply = await desktop.request(cmd);
+      // 即使预置报错也可能已发布保护。必须先撤回旧视图，再把错误交给提示层。
+      const generation =
+        reply.disabled?.generation ?? reply.indexGeneration ?? started;
+      if (session !== accessToken || generation < indexGeneration) return;
+      if (reply.disabled) disableIndex(reply.disabled);
+      else indexGeneration = generation;
+      if (modal === "search") lookup();
+      else if (page === "settings") render();
+      unwrap(reply);
       break;
+    }
     case "hit":
       await showDetail(
         x,

@@ -8,7 +8,8 @@ contextBridge.exposeInMainWorld("desktop", {
       : ipcRenderer.invoke("library", cmd, arg),
   inspect: (file) =>
     ipcRenderer.invoke("library", "describe", webUtils.getPathForFile(file)),
-  indexDisabled: (fn) => ipcRenderer.on("indexDisabled", () => fn()),
+  indexDisabled: (fn) =>
+    ipcRenderer.on("indexDisabled", (_, stamp) => fn(stamp)),
   progress: (fn) => ipcRenderer.on("progress", (_, s) => fn(s)),
   migration: (fn) =>
     ipcRenderer.on("migration", (_, token, state) => fn(token, state)),

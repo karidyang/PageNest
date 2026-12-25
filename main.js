@@ -123,6 +123,7 @@ async function activate(next) {
 async function state() {
   return {
     accessToken,
+    indexGeneration: content.generation,
     db: lib.db,
     root: lib.root,
     snapshotTime:
@@ -653,7 +654,7 @@ async function clearBinding(current, expected) {
   );
   return row.identity;
 }
-async function requestClear(cmd) {
+async function requestClear(cmd, reply) {
   const current = lib;
   const owner = win.webContents;
   const checkWindow = () =>
@@ -668,7 +669,10 @@ async function requestClear(cmd) {
   const disable = () => {
     models.cancel();
     content.suspend();
-    if (!win.isDestroyed() && !owner.isDestroyed()) owner.send("indexDisabled");
+    // 通知和请求应答可能先后颠倒。两路都带撤权当刻的会话和代次，不能在收尾后重取。
+    reply.disabled = { token: accessToken, generation: content.generation };
+    if (!win.isDestroyed() && !owner.isDestroyed())
+      owner.send("indexDisabled", reply.disabled);
   };
   const cancel = async (token) => {
     const warning = content.cancelClear(current, token);
@@ -795,12 +799,17 @@ ipcMain.handle("library", async (e, cmd, arg) => {
     busy = true;
     cancelled = false;
   }
+  const reply = {};
   try {
-    if (["clearIndex", "pauseIndex", "cancelPending"].includes(cmd))
-      return { data: await requestClear(cmd) };
+    if (["clearIndex", "pauseIndex", "cancelPending"].includes(cmd)) {
+      reply.data = await requestClear(cmd, reply);
+      if (cmd === "cancelPending" && reply.data)
+        reply.indexGeneration = content.generation;
+      return reply;
+    }
     if (cmd === "rebuildIndex" || cmd === "retryIndex") {
       content.sync(lib, cmd === "rebuildIndex" ? "rebuild" : "retry");
-      return { data: true };
+      return { data: true, indexGeneration: content.generation };
     }
     // 写入尚未落盘时就撤销旧任务的提交权，失败后也按当前清单重新建立会话。
     if (
@@ -825,7 +834,7 @@ ipcMain.handle("library", async (e, cmd, arg) => {
       await protection.bind(config, lib);
     return { data };
   } catch (error) {
-    return { error: message(error) };
+    return { ...reply, error: message(error) };
   } finally {
     if (!readOnly) {
       busy = false;

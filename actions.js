@@ -71,7 +71,7 @@ function persist() {
     );
 }
 function ready(s) {
-  if (!s) return;
+  if (!s || s.indexGeneration < indexGeneration) return;
   if (!s.db) {
     setup = s;
     render();
@@ -80,6 +80,7 @@ function ready(s) {
   }
   closeDialog();
   accessToken = s.accessToken || accessToken;
+  indexGeneration = s.indexGeneration;
   sync(s.db);
   device.lib = { path: s.root, free: gb(s.free), snapshotTime: s.snapshotTime };
   let last = {};
@@ -436,7 +437,17 @@ function attachmentList(r) {
   );
 }
 let previewGeneration = 0;
-desktop.indexDisabled(() => {
+let indexGeneration = -1;
+function disableIndex(stamp) {
+  // 同库重开会更换会话，原地重建只推进代次。两者都要核对，重复事件也不能取消新任务。
+  if (
+    !stamp ||
+    stamp.token !== accessToken ||
+    !Number.isSafeInteger(stamp.generation) ||
+    stamp.generation <= indexGeneration
+  )
+    return;
+  indexGeneration = stamp.generation;
   // 已发出的预览或检索响应可能晚于清空确认到达，先让旧视图与模型任务失效。
   previewGeneration++;
   lookupToken++;
@@ -444,7 +455,8 @@ desktop.indexDisabled(() => {
   stopAnalysis();
   if (modal === "search") lookup();
   if (modal === "detail") closeDialog();
-});
+}
+desktop.indexDisabled(disableIndex);
 function loadAttachments(r) {
   const generation = previewGeneration;
   for (const f of r.files) {

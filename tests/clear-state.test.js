@@ -678,6 +678,7 @@ function channel(t, answer = async () => true) {
     ctx,
     row,
     call: (cmd, arg) => handlers.library(event, cmd, arg),
+    model: (cmd, arg) => handlers.models(event, cmd, arg),
     suggest: () => handlers.models(event, "suggest", { includeText: true }),
   };
 }
@@ -1157,6 +1158,7 @@ function oldView(modal) {
   let notify;
   const ctx = {
     modal,
+    accessToken: "t",
     analysisJob: {},
     draft: [],
     modelCall: () => {},
@@ -1198,9 +1200,9 @@ for (const cmd of ["pauseIndex", "clearIndex"])
         const views = ["detail", "search"].map(oldView);
         let cancelled = 0;
         c.ctx.models.cancel = () => cancelled++;
-        c.ctx.win.webContents.send = (name) => {
+        c.ctx.win.webContents.send = (name, stamp) => {
           assert.equal(name, "indexDisabled");
-          for (const v of views) v.notify();
+          for (const v of views) v.notify(stamp);
         };
         t.i.sync(t.lib);
         const { prepareAttachments } = load("ai-content.js", {
@@ -1447,6 +1449,11 @@ async function delayedView() {
           if (name === "indexDisabled") listener = fn;
         },
         async invoke(name, cmd, arg) {
+          if (name === "models") {
+            assert.equal(cmd, "cancel");
+            cancels++;
+            return c.model(cmd, arg);
+          }
           assert.equal(name, "library");
           const reply = await c.call(cmd, arg);
           if (!hold) return reply;
@@ -1467,11 +1474,6 @@ async function delayedView() {
     analysisJob: null,
     draft: [],
     window: { addEventListener() {} },
-    modelCall: (cmd) => {
-      assert.equal(cmd, "cancel");
-      cancels++;
-      c.ctx.models.cancel();
-    },
     $: (id) => nodes[id] ?? {},
     get() {},
     fmtTime() {},
@@ -1501,6 +1503,7 @@ async function delayedView() {
         "async function act(",
         'document.addEventListener("click"',
       ),
+      section("model-ui", "const modelCall =", "function providerLabel("),
       section("model-ui", "function stopAnalysis(", "function modelButtons("),
     ].join("\n"),
     ui,
@@ -1693,4 +1696,63 @@ for (const phase of ["prepare", "revalidate", "return"])
     assert((await b).data);
     assert.equal(attempts, phase === "return" ? 2 : 1);
     assert.deepEqual(v.snapshot(), current);
+  });
+test("通知先到仍撤回当前授权，应答迟到不影响切回原根的新任务", async () => {
+  const v = await delayedView();
+  const old = await v.c.ctx.state();
+  v.show("detail");
+  v.hold(true);
+  v.t.hooks.flush = () => {
+    throw Error("EIO");
+  };
+  const stale = v.ui.act("clearIndex");
+  await new Promise((resolve) => setImmediate(resolve));
+  v.events[0]();
+  assert(!v.ui.modal && !v.ui.analysisJob);
+  delete v.t.hooks.flush;
+  v.hold(false);
+  await v.ui.act("cancelPending");
+  v.show("detail");
+  const active = v.snapshot();
+  v.events[0]();
+  assert.deepEqual(v.snapshot(), active);
+  await v.open("/A", "A");
+  v.show("detail");
+  const reopened = v.snapshot();
+  v.ui.ready(old);
+  await v.release();
+  await stale;
+  v.events[0]();
+  assert.deepEqual(v.snapshot(), reopened);
+  assert.equal((await v.c.suggest()).data, true);
+});
+test("预置未发布时失败应答不撤当前视图及分析", async () => {
+  const v = await delayedView();
+  v.show("detail");
+  const before = v.snapshot();
+  v.t.hooks.publish = () => {
+    throw Error("EIO");
+  };
+  await assert.rejects(v.ui.act("pauseIndex"), /未受理/);
+  assert.deepEqual(v.snapshot(), before);
+  assert.equal(v.events.length, 0);
+});
+// 三类请求共用主进程的取消入口，旧通知不能向新会话转发取消。
+for (const cmd of ["list", "test", "suggest"])
+  test("迟到通知不打断 B 的本地模型回调 " + cmd, async () => {
+    const v = await delayedView();
+    await v.c.call("pauseIndex");
+    await v.open("/B", "B");
+    v.show("detail");
+    const gate = Promise.withResolvers();
+    v.c.ctx.models.run = async (k) => {
+      assert.equal(k, cmd);
+      return gate.promise;
+    };
+    v.c.ctx.models.cancel = () => gate.resolve(false);
+    const pending = v.c.model(cmd, { includeText: true });
+    v.events[0]();
+    gate.resolve(true);
+    assert.equal((await pending).data, true);
+    assert(v.ui.analysisJob);
   });
