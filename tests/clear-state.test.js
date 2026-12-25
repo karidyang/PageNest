@@ -38,6 +38,7 @@ function fixture(failure) {
   let denied = 0;
   const hooks = {};
   const fs = {
+    realpathSync: (p) => p,
     lstatSync(p, options) {
       if (!files.has(p) && !options)
         throw Object.assign(Error(), { code: "ENOENT" });
@@ -46,7 +47,7 @@ function fixture(failure) {
             isFile: () => !hooks.symlink?.(p) && files.get(p) !== null,
             isDirectory: () => files.get(p) === null,
             uid: hooks.uid?.(p) ?? 501,
-            mode: hooks.mode?.(p) ?? 384,
+            mode: hooks.mode?.(p) ?? (files.get(p) === null ? 448 : 384),
             nlink: hooks.links?.(p) ?? 1,
             size: files.get(p)?.length ?? 0,
           }
@@ -54,6 +55,7 @@ function fixture(failure) {
     },
     readFileSync: (p) => files.get(p),
     writeFileSync(p, x) {
+      if (hooks.deny?.(p, x)) throw Error("EIO");
       if (
         fail === "all" ||
         (fail === "primary" && p.includes("/paused-") && x === "clearing")
@@ -115,9 +117,10 @@ function fixture(failure) {
           hooks.flush?.(dir);
           fault("dir");
         },
-        publishRequest(dir, tmp) {
+        owned: (p) => p,
+        publishRequest(dir, tmp, kind = "clear") {
           hooks.publish?.();
-          const to = join(dir, "clear.pending");
+          const to = join(dir, kind + ".pending");
           if (files.has(to)) throw Error("EEXIST");
           fs.renameSync(tmp, to);
           hooks.published?.();
@@ -127,6 +130,7 @@ function fixture(failure) {
   const { ContentIndex } = fresh();
   const i = new ContentIndex("/private"),
     p = i.paths(lib);
+  files.set("/private", null);
   files.set(p.dir, null);
   files.set(p.cache, "old");
   files.set(p.cache + "-journal", "old");
@@ -612,4 +616,109 @@ test("双拒后主进程拒绝预览与按次勾选，重试并显式重建才�
   assert.equal(await preview(), "old");
   assert.equal((await send()).data, 2);
   await i.close();
+});
+
+// 只替换窗口和登记 I/O，让两个 IPC 入口与旧代访问判断都来自同一版主程序。
+function channel(t, answer = async () => true) {
+  const { i, lib } = t;
+  lib.secret = "synthetic";
+  lib.db.items = [{ files: [{ key: "k", name: "doc.txt" }] }];
+  const code = readFileSync(join(__dirname, "..", "main.js"), "utf8");
+  const sender = { mainFrame: {}, send() {} },
+    event = { sender, senderFrame: sender.mainFrame },
+    handlers = {};
+  const row = {
+    root: lib.root,
+    secret: lib.secret,
+    identity: "3:4:5",
+    checksum: "h",
+    rev: 1,
+  };
+  const ctx = {
+    lib,
+    content: i,
+    config: "/private",
+    busy: false,
+    cancelled: false,
+    accessToken: "t",
+    tickets: new Map(),
+    hash: () => "h",
+    win: { webContents: sender, isDestroyed: () => false },
+    ensure: (ok, m) => {
+      if (!ok) throw Error(m);
+    },
+    message: (e) => e.message,
+    protection: {
+      load: async () => ({ roots: { A: row } }),
+      rootId: async () => "3:4:5",
+    },
+    guard: { manifest: () => true, bytes: () => Buffer.from("old") },
+    confirm: answer,
+    models: { cancel() {}, run: async () => true },
+    ModelError: Error,
+    ipcMain: { handle: (k, f) => (handlers[k] = f), on() {} },
+  };
+  vm.runInNewContext(
+    code.slice(
+      code.indexOf("function activeFile("),
+      code.indexOf("app.commandLine.appendSwitch"),
+    ),
+    ctx,
+  );
+  return {
+    ctx,
+    row,
+    call: (cmd, arg) => handlers.library(event, cmd, arg),
+    suggest: () => handlers.models(event, "suggest", { includeText: true }),
+  };
+}
+async function access(t, c) {
+  const { i, lib } = t;
+  return [
+    (await i.query("old")).hits.length,
+    !!i.worker,
+    await i.validate("k"),
+    !!(await i.excerpt("k", 20, new AbortController().signal)).text,
+    !!(await c.call("preview", { key: "k", token: "t", rev: 1 })).data,
+    !!(await c.suggest()).data,
+  ];
+}
+const deniedAccess = [0, false, false, false, false, false];
+function restart(image) {
+  const t = fixture();
+  t.files.clear();
+  for (const [k, v] of structuredClone(image)) t.files.set(k, v);
+  return t;
+}
+async function refuseThree() {
+  const t = fixture(),
+    order = [];
+  const c = channel(t, async () => {
+    t.hooks.deny = (p) => {
+      order.push(p.includes("/paused-") ? "正式" : "备用");
+      return true;
+    };
+    return true;
+  });
+  t.i.sync(t.lib);
+  assert.deepEqual(await access(t, c), [1, true, true, true, true, true]);
+  assert.match((await c.call("clearIndex")).error, /未完成/);
+  assert.deepEqual(order, ["正式", "备用", "正式"]);
+  assert.deepEqual(await access(t, c), deniedAccess);
+  return { t, c };
+}
+test("真实确认后三写均拒，直接中断的两次独立重载禁读且不得擅删", async () => {
+  const { t } = await refuseThree();
+  let image = structuredClone(t.files);
+  const actual = [];
+  for (let n = 0; n < 2; n++) {
+    const r = restart(image),
+      c = channel(r);
+    await r.i.resume(r.lib);
+    r.i.sync(r.lib);
+    actual.push(await access(r, c));
+    assert(r.files.has(r.p.cache));
+    image = structuredClone(r.files);
+  }
+  assert.deepEqual(actual, [deniedAccess, deniedAccess]);
 });
