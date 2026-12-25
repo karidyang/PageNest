@@ -78,6 +78,7 @@ function fixture(failure) {
     fsyncSync: () => fault("dir"),
     closeSync() {},
     unlinkSync(p) {
+      hooks.unlink?.(p);
       if (!files.has(p)) throw Object.assign(Error(), { code: "ENOENT" });
       calls.push(p);
       files.delete(p);
@@ -844,7 +845,23 @@ for (const failure of [
       hooks.flush = () => {
         throw Error("EIO");
       };
-    assert((await c.call("clearIndex")).error);
+    const warnings = [];
+    c.ctx.dialog = { showMessageBox: async (_, o) => warnings.push(o.message) };
+    const result = await c.call("clearIndex");
+    // 二刷发生在独占改名、目录刷盘与身份回核之后，此时取消已提交，不能再捏造待确认请求。
+    if (failure === "late-cancel") {
+      assert.equal(offers, 1);
+      assert.equal(result.data, false);
+      assert.deepEqual(warnings, ["取消已提交"]);
+      assert(
+        !i.blocked(lib) &&
+          files.has(p.cache) &&
+          !files.has(p.request) &&
+          !files.has(p.stop),
+      );
+      return;
+    }
+    assert(result.error);
     assert.equal(
       offers,
       ["cancel", "late-cancel", "swap"].includes(failure) ? 1 : 0,
@@ -1097,7 +1114,8 @@ for (const cmd of ["pauseIndex", "clearIndex", "cancelPending"]) {
     t.i.sync(t.lib);
     if (cmd === "cancelPending") t.i.prepareClear(t.lib);
     const reply = await c.call(cmd);
-    assert.equal(flushes, 2);
+    // 二刷仍在删名后失败。修复版只多一次补刷，不再申请创建文件。
+    assert.equal(flushes, 3);
     assert(
       !t.files.has(t.p.question) &&
         !t.files.has(t.p.cancelling) &&
@@ -1240,3 +1258,150 @@ for (const cmd of ["pauseIndex", "clearIndex"])
       },
     );
   }
+
+for (const paused of [false, true])
+  test(
+    "取消已提交后删名即中断，两次独立重载恢复原停建值 " + paused,
+    async () => {
+      const t = fixture();
+      if (paused) t.files.set(t.p.stop, "paused");
+      let image,
+        flushes = 0;
+      const c = channel(t, async () => {
+        t.hooks.flush = () => {
+          if (++flushes === 2) {
+            image = structuredClone(t.files);
+            throw Error("EIO");
+          }
+          if (flushes > 2) throw Error("EIO");
+        };
+        return false;
+      });
+      c.ctx.dialog = { showMessageBox: async () => {} };
+      t.i.sync(t.lib);
+      assert.equal((await c.call("clearIndex")).data, false);
+      assert(
+        image.has(t.p.cache) &&
+          !image.has(t.p.cancelling) &&
+          !image.has(t.p.question),
+      );
+      assert.deepEqual(await cancellationStatus(c), { shown: false, paused });
+      for (let n = 0; n < 2; n++) {
+        const r = restart(image),
+          d = channel(r);
+        await r.i.resume(r.lib);
+        r.i.sync(r.lib);
+        assert.deepEqual(await cancellationStatus(d), { shown: false, paused });
+        assert.deepEqual(
+          await access(r, d),
+          paused ? deniedAccess : [1, true, true, true, true, true],
+        );
+        assert(r.files.has(r.p.cache));
+        image = structuredClone(r.files);
+      }
+    },
+  );
+for (const action of ["cancelPending", "clearIndex"])
+  test("取消已提交但退役残留，设置可继续 " + action, async () => {
+    const t = fixture(),
+      c = channel(t, async () => false);
+    t.hooks.unlink = (p) => {
+      if (p === t.p.cancelling) throw Error("EIO");
+    };
+    assert.match((await c.call("clearIndex")).error, /取消已提交.*残留/);
+    assert.deepEqual(await cancellationStatus(c), {
+      shown: true,
+      paused: true,
+    });
+    assert.deepEqual(await access(t, c), deniedAccess);
+    assert(t.files.has(t.p.cache));
+    let image = t.files;
+    for (let n = 0; n < 2; n++) {
+      const r = restart(image),
+        d = channel(r);
+      await r.i.resume(r.lib);
+      r.i.sync(r.lib);
+      assert.deepEqual(await cancellationStatus(d), {
+        shown: true,
+        paused: true,
+      });
+      if (n) {
+        assert.equal((await d.call(action)).data, true);
+        assert(!r.files.has(r.p.cancelling));
+        assert.equal(r.files.has(r.p.cache), action === "cancelPending");
+        assert.equal(r.i.blocked(r.lib), action === "clearIndex");
+      }
+      image = r.files;
+    }
+  });
+for (const fault of ["folder", "swapped", "foreign", "clearing", "paused"])
+  test("退役后复核保护与停建 " + fault, async () => {
+    const t = fixture(),
+      c = channel(t, async () => {
+        let n = 0;
+        t.hooks.flush = () => {
+          if (++n !== 2) return;
+          if (fault === "folder")
+            t.hooks.identity = (p) => (p === t.p.dir ? 2 : 1);
+          if (fault === "swapped") {
+            t.files.set(t.p.cancelling, "question:" + t.p.id);
+            t.hooks.identity = (p) => (p === t.p.cancelling ? 2 : 1);
+          }
+          if (fault === "foreign") t.files.set(t.p.cancelling, "foreign");
+          if (["paused", "clearing"].includes(fault))
+            t.files.set(t.p.stop, fault);
+          throw Error("EIO");
+        };
+        return false;
+      });
+    c.ctx.dialog = { showMessageBox: async () => {} };
+    t.i.sync(t.lib);
+    const reply = await c.call("pauseIndex");
+    assert.deepEqual(await cancellationStatus(c), {
+      shown: false,
+      paused: true,
+    });
+    assert.deepEqual(await access(t, c), deniedAccess);
+    assert(t.files.has(t.p.cache));
+    if (["paused", "clearing"].includes(fault)) {
+      assert.equal(reply.data, false);
+      assert.equal(t.files.get(t.p.stop), fault);
+      return;
+    }
+    assert.match(reply.error, /复核/);
+    assert((await c.call("cancelPending")).error);
+    assert.throws(() => t.i.sync(t.lib, "rebuild"));
+    const b = { root: "/B", db: { id: "B", rev: 1, items: [] } };
+    await t.i.resume(b);
+    t.i.sync(b);
+    assert(!t.i.blocked(b) && t.i.worker);
+    await t.i.close();
+    if (fault === "folder") {
+      delete t.hooks.identity;
+      await t.i.resume(t.lib);
+      t.i.sync(t.lib);
+      assert(!t.i.blocked(t.lib) && t.i.worker);
+    } else {
+      await assert.rejects(t.i.resume(t.lib));
+      assert(t.files.has(t.p.cancelling));
+    }
+  });
+
+for (const missing of ["guard", "paused"])
+  test("取消提交前撤换保护依据不能恢复旧代 " + missing, async () => {
+    const t = fixture();
+    if (missing === "paused") t.files.set(t.p.stop, "paused");
+    const c = channel(t, async () => {
+      t.files.delete(missing === "guard" ? t.p.question : t.p.stop);
+      return false;
+    });
+    t.i.sync(t.lib);
+    assert.match((await c.call("clearIndex")).error, /凭据变化/);
+    assert.deepEqual(await cancellationStatus(c), {
+      shown: false,
+      paused: true,
+    });
+    assert.deepEqual(await access(t, c), deniedAccess);
+    assert((await c.call("cancelPending")).error);
+    assert(t.files.has(t.p.cache));
+  });

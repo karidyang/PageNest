@@ -665,9 +665,23 @@ async function requestClear(cmd) {
       "窗口已中断，请重开核对待确认清理",
     );
   const bound = await clearBinding(current);
+  const disable = () => {
+    models.cancel();
+    content.suspend();
+    if (!win.isDestroyed() && !owner.isDestroyed()) owner.send("indexDisabled");
+  };
+  const cancel = async (token) => {
+    const warning = content.cancelClear(current, token);
+    if (warning)
+      await dialog.showMessageBox(win, {
+        type: "warning",
+        message: "取消已提交",
+        detail: warning,
+        buttons: ["知道了"],
+      });
+  };
   if (cmd === "cancelPending") {
-    ensure(content.stopState(current) === "question", "没有可取消的待确认请求");
-    const token = { identity: content.questionId(current) };
+    const token = content.cancelToken(current);
     if (
       !(await confirm(
         "取消待确认清理？",
@@ -677,18 +691,24 @@ async function requestClear(cmd) {
       return false;
     await clearBinding(current, bound);
     checkWindow();
-    content.cancelClear(current, token);
+    await cancel(token);
     return true;
   }
   let token;
   try {
     token = content.prepareClear(current);
   } catch (e) {
-    throw Error("清理未受理，请核对权限和空间后重试 · " + e.message);
+    // 原生独占改名可能已经生效，不能等 IPC 收尾关线程才让旧视图和模型任务失效。
+    const blocked = content.blocked(current);
+    if (blocked) disable();
+    throw Error(
+      "清理未受理，" +
+        (blocked ? "保护状态待核对，已禁读。" : "") +
+        "请核对权限和空间后重试 · " +
+        e.message,
+    );
   }
-  models.cancel();
-  content.suspend();
-  if (!win.isDestroyed()) win.webContents.send("indexDisabled");
+  disable();
   await clearBinding(current, bound);
   content.checkQuestion(current, token);
   checkWindow();
@@ -702,7 +722,7 @@ async function requestClear(cmd) {
   ) {
     await clearBinding(current, bound);
     checkWindow();
-    if (token?.created) content.cancelClear(current, token);
+    if (token?.created) await cancel(token);
     return false;
   }
   await clearBinding(current, bound);

@@ -6,8 +6,8 @@ const { hash } = require("./chunks");
 const offline = { done: 0, total: 0, errors: [], hits: [], failed: true };
 // 登记预检和当前窗口使用不同实例。只共享已确认且未完成的撤权，键同时绑定配置、规范根和库 ID。
 const revoked = new Set();
-// 取消与清理授权必须分开；即使取消落盘和恢复写入同时失败，也不能让本进程改走自动清理。
-const uncertain = new Set();
+// 仅在保护件退役无法回核时隔离原分区。不能把进程内的复核需求当成新的取消令牌或清理授权。
+const uncertain = new Map();
 const suffixes = ["", "-journal", "-wal", "-shm"];
 function present(path) {
   return !!fs.lstatSync(path, { throwIfNoEntry: false });
@@ -139,8 +139,9 @@ class ContentIndex {
     return folder + "/" + file;
   }
   prepareClear(lib) {
-    const { dir } = this.paths(lib);
+    const { dir, stop } = this.paths(lib);
     this.privateParent();
+    if (uncertain.has(stop)) this.reviewCancellation(lib);
     const previous = this.diskStop(lib);
     if (previous === "clearing") {
       if (present(dir)) guard.flush(dir);
@@ -171,58 +172,132 @@ class ContentIndex {
       (existing && identity !== existing)
     )
       throw Error("待确认凭据变化");
-    uncertain.delete(this.paths(lib).stop);
-    return { identity, created: !existing };
+    return {
+      identity,
+      created: !existing,
+      folder,
+      stopped: present(stop),
+    };
+  }
+  cancelToken(lib) {
+    const { dir, stop } = this.paths(lib);
+    if (uncertain.has(stop)) throw Error("请重开原库复核保护件");
+    if (this.stopState(lib) !== "question")
+      throw Error("没有可取消的待确认请求");
+    const identity = this.questionId(lib);
+    if (!identity) throw Error("未找到待确认保护件，请重开原库复核");
+    return {
+      identity,
+      stopped: present(stop),
+      folder: this.privateFolder(dir),
+    };
   }
   checkQuestion(lib, token) {
-    if (
-      token
-        ? this.questionId(lib) !== token.identity
-        : this.diskStop(lib) !== "clearing"
-    )
-      throw Error("清理凭据变化，请核对后重试");
-  }
-  removeQuestion(lib, identity, cancel = false) {
-    const { dir, question, cancelling, stop } = this.paths(lib);
-    const verify = () => {
-      if (!identity || this.questionId(lib) !== identity)
-        throw Error("待确认凭据变化，请人工核对 " + dir);
-    };
-    verify();
-    // 取消先独占改名并持久化。此时只要中断，新旧两个固定位置都能禁读，均不代表同意清理。
-    if (cancel && present(question))
-      guard.publishRequest(dir, question, "cancel");
-    guard.flush(dir);
-    verify();
-    const file = this.questionFile(lib);
-    if (cancel && file !== cancelling) throw Error("取消尚未提交，请重试");
-    fs.unlinkSync(file);
+    if (!token) {
+      if (this.diskStop(lib) !== "clearing")
+        throw Error("清理凭据变化，请核对后重试");
+      return;
+    }
+    const { dir, stop } = this.paths(lib);
     try {
+      if (
+        token.identity &&
+        this.questionId(lib) === token.identity &&
+        this.privateFolder(dir) === token.folder &&
+        (!token.stopped || present(stop))
+      )
+        return;
+    } catch (e) {
+      uncertain.set(stop, token);
+      throw e;
+    }
+    uncertain.set(stop, token);
+    throw Error("待确认凭据变化，请人工核对 " + dir);
+  }
+  removeQuestion(lib, identity) {
+    const { dir } = this.paths(lib);
+    guard.flush(dir);
+    if (!identity || this.questionId(lib) !== identity)
+      throw Error("待确认凭据变化，请人工核对 " + dir);
+    fs.unlinkSync(this.questionFile(lib));
+    guard.flush(dir);
+    if (this.questionId(lib)) throw Error("待确认凭据已变化");
+  }
+  reviewCancellation(lib) {
+    const { dir, stop } = this.paths(lib);
+    const proof = uncertain.get(stop);
+    if (!proof) return;
+    const state = this.diskStop(lib);
+    const file = this.questionId(lib);
+    if (
+      this.privateFolder(dir) !== proof.folder ||
+      (file && file !== proof.identity) ||
+      (!proof.committed && !file && state !== "clearing") ||
+      (proof.stopped && !present(stop) && state !== "clearing")
+    )
+      throw Error("分区、停建或保护件身份变化，请人工核对 " + dir);
+    uncertain.delete(stop);
+    return file;
+  }
+  cancelClear(lib, token) {
+    const { dir, question, cancelling, stop } = this.paths(lib);
+    if (uncertain.has(stop)) throw Error("请重开原库复核保护件");
+    this.checkQuestion(lib, token);
+    if (this.stopState(lib) !== "question")
+      throw Error("没有可取消的待确认请求");
+    const proof = { ...token, stopped: token.stopped || present(stop) };
+    // 遗留 cancel.pending 本身不表示取消。仍要本次明确选择、刷盘并回核同一对象。
+    try {
+      if (present(question)) guard.publishRequest(dir, question, "cancel");
       guard.flush(dir);
-      if (present(question) || present(cancelling))
-        throw Error("待确认凭据已变化");
     } catch (error) {
-      if (cancel && !present(question) && !present(cancelling)) {
-        uncertain.add(stop);
-        try {
-          this.publish(lib, "guard");
-        } catch (e) {
-          throw Error(
-            "取消已提交但无法确认保护件退役，请保留现场并重试 " +
-              dir +
-              " · " +
-              e.message,
-          );
-        }
+      // 保留改名或刷盘首错，同时检查保护是否仍在，不能把未提交的换件当作已经取消。
+      try {
+        this.checkQuestion(lib, proof);
+      } catch (check) {
+        throw Error(error.message + " · " + check.message);
       }
       throw error;
     }
-    uncertain.delete(stop);
-  }
-  cancelClear(lib, token) {
-    if (this.stopState(lib) !== "question")
-      throw Error("没有可取消的待确认请求");
-    this.removeQuestion(lib, token.identity, true);
+    this.checkQuestion(lib, proof);
+    if (
+      this.questionFile(lib) !== cancelling ||
+      this.stopState(lib) !== "question"
+    )
+      throw Error("取消尚未提交，请重试");
+    // 至此取消已持久提交。退役失败时按实物复核，不能重发一份用户并未发起的询问。
+    uncertain.set(stop, { ...proof, committed: true });
+    let warning;
+    try {
+      fs.unlinkSync(cancelling);
+      guard.flush(dir);
+    } catch (e) {
+      warning = e.message;
+      try {
+        if (this.privateFolder(dir) === proof.folder) guard.flush(dir);
+      } catch {}
+    }
+    let remaining;
+    try {
+      remaining = this.reviewCancellation(lib);
+    } catch (e) {
+      throw Error(
+        "取消已提交，保护件退役无法复核，保持禁读。请核对后重开原库 " +
+          dir +
+          " · " +
+          e.message,
+      );
+    }
+    if (remaining)
+      throw Error(
+        "取消已提交，保护件仍残留，保持禁读。请在设置重试取消 " +
+          this.questionFile(lib),
+      );
+    if (warning)
+      return (
+        "保护件退役或目录刷盘异常，已复核当前无保护件。请在重启后核对停建状态，若保护件重现请重新确认或取消。" +
+        warning
+      );
   }
   needsHandoff(lib) {
     return revoked.has(this.paths(lib).stop);
@@ -459,21 +534,28 @@ class ContentIndex {
   blocked(lib) {
     if (!lib || this.stopping) return true;
     const { stop, request, question, cancelling } = this.paths(lib);
-    return (
-      uncertain.has(stop) ||
-      revoked.has(stop) ||
-      this.failures.has(stop) ||
-      this.unavailable.has(stop) ||
-      present(stop) ||
-      present(request) ||
-      present(question) ||
-      present(cancelling)
-    );
+    try {
+      return (
+        uncertain.has(stop) ||
+        revoked.has(stop) ||
+        this.failures.has(stop) ||
+        this.unavailable.has(stop) ||
+        present(stop) ||
+        present(request) ||
+        present(question) ||
+        present(cancelling)
+      );
+    } catch {
+      // 无法核对保护件时也不能把旧的视图、摘录或任务当作已获授权。
+      return true;
+    }
   }
   // 只有主进程完成库登记和根身份核对后才能调用；查询本身绝不触发删除。
   async resume(lib) {
     const { stop } = this.paths(lib);
     this.lib = lib;
+    // 重选原库经过登记与身份核验，可重试上一次未能完成的退役复核，不据此授权清理。
+    if (uncertain.has(stop)) this.reviewCancellation(lib);
     try {
       const state = this.stopState(lib);
       if (state === "question") return;
@@ -623,12 +705,16 @@ class ContentIndex {
       try {
         size += check(cache + s).size;
       } catch {}
-    let awaiting = false;
+    let awaiting = false,
+      reason;
     try {
       awaiting =
-        (present(question) || present(cancelling) || uncertain.has(stop)) &&
+        !uncertain.has(stop) &&
+        (present(question) || present(cancelling)) &&
         this.stopState(this.lib) === "question";
-    } catch {}
+    } catch (e) {
+      reason = e.message;
+    }
     return {
       awaiting,
       ...(generation === this.generation ? result : offline),
@@ -636,6 +722,9 @@ class ContentIndex {
       size,
       paused: this.blocked(this.lib),
       residual:
+        (uncertain.has(stop)
+          ? "保护件身份无法复核，已禁读，请核对后重开原库。"
+          : reason) ||
         this.failures.get(stop) ||
         (awaiting
           ? "清理待确认，已禁读停建。请在设置重新确认或取消待确认清理。"
