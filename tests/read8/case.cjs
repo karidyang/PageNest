@@ -298,11 +298,13 @@ async function exercise() {
       const w = await app.firstWindow();
       await w.waitForSelector('[data-a="createLib"]', { timeout: 20000 });
       assert.deepEqual(
-        await app.evaluate(({ app }) => [
-          app.getPath("userData"),
-          app.getPath("home"),
-          app.getPath("exe"),
-        ]),
+        (
+          await app.evaluate(({ app }) => [
+            app.getPath("userData"),
+            app.getPath("home"),
+            app.getPath("exe"),
+          ])
+        ).map((x) => fs.realpathSync(x)),
         [profile, root, exe],
       );
       const status = await w.evaluate(() => window.desktop.request("start"));
