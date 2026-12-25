@@ -114,4 +114,27 @@ async function staged(dir, kind, name, data, fn) {
     }
   }
 }
-module.exports = { manifest, bytes, owned, staged, clean, flush };
+// 普通改名会替换竞入者，硬链接方案在中断后又可能让两个名字同时指向请求。
+function publishRequest(dir, tmp) {
+  const folder = owned(dir, true),
+    file = owned(tmp);
+  const name = require("node:path").basename(tmp);
+  check(join(dir, name) === tmp && /^clear-[0-9a-f-]{36}\.tmp$/.test(name));
+  require("node:child_process").execFileSync(
+    join(__dirname, "publish"),
+    ["clear-request", dir, folder, name, file],
+    { stdio: "ignore", timeout: 5000 },
+  );
+  check(
+    owned(dir, true) === folder && owned(join(dir, "clear.pending")) === file,
+  );
+}
+module.exports = {
+  publishRequest,
+  manifest,
+  bytes,
+  owned,
+  staged,
+  clean,
+  flush,
+};

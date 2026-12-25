@@ -48,13 +48,25 @@ class ContentIndex {
     if (!present(dir)) return false;
     check(dir, true);
     if (!present(request)) return false;
-    const expected = "clearing:" + id;
-    if (
-      check(request).size !== expected.length ||
-      fs.readFileSync(request, "utf8") !== expected
-    )
-      throw Error("清理请求归属不明，请保留并核对 " + request);
+    this.verifyRequest(request, id);
     return true;
+  }
+  verifyRequest(path, id) {
+    const expected = "clearing:" + id;
+    try {
+      const s = check(path);
+      if (
+        (s.mode & 0o7777) === 0o600 &&
+        s.size === expected.length &&
+        fs.readFileSync(path, "utf8") === expected
+      )
+        return;
+    } catch (error) {
+      throw Error(
+        "清理请求归属不明，请保留并人工核对 " + path + " · " + error.message,
+      );
+    }
+    throw Error("清理请求归属不明，请保留并人工核对 " + path);
   }
   rememberClear(lib) {
     const { dir, request, id } = this.paths(lib);
@@ -63,12 +75,25 @@ class ContentIndex {
       guard.flush(this.profile);
     }
     if (!this.clearRequest(lib)) {
-      fs.writeFileSync(request, "clearing:" + id, {
-        flag: "wx",
-        mode: 0o600,
-        flush: true,
-      });
-      guard.flush(dir);
+      // 直接写最终名会把短写永久变成未知请求。只有核准的完整临时件才可独占发布。
+      const tmp = join(
+        dir,
+        "clear-" + require("node:crypto").randomUUID() + ".tmp",
+      );
+      try {
+        fs.writeFileSync(tmp, "clearing:" + id, {
+          flag: "wx",
+          mode: 0o600,
+          flush: true,
+        });
+        this.verifyRequest(tmp, id);
+        guard.publishRequest(dir, tmp);
+        guard.flush(dir);
+        this.verifyRequest(request, id);
+      } catch (error) {
+        // 崩溃后没有临时件的创建凭据，不能凭文件名前缀接管或清扫。
+        throw Error(error.message + " · 请人工核对临时件 " + tmp);
+      }
     }
   }
   stopState(lib) {

@@ -43,9 +43,9 @@ function fixture(failure) {
         throw Object.assign(Error(), { code: "ENOENT" });
       return files.has(p)
         ? {
-            isFile: () => files.get(p) !== null,
+            isFile: () => !hooks.symlink?.(p) && files.get(p) !== null,
             isDirectory: () => files.get(p) === null,
-            uid: 501,
+            uid: hooks.uid?.(p) ?? 501,
             mode: hooks.mode?.(p) ?? 384,
             nlink: hooks.links?.(p) ?? 1,
             size: files.get(p)?.length ?? 0,
@@ -474,7 +474,15 @@ for (const cut of [
     assert(!cold.worker);
   });
 }
-for (const invalid of ["mode", "links", "empty", "short", "directory"]) {
+for (const invalid of [
+  "mode",
+  "links",
+  "empty",
+  "short",
+  "directory",
+  "uid",
+  "symlink",
+]) {
   test("不接管未知清理请求 " + invalid, async () => {
     const { i, p, lib, files, hooks } = fixture();
     files.set(
@@ -487,10 +495,51 @@ for (const invalid of ["mode", "links", "empty", "short", "directory"]) {
             ? "clear"
             : "clearing:" + p.id,
     );
+    if (invalid === "uid") hooks.uid = (x) => (x === p.request ? 502 : 501);
+    if (invalid === "symlink") hooks.symlink = (x) => x === p.request;
     if (invalid === "mode") hooks.mode = (x) => (x === p.request ? 448 : 384);
     if (invalid === "links") hooks.links = (x) => (x === p.request ? 2 : 1);
-    await assert.rejects(i.resume(lib));
+    await assert.rejects(i.resume(lib), /人工核对.*clear.pending/);
+    await assert.rejects(i.stop(lib, true), /人工核对.*clear.pending/);
     assert(i.blocked(lib));
     assert(files.has(p.request) && files.has(p.cache));
   });
 }
+
+test("独占发布只接受同分区临时件并复核落点身份", () => {
+  const dir = "/private/index-" + "a".repeat(64),
+    name = "clear-" + require("node:crypto").randomUUID() + ".tmp",
+    tmp = join(dir, name);
+  let calls = 0,
+    swapped = false;
+  const g = load("guard.js", {
+    "./chunks": {},
+    "node:fs": {
+      lstatSync: (p) => ({
+        dev: 1n,
+        ino: p === dir ? 2n : swapped && p.endsWith(".pending") ? 4n : 3n,
+        birthtimeNs: 5n,
+        mode: 384n,
+        nlink: 1n,
+        uid: 501n,
+        isFile: () => p !== dir,
+        isDirectory: () => p === dir,
+      }),
+    },
+    "node:child_process": {
+      execFileSync: (tool, args) => {
+        calls++;
+        assert.equal(tool, "/app/publish");
+        assert.equal(
+          Array.from(args).join("|"),
+          ["clear-request", dir, "1:2:5", name, "1:3:5"].join("|"),
+        );
+      },
+    },
+  });
+  assert.throws(() => g.publishRequest(dir, "/else/" + name));
+  g.publishRequest(dir, tmp);
+  swapped = true;
+  assert.throws(() => g.publishRequest(dir, tmp));
+  assert.equal(calls, 2);
+});
