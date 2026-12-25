@@ -35,19 +35,50 @@ class ContentIndex {
       id,
       dir,
       stop: join(this.profile, "paused-" + id),
+      request: join(dir, "clear.pending"),
       cache: join(dir, "content.sqlite"),
       legacy: join(this.profile, "content-v1-" + id + ".sqlite"),
     };
   }
+  // 正式标记可能根本没创建。只认本分区的固定请求，不从随机临时件或旧库同名文件推定授权。
+  clearRequest(lib) {
+    const { dir, request, id } = this.paths(lib);
+    if (!present(dir)) return false;
+    check(dir, true);
+    if (!present(request)) return false;
+    const expected = "clearing:" + id;
+    if (
+      check(request).size !== expected.length ||
+      fs.readFileSync(request, "utf8") !== expected
+    )
+      throw Error("清理请求归属不明，请保留并核对 " + request);
+    return true;
+  }
+  rememberClear(lib) {
+    const { dir, request, id } = this.paths(lib);
+    if (!present(dir)) {
+      fs.mkdirSync(dir, { mode: 0o700 });
+      guard.flush(this.profile);
+    }
+    if (!this.clearRequest(lib)) {
+      fs.writeFileSync(request, "clearing:" + id, {
+        flag: "wx",
+        mode: 0o600,
+        flush: true,
+      });
+      guard.flush(dir);
+    }
+  }
   stopState(lib) {
     const { stop } = this.paths(lib);
-    if (!present(stop)) return null;
+    const pending = this.clearRequest(lib);
+    if (!present(stop)) return pending ? "clearing" : null;
     const s = check(stop);
     if (s.size > 8) throw Error("停建标记异常 " + stop);
     const value = fs.readFileSync(stop, "utf8");
     if (!["paused", "clearing"].includes(value))
       throw Error("停建标记异常 " + stop);
-    return value;
+    return pending ? "clearing" : value;
   }
   inheritStop(previous, next, from) {
     // 只有刚核准的当前根代表用户意图；历史根在退役清理后也有 paused。
@@ -102,17 +133,18 @@ class ContentIndex {
   }
   sync(lib, action) {
     if (!lib) return;
-    const { id, dir, cache, stop } = this.paths(lib);
+    const { id, dir, cache, stop, request } = this.paths(lib);
     // 写入标记本身也可能失败；仅看磁盘会让 IPC 的 finally 重启旧任务。
     if (this.stopping || this.failures.has(stop)) {
       if (action === "rebuild") throw Error("清理尚未完成，请重新清理残留");
       return;
     }
     if (this.unavailable.has(stop) && !action) return;
-    if (this.lib !== lib || !this.worker || present(stop)) {
+    const stopped = present(stop) || present(request);
+    if (this.lib !== lib || !this.worker || stopped) {
       this.close();
       this.lib = lib;
-      if (present(stop)) {
+      if (stopped) {
         if (action !== "rebuild") return;
         if (this.stopState(lib) !== "paused")
           throw Error("清理尚未完成，请重新清理残留");
@@ -195,9 +227,12 @@ class ContentIndex {
   }
   blocked(lib) {
     if (!lib || this.stopping) return true;
-    const { stop } = this.paths(lib);
+    const { stop, request } = this.paths(lib);
     return (
-      this.failures.has(stop) || this.unavailable.has(stop) || present(stop)
+      this.failures.has(stop) ||
+      this.unavailable.has(stop) ||
+      present(stop) ||
+      present(request)
     );
   }
   // 只有主进程完成库登记和根身份核对后才能调用；查询本身绝不触发删除。
@@ -233,7 +268,7 @@ class ContentIndex {
     }
   }
   async cleanPartition(lib, closeCurrent = false) {
-    const { dir, cache, legacy, stop } = this.paths(lib);
+    const { dir, cache, legacy, stop, request } = this.paths(lib);
     const mark = (value) => {
       if (present(stop)) {
         check(stop);
@@ -249,7 +284,20 @@ class ContentIndex {
     try {
       mark("clearing");
     } catch (error) {
-      // 瞬态错误时尽力补写禁读意图；本次一律不删，长期不可写时不能保证跨进程持久化。
+      // 首次写入可能连临时件都没有。分区目录可写时另存已确认的请求，仍须正式标记刷盘才准清理。
+      let fallback = "";
+      try {
+        if (!present(stop)) {
+          this.rememberClear(lib);
+          fallback = "已保留本分区清理请求，正式标记仍需重试 " + request;
+        }
+      } catch (e) {
+        fallback =
+          "无法确认分区清理请求，下次启动可能恢复索引 " +
+          request +
+          " · " +
+          e.message;
+      }
       try {
         mark("clearing");
       } catch {
@@ -257,12 +305,18 @@ class ContentIndex {
           "无法确认停建意图已持久化，下次启动前请核对 " +
             stop +
             " · " +
-            error.message,
+            error.message +
+            (fallback ? " · " + fallback : ""),
         );
       }
       throw error;
     } finally {
       if (closeCurrent) await this.close();
+    }
+    // 重开也要走同一持久化关口。正式 clearing 已落盘且关库成功后，才可以移除已核对的请求。
+    if (this.clearRequest(lib)) {
+      fs.unlinkSync(request);
+      guard.flush(dir);
     }
     const residual = [];
     if (present(dir)) {

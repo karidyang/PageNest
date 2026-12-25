@@ -35,6 +35,7 @@ function fixture(failure) {
       throw Object.assign(Error("EIO"), { code: "EIO" });
     }
   };
+  let denied = 0;
   const fs = {
     lstatSync(p, options) {
       if (!files.has(p) && !options)
@@ -46,12 +47,19 @@ function fixture(failure) {
             uid: 501,
             mode: 384,
             nlink: 1,
-            size: 1,
+            size: files.get(p)?.length ?? 0,
           }
         : undefined;
     },
     readFileSync: (p) => files.get(p),
     writeFileSync(p, x) {
+      if (
+        fail === "all" ||
+        (fail === "primary" && p.includes("/paused-") && x === "clearing")
+      ) {
+        denied++;
+        throw Object.assign(Error("EIO"), { code: "EIO" });
+      }
       files.set(p, x);
       fault("file");
     },
@@ -91,7 +99,13 @@ function fixture(failure) {
   const { ContentIndex } = load("content.js", {
     "node:fs": fs,
     "node:worker_threads": { Worker },
-    "./chunks": { hash: () => "A" },
+    "./chunks": {
+      hash: (v) =>
+        require("node:crypto")
+          .createHash("sha256")
+          .update(JSON.stringify(v))
+          .digest("hex"),
+    },
     "./guard": { clean() {}, flush: () => fault("dir") },
   });
   const i = new ContentIndex("/private"),
@@ -107,6 +121,10 @@ function fixture(failure) {
     calls,
     lib,
     closed: () => closed,
+    denied: () => denied,
+    recover: () => {
+      fail = null;
+    },
     again: () => new ContentIndex("/private"),
   };
 }
@@ -269,4 +287,120 @@ test("关库未返回不能重建或删除", async () => {
   finish();
   await stopping;
   assert(!files.has(p.cache));
+});
+
+test("两次正式标记均写失败，重开不复用旧代，恢复写入后续清并保持停建", async () => {
+  const { i, p, lib, files, again, denied, recover } = fixture("primary");
+  i.sync(lib);
+  assert.equal((await i.query("old")).hits.length, 1);
+  await assert.rejects(i.stop(lib, true), /未完成/);
+  assert.equal(denied(), 2);
+  assert(!files.has(p.stop) && files.has(p.cache));
+  const other = { root: "/B", db: { ...lib.db, id: "B" } };
+  for (let n = 0; n < 2; n++) {
+    const cold = again();
+    const refusal = await cold.resume(lib).catch((error) => error.message);
+    cold.sync(lib);
+    const r = await cold.query("old");
+    assert.equal(r.hits.length, 0);
+    assert.match(refusal, /未完成/);
+    assert(r.paused && r.residual);
+    assert(!cold.worker && cold.blocked(lib));
+    assert.equal(await cold.validate("k"), false);
+    assert(!(await cold.excerpt("k", 10, new AbortController().signal)).text);
+    assert.throws(() => cold.sync(lib, "rebuild"), /清理/);
+    assert(files.has(p.cache));
+    await cold.resume(other);
+    cold.sync(other);
+    assert(cold.worker && !cold.blocked(other));
+    await cold.close();
+  }
+  recover();
+  for (let n = 0; n < 2; n++) {
+    const cold = again();
+    await cold.resume(lib);
+    cold.sync(lib);
+    assert(!cold.worker && cold.blocked(lib) && !files.has(p.cache));
+    assert.equal(files.get(p.stop), "paused");
+    if (n === 1) {
+      cold.sync(lib, "rebuild");
+      assert(cold.worker);
+      await cold.close();
+    }
+  }
+  const fresh = again();
+  await fresh.resume(lib);
+  fresh.sync(lib);
+  assert(fresh.worker);
+});
+test("正式标记与独立请求均不可写时只保证本进程禁读", async () => {
+  const { i, p, lib, files, again } = fixture("all");
+  i.sync(lib);
+  await assert.rejects(i.stop(lib, true), /无法确认停建意图已持久化/);
+  assert(i.blocked(lib) && files.has(p.cache) && !files.has(p.stop));
+  const cold = again();
+  assert.equal(cold.stopState(lib), null);
+});
+test("没有清空请求的正常重启仍可索引", async () => {
+  const { lib, again } = fixture();
+  const cold = again();
+  await cold.resume(lib);
+  cold.sync(lib);
+  assert.equal((await cold.query("old")).hits.length, 1);
+});
+
+test("补写请求只表明待清理，不能越过正式意图失败直接删除或恢复旧授权", async () => {
+  const { i, lib, p, files, recover, again } = fixture("primary");
+  i.sync(lib);
+  const stale = i.excerpt("k", 10, new AbortController().signal);
+  await assert.rejects(i.stop(lib, true), /保留本分区清理请求/);
+  assert(!(await stale).text);
+  assert(files.has(p.request) && files.has(p.cache) && !files.has(p.stop));
+  const early = again();
+  early.sync(lib);
+  assert(!early.worker && early.blocked(lib));
+  recover();
+  await i.stop(lib, true);
+  assert(!files.has(p.request) && !files.has(p.cache));
+  assert.equal(files.get(p.stop), "paused");
+  const cold = again();
+  await cold.resume(lib);
+  cold.sync(lib);
+  assert(!cold.worker);
+});
+test("请求归属不符时保留现场且不允许重建", async () => {
+  const { i, p, files, lib, again } = fixture("primary");
+  i.sync(lib);
+  await assert.rejects(i.stop(lib, true));
+  const other = { ...lib, root: "/B" },
+    b = i.paths(other);
+  files.set(b.dir, null);
+  files.set(b.cache, "other");
+  files.set(b.request, files.get(p.request));
+  const cold = again();
+  await assert.rejects(cold.resume(other), /归属/);
+  cold.sync(other);
+  assert(!cold.worker && cold.blocked(other));
+  assert.throws(() => cold.sync(other, "rebuild"), /清理/);
+  assert.equal(files.get(b.cache), "other");
+  assert.equal(files.get(b.request), files.get(p.request));
+});
+
+test("无正式标记时即使首次重开已恢复写入，也要先续清再停建", async () => {
+  const { i, p, files, lib, recover, again } = fixture("primary");
+  i.sync(lib);
+  await assert.rejects(i.stop(lib, true));
+  recover();
+  for (let n = 0; n < 2; n++) {
+    const cold = again();
+    await cold.resume(lib);
+    cold.sync(lib);
+    const r = await cold.query("old");
+    assert.equal(r.hits.length, 0);
+    assert(
+      r.paused && !cold.worker && !files.has(p.cache) && !files.has(p.request),
+    );
+    assert.equal(files.get(p.stop), "paused");
+    assert.equal(files.get(p.cache + "-unknown"), "keep");
+  }
 });

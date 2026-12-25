@@ -75,6 +75,8 @@ async function setup(state) {
       };
     },
     writeFileSync(p, s, o) {
+      if (fail === "deny-stop" && p.startsWith(profile + "/paused-"))
+        throw Error("EIO");
       if (o.flag === "wx") assert(!files.has(p));
       assert.equal(o.flush, true);
       fault("before-marker");
@@ -217,6 +219,11 @@ async function setup(state) {
   write(paths(active).cache, "old");
   // 让原版本自己生成标记；以关库异常保留已刷盘但尚未删主件的现场。
   const origin = index();
+  if (state === "pending") {
+    fail = "deny-stop";
+    await assert.rejects(origin.stop(original, true), /未完成/);
+    fail = null;
+  }
   if (state === "paused") await origin.stop(original, true);
   if (state === "clearing") {
     origin.close = async () => {
@@ -224,7 +231,10 @@ async function setup(state) {
     };
     await assert.rejects(origin.stop(original, true), /cut:close/);
   }
-  assert.equal(files.get(paths(active).stop)?.s, state ?? undefined);
+  assert.equal(
+    files.get(paths(active).stop)?.s,
+    state === "pending" ? undefined : (state ?? undefined),
+  );
   assert.equal(files.has(paths(active).cache), state !== "paused");
   const move = (target) => {
     roots.delete(active);
@@ -584,4 +594,33 @@ test("直接初绑保留临时刷盘期间出现的其他登记", async () => {
   const { roots } = JSON.parse(t.raw()).data;
   assert(roots.two && !roots.new);
   assert.deepEqual(t.temporary(), []);
+});
+
+test("原根只留清理请求时，取消保持原绑定，迁址继承禁读直到明确重建", async () => {
+  const t = await setup("pending"),
+    old = t.raw();
+  await assert.rejects(
+    t.relocate(async () => false),
+    /取消/,
+  );
+  assert.equal(t.raw(), old);
+  assert(!t.files.has(t.paths("/B").stop));
+  await t.relocate();
+  assert.equal(t.read(t.paths("/B").stop), "clearing");
+  assert(t.committed[0].durable);
+  for (let n = 0; n < 2; n++) {
+    const { lib, i } = await t.boot();
+    assert(!i.worker && i.blocked(lib));
+    assert(!t.files.has(t.paths("/A").cache));
+    if (n === 1) {
+      i.sync(lib, "rebuild");
+      assert(i.worker);
+      await i.close();
+    }
+  }
+  t.move("/C");
+  await t.relocate();
+  const { i } = await t.boot();
+  assert(i.worker);
+  await i.close();
 });
