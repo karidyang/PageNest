@@ -8,7 +8,7 @@ const {
   ensure,
   exists,
   allFiles,
-  stream,
+
   syncDir,
   identity,
   outsideLibraries,
@@ -17,7 +17,8 @@ const {
   envelope,
 } = require("./library");
 const { capacity, unknownHfs } = require("./capacity");
-const { inspect, rootId, bind, load } = require("./protection");
+const { session, bounded } = require("./read-session");
+const { verified, inspect, rootId, bind, load } = require("./protection");
 const hash = (data) =>
   createHash("sha256").update(JSON.stringify(data)).digest("hex");
 const tool = join(__dirname, "publish"),
@@ -42,23 +43,54 @@ async function hold(parent, p, fn) {
     p,
     await ino(p),
   ]);
-  const lines = require("node:readline")
-    .createInterface({ input: child.stdout })
-    [Symbol.asyncIterator]();
-  child.on("error", () => {});
-  child.stdin.on("error", () => {});
+  // 一次独占对应一个不可恢复的授权。失去任一方向的回执能力都不能再提交。
+  const control = new AbortController(),
+    { signal } = control;
+  const revoke = () =>
+    control.abort(Error("目标或登记失锁，停止操作，请保留现场核对"));
+  for (const io of [child.stdin, child.stdout]) {
+    io.on("error", revoke);
+    io.once("close", revoke);
+  }
+  child.stdout.once("end", revoke);
+  child.stdin.once("finish", revoke);
+  child.once("exit", revoke);
+  child.on("error", revoke);
+  const reader = require("node:readline").createInterface({
+    input: child.stdout,
+  });
+  reader.on("error", revoke);
+  const lines = reader[Symbol.asyncIterator]();
   const close = new Promise((resolve) => child.once("close", resolve));
-  const check = async () =>
-    ensure(
-      child.exitCode === null &&
-        child.signalCode === null &&
-        (await privateDir(parent)) === pid &&
-        (await rootId(p)) === profile,
-      "目标或登记失锁，停止操作",
-    );
+  const next = async () => {
+    signal.throwIfAborted();
+    let cancel;
+    const stopped = new Promise((_, reject) => {
+      cancel = () => reject(signal.reason);
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+    try {
+      return await Promise.race([lines.next(), stopped]);
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+  };
+  const check = async () => {
+    signal.throwIfAborted();
+    if (
+      (await privateDir(parent)) !== pid ||
+      (await rootId(p)) !== profile ||
+      child.exitCode !== null ||
+      child.signalCode !== null ||
+      !child.stdin.writable ||
+      !child.stdout.readable
+    )
+      revoke();
+    signal.throwIfAborted();
+  };
   try {
     ensure(
-      (await lines.next()).value === "locked",
+      (await next()).value === "locked",
       "不能取得独占保护，请选择启用所有权的本地 APFS 或 HFS+ 私有目录",
     );
     await check();
@@ -66,8 +98,9 @@ async function hold(parent, p, fn) {
     check.command = async (line, expected, bytes) => {
       await check();
       const header = Buffer.from(line + "\n");
+      signal.throwIfAborted();
       child.stdin.write(bytes ? Buffer.concat([header, bytes]) : header);
-      const result = (await lines.next()).value;
+      const result = (await next()).value;
       if (line.startsWith("clone ") && /^unsupported (18|45|102)$/.test(result))
         throw Object.assign(Error("不支持克隆"), {
           code: Number(result.split(" ")[1]),
@@ -106,21 +139,29 @@ async function hold(parent, p, fn) {
     };
     check.record = (file, data) =>
       check.save(file, { data, checksum: hash(data) });
-    return await fn(check, async (r, floors) => {
-      await check.command(
-        [
-          "publish",
-          r.id,
-          r.wrapper.split(":")[1],
-          r.root.split(":")[1],
-          ...floors,
-        ].join(" "),
-        "published",
-      );
-    });
+    return await session.run(control, () =>
+      fn(check, async (r, floors) => {
+        await check.command(
+          [
+            "publish",
+            r.id,
+            r.wrapper.split(":")[1],
+            r.root.split(":")[1],
+            ...floors,
+          ].join(" "),
+          "published",
+        );
+      }),
+    );
   } finally {
+    revoke();
     child.stdin.end();
-    await close;
+    try {
+      await bounded(close, 2000, null, "持锁助手未退出，请保留现场核对");
+    } catch (error) {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      throw error;
+    }
   }
 }
 async function record(file, data) {
@@ -219,7 +260,7 @@ async function copy(root, name, db, src, space, progress, check) {
     if (!clone) {
       ensure(progress.consent, "未授权完整复制");
       await check.mutate("copy", to, { from, ino: await ino(from) });
-      ensure((await stream(to)) === f.hash, "备份附件哈希不符");
+      await verified(to, f);
       progress.copied +=
         Math.ceil(f.size / space.record.target.block) *
         space.record.target.block;

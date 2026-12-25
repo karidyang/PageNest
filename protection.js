@@ -7,7 +7,6 @@ function decision(disk, stage) {
 }
 module.exports = { decision };
 const fs = require("node:fs/promises"),
-  { constants } = require("node:fs"),
   { join, dirname, sep } = require("node:path");
 const { createHash } = require("node:crypto");
 const {
@@ -82,20 +81,19 @@ async function bind(p, lib, receipt, relocate = false, save = atomic) {
   await save(registry(p), { data, checksum: digest(data) });
 }
 async function verified(file, f) {
-  const before = await identity(file),
-    h = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
+  const before = await identity(file);
+  return require("./read-session").withFile(file, async (h, consume, step) => {
     const id = async () => {
-      const s = await h.stat({ bigint: true });
+      const s = await step(() => h.stat({ bigint: true }));
       return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":");
     };
     ensure(
-      (await id()) === before && Number((await h.stat()).size) === f.size,
+      (await id()) === before &&
+        Number((await step(() => h.stat())).size) === f.size,
       "附件身份或长度变化",
     );
     const hash = createHash("sha256");
-    for await (const bytes of h.createReadStream({ autoClose: false }))
-      hash.update(bytes);
+    await consume((bytes) => hash.update(bytes));
     ensure(
       hash.digest("hex") === f.hash &&
         (await id()) === before &&
@@ -103,9 +101,7 @@ async function verified(file, f) {
       "附件内容或身份变化",
     );
     return before;
-  } finally {
-    await h.close();
-  }
+  });
 }
 function histories(db) {
   for (const group of db.splitHistory || [])

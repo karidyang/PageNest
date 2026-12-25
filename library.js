@@ -446,10 +446,9 @@ function envelope(db) {
 // 清单和日志都以已打开对象为准，路径 A/B/A 换入不能借用 A 的身份读取 B。
 async function fixedBytes(p, expected) {
   const before = expected ?? (await identity(p));
-  const h = await fs.open(p, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
-  try {
+  return require("./read-session").withFile(p, async (h, consume, step) => {
     const verify = async () => {
-      const s = await h.stat({ bigint: true });
+      const s = await step(() => h.stat({ bigint: true }));
       ensure(
         s.isFile() &&
           s.nlink === 1n &&
@@ -459,16 +458,16 @@ async function fixedBytes(p, expected) {
       );
     };
     await verify();
-    const bytes = await h.readFile();
+    const parts = [];
+    await consume((bytes) => parts.push(Buffer.from(bytes)));
+    const bytes = Buffer.concat(parts);
     await verify();
     ensure(
       BigInt(bytes.length) === BigInt(before.split(":")[2]),
       "清单长度变化",
     );
     return bytes;
-  } finally {
-    await h.close();
-  }
+  });
 }
 async function read(root, name = "library.json", proof) {
   const p = join(root, name);
