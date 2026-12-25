@@ -75,6 +75,7 @@ async function setup(state) {
       };
     },
     writeFileSync(p, s, o) {
+      if (fail === "deny-all") throw Error("EIO");
       if (fail === "deny-stop" && p.startsWith(profile + "/paused-"))
         throw Error("EIO");
       if (o.flag === "wx") assert(!files.has(p));
@@ -139,6 +140,11 @@ async function setup(state) {
     "node:worker_threads": { Worker },
     "./guard": {
       clean() {},
+      publishRequest(dir, tmp) {
+        const to = join(dir, "clear.pending");
+        assert(!files.has(to));
+        fs.renameSync(tmp, to);
+      },
       flush(dir) {
         fault("flush");
         if (dir === profile)
@@ -219,6 +225,13 @@ async function setup(state) {
   write(paths(active).cache, "old");
   // 让原版本自己生成标记；以关库异常保留已刷盘但尚未删主件的现场。
   const origin = index();
+  if (state === "volatile") {
+    origin.sync(original);
+    fail = "deny-all";
+    await assert.rejects(origin.stop(original, true), /未完成/);
+    fail = null;
+    assert(!files.has(paths(active).request));
+  }
   if (state === "pending") {
     fail = "deny-stop";
     await assert.rejects(origin.stop(original, true), /未完成/);
@@ -233,7 +246,7 @@ async function setup(state) {
   }
   assert.equal(
     files.get(paths(active).stop)?.s,
-    state === "pending" ? undefined : (state ?? undefined),
+    ["volatile", "pending"].includes(state) ? undefined : (state ?? undefined),
   );
   assert.equal(files.has(paths(active).cache), state !== "paused");
   const move = (target) => {
@@ -256,6 +269,8 @@ async function setup(state) {
     paths,
     move,
     original,
+    origin,
+    index,
     db,
     starts: () => starts,
     fail: (k) => (fail = k),
@@ -623,4 +638,65 @@ test("原根只留清理请求时，取消保持原绑定，迁址继承禁读�
   const { i } = await t.boot();
   assert(i.worker);
   await i.close();
+});
+
+// 主进程仍在，但登记预检另建索引对象。既要挡住无痕迁址，又不能把禁读扩大到其他分区。
+for (const cut of [
+  "none",
+  "before-registry",
+  "after-registry",
+  "before-marker",
+]) {
+  test("双拒后同进程重定位 " + cut, async () => {
+    const t = await setup("volatile"),
+      a = t.paths("/A"),
+      b = t.paths("/B");
+    const other = { root: "/other", db: { ...t.db, id: "two" } };
+    await t.origin.resume(other);
+    t.origin.sync(other);
+    assert(t.origin.worker);
+    await t.origin.close();
+    const old = t.raw();
+    await assert.rejects(
+      t.relocate(async () => false),
+      /取消/,
+    );
+    assert.equal(t.raw(), old);
+    assert(!t.files.has(b.stop) && t.files.has(a.cache));
+    if (cut !== "none") {
+      t.fail(cut);
+      await assert.rejects(t.relocate());
+      assert(t.files.has(a.cache));
+      if (cut !== "after-registry") {
+        assert.equal(t.raw(), old);
+        await t.relocate();
+      }
+    } else await t.relocate();
+    assert.equal(t.read(b.stop), "clearing");
+    assert(t.committed.at(-1).durable);
+    for (let n = 0; n < 2; n++) {
+      const { i, lib } = await t.boot();
+      assert(!i.worker && i.blocked(lib));
+      assert.equal((await i.query("old")).hits.length, 0);
+      assert(!(await i.validate("k")));
+      assert(!(await i.excerpt("k", 20, new AbortController().signal)).text);
+      if (n === 1) {
+        i.sync(lib, "rebuild");
+        assert(i.worker);
+        await i.close();
+      }
+    }
+  });
+}
+test("同进程重建对象仍认识原分区禁读，写入恢复后可重试", async () => {
+  const t = await setup("volatile"),
+    j = t.index();
+  assert(j.blocked(t.original));
+  assert(!j.blocked({ root: "/A", db: { ...t.db, id: "two" } }));
+  j.sync(t.original);
+  assert(!j.worker);
+  await j.resume(t.original);
+  j.sync(t.original);
+  assert(!j.worker);
+  assert.equal(t.read(t.paths("/A").stop), "paused");
 });

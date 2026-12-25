@@ -448,3 +448,175 @@ test("反复盘点目录仅抵扣新增块，身份不符不得抵扣", async ()
     /身份/,
   );
 });
+// 在文件系统调用内部制造竞入，确认失败处理没有把路径当成创建凭据。
+for (const cut of [
+  "before",
+  "after",
+  "open",
+  "race",
+  "short",
+  "replace",
+  "key-swap",
+  "base-swap",
+  "root-swap",
+  "unknown",
+  "success",
+]) {
+  test("增量备份回收 " + cut, async () => {
+    const target = "/backup",
+      base = target + "/files",
+      dir = base + "/" + file.key,
+      dest = dir + "/x";
+    const tree = new Map();
+    let serial = 0;
+    const put = (p, folder = false, value = "") => {
+      const v = {
+        dev: 1n,
+        ino: BigInt(++serial),
+        birthtimeNs: 5n,
+        uid: 501n,
+        nlink: 1n,
+        value,
+        isDirectory: () => folder,
+        isFile: () => !folder,
+      };
+      tree.set(p, v);
+      return v;
+    };
+    for (const d of [
+      "/",
+      target,
+      "/source",
+      "/source/files",
+      "/source/files/" + file.key,
+    ])
+      put(d, true);
+    const original = put("/source/files/" + file.key + "/x", false, "x"),
+      other = put("/other", false, "keep");
+    const absent = () => Object.assign(Error("missing"), { code: "ENOENT" });
+    const get = (p) => {
+      if (!tree.has(p)) throw absent();
+      return tree.get(p);
+    };
+    const children = (p) =>
+      [...tree.keys()].filter((x) => x.startsWith(p + "/") && x !== p);
+    const fs = {
+      realpath: async (p) => p,
+      lstat: async (p) => get(p),
+      statfs: async () => ({ type: 0 }),
+      access: async () => {},
+      readdir: async (p) => children(p),
+      mkdir: async (p) => {
+        if (tree.has(p)) throw Error("EEXIST");
+        put(p, true);
+      },
+      unlink: async (p) => {
+        get(p);
+        tree.delete(p);
+      },
+      rmdir: async (p) => {
+        get(p);
+        if (children(p).length) throw Error("ENOTEMPTY");
+        tree.delete(p);
+      },
+      rename: async (p, to) => {
+        tree.set(to, get(p));
+        tree.delete(p);
+      },
+      open: async (p, flags) => {
+        if (p === dest && cut === "open") throw Error("EIO");
+        if (p === dest && cut === "race") put(p, false, "foreign");
+        if (flags === "wx" && tree.has(p))
+          throw Object.assign(Error("EEXIST"), { code: "EEXIST" });
+        const v = flags === "wx" ? put(p) : get(p);
+        return {
+          stat: async () => v,
+          close: async () => {},
+          sync: async () => {},
+          writeFile: async (data) => {
+            if (p !== dest) {
+              v.value = String(data);
+              return;
+            }
+            if (cut === "short") throw Error("ENOSPC");
+            v.value = String(data);
+            if (cut === "replace") {
+              put(p, false, "foreign");
+              throw Error("EIO");
+            }
+            if (cut.endsWith("-swap")) {
+              put(
+                { "key-swap": dir, "base-swap": base, "root-swap": target }[
+                  cut
+                ],
+                true,
+              );
+              throw Error("EIO");
+            }
+            if (cut === "unknown") {
+              put(dir + "/other", false, "foreign");
+              throw Error("EIO");
+            }
+          },
+        };
+      },
+    };
+    const library = load(
+      "library",
+      {
+        "./read-session": {
+          metadata: fs,
+          observe: (f) => f(),
+          session: { getStore: () => null },
+        },
+        "node:child_process": {
+          execFile: (tool, args, opts, cb) =>
+            cb(null, { stdout: "dev\n/dev/disk1" }),
+        },
+        "node:fs/promises": fs,
+        "node:fs": {
+          constants: {},
+          createReadStream: () => [Buffer.from("x")],
+        },
+      },
+      "\nenvelope=x=>({db:x}); read=()=>fixtureDb;",
+      { fixtureDb: db },
+    );
+    const lib = new library.Library("/source", db);
+    lib.check = async () => {};
+    library.Library.prototype.verify = async () => {};
+    const saved = {
+      record: { target: { block } },
+      account: async () => {},
+      verify: async () => {
+        if (
+          (cut === "before" && tree.has(base)) ||
+          (cut === "after" && tree.has(dir))
+        )
+          throw Error("差一块");
+      },
+    };
+    const run = lib.backup(target, false, saved);
+    if (cut === "success") {
+      assert.equal(await run, 1);
+      assert.equal(get(dest).value, "x");
+      assert(tree.has(target + "/backup.json"));
+    } else {
+      const failure = await run.then(
+        () => null,
+        (e) => e,
+      );
+      assert(failure);
+      if (["race", "replace"].includes(cut))
+        assert.equal(get(dest).value, "foreign");
+      else if (cut.endsWith("-swap")) assert(tree.has(dest));
+      else if (cut === "unknown")
+        assert.equal(get(dir + "/other").value, "foreign");
+      else assert.deepEqual(children(target), []);
+      if (children(target).length) assert.match(failure.message, /残留|保留/);
+    }
+    assert(tree.has(target));
+    assert.equal(get("/other"), other);
+    assert.equal(get("/source/files/" + file.key + "/x"), original);
+  });
+}

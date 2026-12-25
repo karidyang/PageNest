@@ -36,6 +36,7 @@ function fixture(failure) {
     }
   };
   let denied = 0;
+  const hooks = {};
   const fs = {
     lstatSync(p, options) {
       if (!files.has(p) && !options)
@@ -45,8 +46,8 @@ function fixture(failure) {
             isFile: () => files.get(p) !== null,
             isDirectory: () => files.get(p) === null,
             uid: 501,
-            mode: 384,
-            nlink: 1,
+            mode: hooks.mode?.(p) ?? 384,
+            nlink: hooks.links?.(p) ?? 1,
             size: files.get(p)?.length ?? 0,
           }
         : undefined;
@@ -60,6 +61,7 @@ function fixture(failure) {
         denied++;
         throw Object.assign(Error("EIO"), { code: "EIO" });
       }
+      if (hooks.write) hooks.write(p, x);
       files.set(p, x);
       fault("file");
     },
@@ -106,7 +108,20 @@ function fixture(failure) {
           .update(JSON.stringify(v))
           .digest("hex"),
     },
-    "./guard": { clean() {}, flush: () => fault("dir") },
+    "./guard": {
+      clean() {},
+      flush: (dir) => {
+        hooks.flush?.(dir);
+        fault("dir");
+      },
+      publishRequest(dir, tmp) {
+        hooks.publish?.();
+        const to = join(dir, "clear.pending");
+        if (files.has(to)) throw Error("EEXIST");
+        fs.renameSync(tmp, to);
+        hooks.published?.();
+      },
+    },
   });
   const i = new ContentIndex("/private"),
     p = i.paths(lib);
@@ -121,6 +136,7 @@ function fixture(failure) {
     calls,
     lib,
     closed: () => closed,
+    hooks,
     denied: () => denied,
     recover: () => {
       fail = null;
@@ -404,3 +420,74 @@ test("无正式标记时即使首次重开已恢复写入，也要先续清再�
     assert.equal(files.get(p.cache + "-unknown"), "keep");
   }
 });
+
+for (const cut of [
+  "empty",
+  "short",
+  "file-sync",
+  "collision",
+  "before",
+  "after",
+  "dir-sync",
+]) {
+  test("补写独占发布 " + cut, async () => {
+    const { i, p, lib, files, hooks, recover, again } = fixture("primary");
+    hooks.write = (path, data) => {
+      if (["empty", "short", "file-sync"].includes(cut)) {
+        files.set(
+          path,
+          cut === "empty" ? "" : cut === "short" ? data.slice(0, 5) : data,
+        );
+        throw Error("ENOSPC");
+      }
+      if (cut === "collision") files.set(p.request, "foreign");
+    };
+    hooks.publish = () => {
+      if (cut === "before") throw Error("EIO");
+    };
+    hooks.published = () => {
+      if (cut === "after") throw Error("EIO");
+    };
+    hooks.flush = (d) => {
+      if (cut === "dir-sync" && d === p.dir) throw Error("EIO");
+    };
+    await assert.rejects(i.stop(lib, true));
+    assert(files.has(p.cache) && !files.has(p.stop));
+    if (cut === "collision") {
+      assert.equal(files.get(p.request), "foreign");
+      return;
+    }
+    if (["after", "dir-sync"].includes(cut))
+      assert.equal(files.get(p.request), "clearing:" + p.id);
+    else assert(!files.has(p.request));
+    recover();
+    for (const k of Object.keys(hooks)) delete hooks[k];
+    await i.stop(lib, true);
+    assert(!files.has(p.cache));
+    assert.equal(files.get(p.stop), "paused");
+    const cold = again();
+    await cold.resume(lib);
+    cold.sync(lib);
+    assert(!cold.worker);
+  });
+}
+for (const invalid of ["mode", "links", "empty", "short", "directory"]) {
+  test("不接管未知清理请求 " + invalid, async () => {
+    const { i, p, lib, files, hooks } = fixture();
+    files.set(
+      p.request,
+      invalid === "directory"
+        ? null
+        : invalid === "empty"
+          ? ""
+          : invalid === "short"
+            ? "clear"
+            : "clearing:" + p.id,
+    );
+    if (invalid === "mode") hooks.mode = (x) => (x === p.request ? 448 : 384);
+    if (invalid === "links") hooks.links = (x) => (x === p.request ? 2 : 1);
+    await assert.rejects(i.resume(lib));
+    assert(i.blocked(lib));
+    assert(files.has(p.request) && files.has(p.cache));
+  });
+}
