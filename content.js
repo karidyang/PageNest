@@ -39,6 +39,47 @@ class ContentIndex {
       legacy: join(this.profile, "content-v1-" + id + ".sqlite"),
     };
   }
+  stopState(lib) {
+    const { stop } = this.paths(lib);
+    if (!present(stop)) return null;
+    const s = check(stop);
+    if (s.size > 8) throw Error("停建标记异常 " + stop);
+    const value = fs.readFileSync(stop, "utf8");
+    if (!["paused", "clearing"].includes(value))
+      throw Error("停建标记异常 " + stop);
+    return value;
+  }
+  inheritStop(previous, next, from) {
+    // 只有刚核准的当前根代表用户意图；历史根在退役清理后也有 paused。
+    const { stop, dir, legacy } = this.paths(next);
+    const target = this.stopState(next);
+    if (this.stopState(previous) !== from)
+      throw Error("确认期间停建状态变化，请重新定位");
+    if (
+      present(dir) ||
+      suffixes.some((s) => present(legacy + s)) ||
+      (target && target !== from)
+    )
+      throw Error("新分区已有缓存或停建状态冲突，请核对后重新定位");
+    if (!from) return;
+    // 登记不能先于禁读意图生效。前次中断可能只留下同值标记，必须重新刷盘。
+    if (!target)
+      fs.writeFileSync(stop, from, { flag: "wx", mode: 0o600, flush: true });
+    else {
+      const fd = fs.openSync(
+        stop,
+        fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW || 0),
+      );
+      try {
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    guard.flush(this.profile);
+    if (this.stopState(next) !== from || this.stopState(previous) !== from)
+      throw Error("迁址期间停建状态变化");
+  }
   suspend() {
     this.invalidate();
     this.rev = null;
@@ -73,8 +114,7 @@ class ContentIndex {
       this.lib = lib;
       if (present(stop)) {
         if (action !== "rebuild") return;
-        check(stop);
-        if (fs.readFileSync(stop, "utf8") !== "paused")
+        if (this.stopState(lib) !== "paused")
           throw Error("清理尚未完成，请重新清理残留");
       }
       if (!present(dir)) fs.mkdirSync(dir, { mode: 0o700 });
@@ -165,12 +205,7 @@ class ContentIndex {
     const { stop } = this.paths(lib);
     this.lib = lib;
     try {
-      if (present(stop)) {
-        check(stop);
-        const state = fs.readFileSync(stop, "utf8");
-        if (state === "clearing") return await this.stop(lib, true);
-        if (state !== "paused") throw Error("停建标记异常 " + stop);
-      }
+      if (this.stopState(lib) === "clearing") return await this.stop(lib, true);
       for (const root of lib.priorRoots || [])
         await this.stop({ root, db: lib.db }, true);
     } catch (e) {

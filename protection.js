@@ -54,7 +54,8 @@ async function load(p, proof) {
   return data;
 }
 async function bind(p, lib, receipt, relocate = false, save = atomic) {
-  const data = await load(p),
+  const proof = {};
+  const data = await load(p, proof),
     { db, root, secret } = lib,
     old = data.roots[db.id],
     identity = await rootId(root);
@@ -62,6 +63,27 @@ async function bind(p, lib, receipt, relocate = false, save = atomic) {
     !old || relocate || (old.root === root && old.identity === identity),
     "同 ID 库冲突，请独立恢复",
   );
+  if (relocate) {
+    ensure(
+      old &&
+        proof.identity === relocate.registry &&
+        digest(data) === relocate.digest &&
+        identity === relocate.target,
+      "重新定位期间登记或目标身份已变化",
+    );
+    await checkMissing(old, db);
+    for (const previous of old.priorRoots || [])
+      ensure(!(await exists(previous)), "原登记根已重新出现，请核对副本冲突");
+    // 在登记前落实停建，故障只会留下无授权的标记；重试仍须从预检和用户确认开始。
+    const finalProof = {};
+    ensure(
+      digest(await load(p, finalProof)) === relocate.digest &&
+        finalProof.identity === relocate.registry &&
+        (await rootId(root)) === identity,
+      "提交前登记或目标已变化",
+    );
+    relocate.index.inheritStop({ root: old.root, db }, lib, relocate.state);
+  }
   const retired = receipt || old?.retired;
   ensure(!db.migration || retired?.id === db.migration.id, "缺少迁移退役凭据");
   data.roots[db.id] = {
@@ -270,6 +292,23 @@ async function inspect(root, name = "backup.json", clean = true) {
     ]),
   };
 }
+async function checkMissing(old, db) {
+  const parent = dirname(old.root);
+  ensure(
+    !(await exists(old.root)) &&
+      (await metadata.realpath(parent)) === parent &&
+      String((await metadata.stat(parent)).dev) ===
+        old.identity.split(":")[0] &&
+      old.checksum === digest(db),
+    "旧根仍在、离线或清单有冲突，请独立恢复",
+  );
+  // 能查到父目录元数据不代表能读它；不能把权限拒绝当作已搬走。
+  const { constants } = require("node:fs");
+  await require("./read-session").observe(() =>
+    require("node:fs/promises").access(parent, constants.R_OK | constants.X_OK),
+  );
+  ensure(!(await exists(old.root)), "原登记根已重新出现，请核对副本冲突");
+}
 async function registered(p, root, confirm, protect = (run) => run()) {
   const proofBefore = {};
   const data = await load(p, proofBefore);
@@ -344,14 +383,25 @@ async function registered(p, root, confirm, protect = (run) => run()) {
   if (!old || moving) {
     ensure(confirm, "未登记资料库，请手动核对");
     const proof = await inspect(root, "library.json");
+    let relocation = false;
     if (moving) {
       ensure(
-        !(await exists(old.root)) &&
-          String((await metadata.stat(dirname(old.root))).dev) ===
-            old.identity.split(":")[0] &&
-          old.checksum === digest(db),
-        "旧根仍在、离线或清单有冲突，请独立恢复",
+        !Object.entries(data.roots).some(
+          ([id, row]) =>
+            id !== db.id && (row.root === root || row.identity === rid),
+        ),
+        "目标已有其他绑定",
       );
+      await checkMissing(old, db);
+      const { ContentIndex } = require("./content");
+      const index = new ContentIndex(p);
+      relocation = {
+        registry: proofBefore.identity,
+        digest: digest(data),
+        target: rid,
+        index,
+        state: index.stopState({ root: old.root, db }),
+      };
     }
     ensure(
       await confirm(
@@ -366,7 +416,7 @@ async function registered(p, root, confirm, protect = (run) => run()) {
         (!moving || !(await exists(old.root))),
       "确认期间位置或清单已变化",
     );
-    await bind(p, new Library(root, db), null, moving);
+    await bind(p, new Library(root, db), null, relocation);
     return registered(p, root);
   }
   ensure(
