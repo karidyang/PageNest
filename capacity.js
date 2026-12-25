@@ -151,25 +151,36 @@ async function capacity(target, profile, db, count = 2, settled = {}) {
     { target: count * a.F + a.M, logs: b.M },
   ];
   const paid = { target: 0, logs: 0 },
-    seen = new Set();
-  // 仅扣本次已经刷盘且仍在的元数据分配量，克隆可能分离的块仍全额保留。
-  async function account(side, file, baseline = 0) {
+    seen = new Map();
+  // 新目录会随子项增加而扩展。只更新同一对象的净分配，克隆可能分离的块仍全额保留。
+  async function account(side, file, baseline = 0, expected) {
     const stat = await metadata.lstat(file, { bigint: true }),
       key = [stat.dev, stat.ino].join(":");
     ensure(
       (stat.isFile() && stat.nlink === 1n) || stat.isDirectory(),
       "预算对象不可信",
     );
-    if (seen.has(key)) return;
-    seen.add(key);
+    ensure(
+      !expected ||
+        [stat.dev, stat.ino, stat.birthtimeNs].join(":") === expected,
+      "预算对象身份变化",
+    );
+    const previous = seen.get(key);
+    ensure(
+      !previous || (previous.side === side && previous.baseline === baseline),
+      "预算对象归属冲突",
+    );
     const used = Number(stat.blocks) * 512;
     ensure(Number.isSafeInteger(used) && used >= 0, "无法核对已分配元数据");
     ensure(Number.isSafeInteger(baseline) && baseline >= 0, "原有分配量异常");
-    paid[side] += Math.max(0, used - baseline);
+    const net = Math.max(0, used - baseline);
+    paid[side] += net - (previous?.net ?? 0);
+    ensure(Number.isSafeInteger(paid[side]), "分配量溢出");
+    seen.set(key, { side, baseline, net });
   }
   for (const side of ["target", "logs"])
     for (const file of settled[side] || [])
-      await account(side, file.file || file, file.baseline);
+      await account(side, file.file || file, file.baseline, file.expected);
   function check(vol, logs, copied) {
     ensure(
       Number.isSafeInteger(copied) && copied >= 0 && copied <= count * a.F,

@@ -72,32 +72,55 @@ async function local(p) {
     "不支持网络共享目录",
   );
 }
-async function syncDir(p) {
+async function syncDir(p, verify) {
   if (process.platform === "win32") return;
   const h = await fs.open(p, "r");
   try {
+    if (verify) await verify();
     await h.sync();
   } finally {
     await h.close();
   }
 }
-async function atomic(p, data, beforeRename) {
-  const t = p + "." + uuid() + ".tmp";
+// 临时清单和差异日志也占用本次峰值。写入与刷盘分开，才能在两者之间按已付净额重查。
+async function writeBudgeted(p, data, budget, created) {
+  await budget.verify();
+  const h = await fs.open(p, "wx", 0o600);
   try {
-    await fs.writeFile(t, JSON.stringify(data), {
-      flag: "wx",
-      mode: 0o600,
-      flush: true,
-    });
-    // 临时件刷盘可能让出执行权，登记的最终核验必须紧邻替换。
-    if (beforeRename) await beforeRename();
-    await fs.rename(t, p);
-    await syncDir(dirname(p));
+    created?.();
+    await budget.verify();
+    await h.writeFile(data);
+    await budget.account(p);
+    await budget.verify();
+    await h.sync();
   } finally {
-    await fs.unlink(t).catch(() => {});
+    await h.close();
   }
 }
-async function stream(src, dest, progress = () => {}) {
+async function atomic(p, data, beforeRename, budget) {
+  const t = p + "." + uuid() + ".tmp";
+  let owned = !budget;
+  try {
+    if (budget)
+      await writeBudgeted(t, JSON.stringify(data), budget, () => {
+        owned = true;
+      });
+    else
+      await fs.writeFile(t, JSON.stringify(data), {
+        flag: "wx",
+        mode: 0o600,
+        flush: true,
+      });
+    // 临时件刷盘可能让出执行权，登记的最终核验必须紧邻替换。
+    if (budget) await budget.verify();
+    if (beforeRename) await beforeRename();
+    await fs.rename(t, p);
+    await syncDir(dirname(p), budget?.verify);
+  } finally {
+    if (owned) await fs.unlink(t).catch(() => {});
+  }
+}
+async function stream(src, dest, progress = () => {}, beforeSync) {
   const sha = createHash("sha256");
   const out = dest && (await fs.open(dest, "wx", 0o600));
   let n = 0;
@@ -110,7 +133,10 @@ async function stream(src, dest, progress = () => {}) {
       n += chunk.length;
       progress(n);
     }
-    if (out) await out.sync();
+    if (out) {
+      if (beforeSync) await beforeSync(n);
+      await out.sync();
+    }
     return sha.digest("hex");
   } finally {
     await out?.close();
@@ -495,9 +521,16 @@ async function outsideLibraries(dir) {
     if (dirname(d) === d) break;
   }
 }
-async function empty(root) {
+async function empty(root, budget) {
   await outsideLibraries(await fs.realpath(dirname(root)));
-  if (!(await exists(root))) await fs.mkdir(root, { mode: 0o700 });
+  if (!(await exists(root))) {
+    if (budget) await budget.verify();
+    await fs.mkdir(root, { mode: 0o700 });
+    if (budget) {
+      budget.root = root;
+      await budget.account(root);
+    }
+  }
   await local(root);
   ensure(
     !(await fs.readdir(root)).length,
@@ -589,12 +622,15 @@ class Library {
     this.db = db;
     return result;
   }
-  async file(f, create = false) {
+  async file(f, create = false, verify) {
     ensure(validId(f.key) && safeName(f.name), "附件路径无效");
     const base = join(this.root, "files"),
       dir = join(base, f.key);
     ensure((await fs.lstat(base)).isDirectory(), "附件根目录异常");
-    if (create) await fs.mkdir(dir);
+    if (create) {
+      if (verify) await verify();
+      await fs.mkdir(dir);
+    }
     ensure((await fs.lstat(dir)).isDirectory(), "附件目录异常");
     const p = join(dir, f.name);
     if (await exists(p)) ensure((await fs.lstat(p)).isFile(), "附件已被替换");
@@ -1344,7 +1380,16 @@ class Library {
   async backup(target, restore = false, space) {
     if (!restore) await this.check();
     else for (const f of allFiles(this.db)) await this.verify(f);
-    const root = await empty(target);
+    let copied = 0;
+    const budget = space && {
+      verify: () => space.verify(copied),
+      account: async (p) => {
+        await space.account("target", p);
+        if (budget.root && dirname(p) === budget.root)
+          await space.account("target", budget.root);
+      },
+    };
+    const root = await empty(target, budget);
     ensure(
       !root.startsWith(this.root + path.sep) && root !== this.root,
       "请选择库外目录",
@@ -1355,35 +1400,48 @@ class Library {
     const manifest = join(root, restore ? "library.json" : "backup.json");
     const copy = new Library(root, db);
     const paths = [];
-    let copied = 0;
-    await fs.mkdir(join(root, "files"));
+    const files = join(root, "files");
+    if (budget) await budget.verify();
+    await fs.mkdir(files);
     try {
+      if (budget) await budget.account(files);
       for (const f of allFiles(db)) {
-        await space?.verify(copied);
         delete f.pending;
         delete f.signature;
-        const dest = await copy.file(f, true);
+        const dest = await copy.file(f, true, budget?.verify);
+        const src = await this.file(f);
+        if (budget) {
+          await budget.account(files);
+          await budget.account(dirname(dest));
+          await budget.verify();
+        }
         paths.push(dest);
+        // 只抵扣已写完的逐键取整前缀，写到一半和未写入的附件不能预支。
+        const beforeSync =
+          budget &&
+          (async (n) => {
+            ensure(n === f.size, "复制长度变化");
+            const block = space.record.target.block;
+            copied += Math.ceil(n / block) * block;
+            await budget.account(dirname(dest));
+            await budget.verify();
+          });
         ensure(
-          (await stream(await this.file(f), dest)) === f.hash,
+          (await stream(src, dest, undefined, beforeSync)) === f.hash,
           f.name + " 校验失败",
         );
-        if (space)
-          copied +=
-            Math.ceil(f.size / space.record.target.block) *
-            space.record.target.block;
         await copy.verify(f);
-        await syncDir(dirname(dest));
+        await syncDir(dirname(dest), budget?.verify);
       }
-      await syncDir(join(root, "files"));
+      await syncDir(files, budget?.verify);
       if (restore) {
         db.id = uuid();
         delete db.migration;
       }
-      await space?.verify(copied);
+      if (budget) await budget.verify();
       if (!restore) await this.check();
       ensure(!(await exists(manifest)), "目标已有清单，拒绝覆盖");
-      await atomic(manifest, envelope(db));
+      await atomic(manifest, envelope(db), undefined, budget);
       const saved = await read(root, basename(manifest));
       ensure(
         saved.id === db.id && saved.items.length === db.items.length,
@@ -1417,6 +1475,7 @@ module.exports = {
   envelope,
   local,
   syncDir,
+  writeBudgeted,
   identity,
   outsideLibraries,
   Library,

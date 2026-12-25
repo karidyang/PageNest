@@ -9,8 +9,8 @@ const {
   ensure,
   exists,
   allFiles,
-
   syncDir,
+  writeBudgeted,
   identity,
   outsideLibraries,
   local,
@@ -65,6 +65,10 @@ async function hold(parent, p, fn) {
     check.command = async (line, expected, bytes, limit) => {
       await check();
       signal.throwIfAborted();
+      // 询问、取身份和上一条指令都可能耗时。每次发令重新查两卷，不能复用等待前的准入。
+      const { floors } = await check.budget();
+      signal.throwIfAborted();
+      if (typeof line === "function") line = line(floors);
       const result = await exchange(line, limit, bytes);
       if (line.startsWith("clone ") && /^unsupported (18|45|102)$/.test(result))
         throw Object.assign(Error("不支持克隆"), {
@@ -109,27 +113,29 @@ async function hold(parent, p, fn) {
     };
     check.record = (file, data) =>
       check.save(file, { data, checksum: hash(data) });
-    return fn(check, async (r, floors) => {
+    return fn(check, async (r) => {
       await check.command(
-        [
-          "publish",
-          r.id,
-          r.wrapper.split(":")[1],
-          r.root.split(":")[1],
-          ...floors,
-        ].join(" "),
+        (floors) =>
+          [
+            "publish",
+            r.id,
+            r.wrapper.split(":")[1],
+            r.root.split(":")[1],
+            ...floors,
+          ].join(" "),
         "published",
       );
     });
   });
 }
-async function record(file, data) {
-  await fs.writeFile(file, JSON.stringify({ data, checksum: hash(data) }), {
-    flag: "wx",
-    mode: 0o600,
-    flush: true,
+async function record(file, data, space) {
+  // 只有完整增量副本通过再次核验后，才能按一份 F 已付计算差异日志余量。
+  const verify = () => space.verify(space.record.F);
+  await writeBudgeted(file, JSON.stringify({ data, checksum: hash(data) }), {
+    verify,
+    account: (p) => space.account("target", p),
   });
-  await syncDir(dirname(file));
+  await syncDir(dirname(file), verify);
 }
 async function readRecord(file) {
   const before = await identity(file),
@@ -142,15 +148,18 @@ async function readRecord(file) {
   );
   return data;
 }
-async function guardTree(root, name, db, op, expected, lock, transaction) {
+function treeNames(name, db) {
   const files = allFiles(db);
-  const names = [
+  return [
     ...files.map((f) => join("files", f.key, f.name)),
     ...files.map((f) => join("files", f.key)),
     "files",
     name,
     ".",
   ];
+}
+async function guardTree(root, name, db, op, expected, lock, transaction) {
+  const names = treeNames(name, db);
   const ids = [];
   let protectedSeen = false;
   const stamps = [];
@@ -188,13 +197,18 @@ async function guardTree(root, name, db, op, expected, lock, transaction) {
 }
 async function copy(root, name, db, src, space, progress, check) {
   await check.mutate("mkdir", root);
-  await check.mutate("mkdir", join(root, "files"));
+  if (name === "library.json") await space.account("target", dirname(root));
+  await space.account("target", root);
+  const files = join(root, "files");
+  await check.mutate("mkdir", files);
+  await space.account("target", root);
+  await space.account("target", files);
   for (const f of allFiles(db)) {
-    await check();
-    await space.verify(progress.copied);
     const from = join(src, "files", f.key, f.name),
       to = join(root, "files", f.key, f.name);
     await check.mutate("mkdir", dirname(to));
+    await space.account("target", files);
+    await space.account("target", dirname(to));
     const same =
       (await metadata.stat(from)).dev === (await metadata.stat(root)).dev;
     let clone = same && space.record.target.apfs;
@@ -240,13 +254,12 @@ async function copy(root, name, db, src, space, progress, check) {
       blocks: String(stat.blocks),
       ino: String(stat.ino),
     });
-    await space.verify(progress.copied);
+    await space.account("target", dirname(to));
     await check.flush(to);
     await check.flush(dirname(to));
     await space.account("target", dirname(to));
   }
-  await space.verify(progress.copied);
-  await check.flush(join(root, "files"));
+  await check.flush(files);
   await check.mutate("manifest", join(root, name), {
     data: JSON.stringify(envelope(db)),
   });
@@ -389,12 +402,7 @@ async function finish(p, r, db, check) {
     } else
       ensure(hash(await registryState(p)) === hash(baseline), "原登记变化");
   }
-  const paid = {
-    logs,
-    target: [join(r.snapshot, "backup.json"), join(target, "library.json")],
-    copied: r.copied,
-  };
-  const space = await capacity(parent, p, old, 2, paid);
+
   const verify = async (state) => {
     await check();
     const proof = await inspect(target, "library.json");
@@ -413,9 +421,26 @@ async function finish(p, r, db, check) {
         hash(await readRecord(join(p, id + ".prepared"))) === r.previous,
       "意图或日志变化",
     );
-    await space.verify(r.copied);
   };
   await verify(resuming ? "partial" : "check");
+  // 发布只改变路径。两棵树均验明后，按封存顺序重计新目录与清单，附件只由复制前缀抵扣。
+  const paidTree = (root, name, source, ids) => {
+    const names = treeNames(name, source);
+    ensure(ids.length === names.length, "封存对象数量不符");
+    return names
+      .map((n, i) => ({ file: join(root, n), expected: ids[i] }))
+      .slice(allFiles(source).length);
+  };
+  const space = await capacity(parent, p, old, 2, {
+    logs,
+    copied: r.copied,
+    target: [
+      ...paidTree(r.snapshot, "backup.json", old, r.snapshotIds),
+      ...paidTree(target, "library.json", db, r.ids),
+      { file: dirname(target), expected: r.wrapper },
+    ],
+  });
+  check.budget = () => space.verify(r.copied);
   if (await exists(retired))
     ensure(hash(await readRecord(retired)) === hash(done), "退役冲突");
   else {
@@ -493,7 +518,6 @@ async function finish(p, r, db, check) {
   await registered();
   // 解封会改变 ctime，持久化该阶段后以固定对象、mtime、逐件内容和保护位前缀重新核实。
   if (!resuming) {
-    await space.verify(r.copied);
     await check.record(marker, phase);
     await space.account("logs", marker);
   }
@@ -508,7 +532,6 @@ async function finish(p, r, db, check) {
       hash(await readRecord(marker)) === hash(phase),
     "解封日志变化",
   );
-  await space.verify(r.copied);
   await check.command(
     "activate " + id + " " + token + guard(bound),
     "activated",
@@ -595,6 +618,7 @@ async function migrate(source, parent, p, authorize, witness, proof) {
           "每份 " + space.record.F + " 字节，保留原件及快照。",
         )),
     };
+    check.budget = () => space.verify(progress.copied);
     ensure(!physical || progress.consent, "未授权复制");
     const unchanged = async () => {
       await check();
@@ -675,7 +699,6 @@ async function migrate(source, parent, p, authorize, witness, proof) {
       "已取消，保留快照",
     );
     await unchanged();
-    await space.verify(progress.copied);
     const bytes = await fixedBytes(join(source, "backup.json"));
     ensure(
       createHash("sha256").update(bytes).digest("hex") === r.raw,
@@ -684,10 +707,10 @@ async function migrate(source, parent, p, authorize, witness, proof) {
     await check.save(join(p, id + ".source"), bytes);
     await space.account("logs", join(p, id + ".source"));
     await unchanged();
-    await space.verify(progress.copied);
     await check.record(join(p, id + ".prepared"), r);
     await space.account("logs", join(p, id + ".prepared"));
     await check.mutate("mkdir", stage);
+    await space.account("target", stage);
     const dest = join(stage, "library"),
       ids = await copy(
         dest,
@@ -698,6 +721,7 @@ async function migrate(source, parent, p, authorize, witness, proof) {
         progress,
         check,
       );
+    await space.account("target", stage);
     await check.mutate("seal", stage, { ino: await ino(stage) });
     const targetProof = await inspect(dest, "library.json");
     const intent = {
@@ -713,7 +737,6 @@ async function migrate(source, parent, p, authorize, witness, proof) {
       wrapper: await rootId(stage),
       operations: progress.operations,
     };
-    await space.verify(progress.copied);
     await check.record(join(p, id + ".intent"), intent);
     await space.account("logs", join(p, id + ".intent"));
     await unchanged();
@@ -729,8 +752,7 @@ async function migrate(source, parent, p, authorize, witness, proof) {
       hash(await registryState(p)) === hash(registryBefore),
       "登记已变化，停止发布",
     );
-    const { floors } = await space.verify(progress.copied);
-    await publish(intent, floors);
+    await publish(intent);
 
     return finish(p, intent, next, check);
   });
@@ -804,7 +826,7 @@ async function handoff(p, lib, delta, dest, confirm, deliver) {
     prior.delete(row.id);
   }
   diff.deleted.push(...prior.keys());
-  await record(join(delta, "changes.json"), diff);
+  await record(join(delta, "changes.json"), diff, saved);
   const changes = join(delta, "changes.json"),
     changeId = await identity(changes);
   const summary =
