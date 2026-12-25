@@ -1405,3 +1405,292 @@ for (const missing of ["guard", "paused"])
     assert((await c.call("cancelPending")).error);
     assert(t.files.has(t.p.cache));
   });
+
+// 只延后桥接交付，保留原 IPC、弹窗收尾和模型取消回调，避免把模拟顺序误当成系统调度保证。
+async function delayedView() {
+  const t = fixture(),
+    c = channel(t);
+  const section = (file, from, to) => {
+    const s = readFileSync(join(__dirname, "..", file + ".js"), "utf8");
+    const a = s.indexOf(from),
+      b = s.indexOf(to, a);
+    assert(a >= 0 && b > a);
+    return s.slice(a, b);
+  };
+  Object.assign(c.ctx, {
+    randomUUID: require("node:crypto").randomUUID,
+    free: async () => 1,
+  });
+  vm.runInNewContext(
+    section("main", "async function activate(", "const findFile"),
+    c.ctx,
+  );
+  const events = [],
+    replies = [],
+    timers = [];
+  let listener,
+    desktop,
+    hold = false,
+    cancels = 0;
+  c.ctx.win.webContents.send = (name, ...args) => {
+    assert.equal(name, "indexDisabled");
+    events.push(() => listener({}, ...args));
+  };
+  load("preload.js", {
+    electron: {
+      contextBridge: { exposeInMainWorld: (_, value) => (desktop = value) },
+      ipcRenderer: {
+        send(k) {
+          assert.equal(k, "dirty");
+        },
+        on(name, fn) {
+          if (name === "indexDisabled") listener = fn;
+        },
+        async invoke(name, cmd, arg) {
+          assert.equal(name, "library");
+          const reply = await c.call(cmd, arg);
+          if (!hold) return reply;
+          return new Promise((resolve) => replies.push(() => resolve(reply)));
+        },
+      },
+    },
+  });
+  const nodes = {
+    overlay: {},
+    matches: { setAttribute() {} },
+    q: { value: "old" },
+    indexState: { querySelector() {} },
+  };
+  const ui = {
+    desktop,
+    modal: "",
+    analysisJob: null,
+    draft: [],
+    window: { addEventListener() {} },
+    modelCall: (cmd) => {
+      assert.equal(cmd, "cancel");
+      cancels++;
+      c.ctx.models.cancel();
+    },
+    $: (id) => nodes[id] ?? {},
+    get() {},
+    fmtTime() {},
+    isImg() {},
+    render() {},
+    localStorage: { getItem() {} },
+    names: { home: true },
+    page: "home",
+    clearTimeout() {},
+    setTimeout: (f) => timers.push(f),
+    renderMatches: (_, hits) => {
+      nodes.matches.innerHTML = hits.size ? "命中" : "";
+    },
+  };
+  vm.runInNewContext(
+    [
+      section("actions", "const pc =", "function setupDialog("),
+      section(
+        "actions",
+        "let previewGeneration =",
+        "function loadAttachments(",
+      ),
+      section("actions", "let lookupToken =", "function highlight("),
+      section("renderer", "function closeDialog(", "function options("),
+      section(
+        "renderer",
+        "async function act(",
+        'document.addEventListener("click"',
+      ),
+      section("model-ui", "function stopAnalysis(", "function modelButtons("),
+    ].join("\n"),
+    ui,
+  );
+  async function open(root, id) {
+    const next = {
+      ...t.lib,
+      root,
+      bound: true,
+      warnings: [],
+      db: { ...t.lib.db, id },
+    };
+    await c.ctx.activate(next);
+    const state = await c.ctx.state();
+    t.i.sync(next);
+    ui.ready(state);
+  }
+  t.lib.warnings = [];
+  t.i.sync(t.lib);
+  ui.ready(await c.ctx.state());
+  function show(kind) {
+    ui.modal = kind;
+    nodes.overlay.innerHTML = "详情";
+    nodes.matches.innerHTML = "命中";
+    ui.analysisJob = {};
+  }
+  const snapshot = () => [
+    ui.modal,
+    nodes.overlay.innerHTML,
+    nodes.matches.innerHTML,
+    !!ui.analysisJob,
+    cancels,
+    timers.length,
+  ];
+  return {
+    t,
+    c,
+    ui,
+    events,
+    show,
+    open,
+    snapshot,
+    timers,
+    nodes,
+    hold: (v) => (hold = v),
+    release: async () => {
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(replies.length, 1);
+      replies.shift()();
+    },
+  };
+}
+for (const cmd of ["pauseIndex", "clearIndex"])
+  for (const cut of ["published", "flush"]) {
+    test(cmd + " " + cut + " 应答先撤回 A，迟到通知不撤 B", async () => {
+      const v = await delayedView();
+      v.show("detail");
+      v.t.hooks[cut] = () => {
+        throw Error("EIO");
+      };
+      await assert.rejects(v.ui.act(cmd), /已禁读/);
+      assert.equal(v.events.length, 1);
+      const a = v.snapshot();
+      delete v.t.hooks[cut];
+      await v.open("/B", "B");
+      v.show("detail");
+      const b = v.snapshot();
+      v.events[0]();
+      assert.deepEqual([a, v.snapshot()], [["", "", "命中", false, 1, 0], b]);
+      assert.equal((await v.c.suggest()).data, true);
+    });
+  }
+for (const [root, id] of [
+  ["/B", "B"],
+  ["/other", "A"],
+  ["/A", "A"],
+])
+  test("旧应答和重复通知不刷新新会话 " + root, async () => {
+    const v = await delayedView();
+    v.show("detail");
+    v.hold(true);
+    const late = v.ui.act("clearIndex");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(v.events.length, 1);
+    if (root === "/A") await v.open("/B", "B");
+    await v.open(root, id);
+    v.show("search");
+    const current = v.snapshot();
+    v.hold(false);
+    await v.release();
+    await late;
+    v.events[0]();
+    v.events[0]();
+    assert.deepEqual(v.snapshot(), current);
+  });
+test("显式重建隔离乱序通知，当前通知仍须撤回且只撤一次", async () => {
+  const v = await delayedView();
+  await v.c.call("clearIndex");
+  await v.ui.act("rebuildIndex");
+  v.show("detail");
+  const before = v.snapshot();
+  v.events[0]();
+  assert.deepEqual(v.snapshot(), before);
+  await v.c.call("pauseIndex");
+  v.events[1]();
+  assert.equal(v.ui.modal, "");
+  v.show("detail");
+  const now = v.snapshot();
+  for (const n of [1, 0]) v.events[n]();
+  assert.deepEqual(v.snapshot(), now);
+});
+test("撤权应答先于事件时，晚到旧查询不得补回命中", async () => {
+  const v = await delayedView();
+  v.show("search");
+  v.hold(true);
+  v.ui.lookup();
+  const stale = v.timers.shift()();
+  await new Promise((resolve) => setImmediate(resolve));
+  v.hold(false);
+  v.t.hooks.published = () => {
+    throw Error("EIO");
+  };
+  await assert.rejects(v.ui.act("pauseIndex"), /已禁读/);
+  await v.release();
+  await stale;
+  assert.equal(v.nodes.matches.innerHTML, "");
+  assert(!v.ui.analysisJob);
+  const before = v.snapshot();
+  v.events[0]();
+  assert.deepEqual(v.snapshot(), before);
+});
+
+// 三处分别挂起摘录准备、交付前再校验和已交付后的返回。生成函数只记录本地调用，不接触模型。
+for (const phase of ["prepare", "revalidate", "return"])
+  test("旧授权在 " + phase + " 阶段被撤回，不取消新库任务", async () => {
+    const v = await delayedView(),
+      { ctx } = v.c;
+    const code = readFileSync(join(__dirname, "..", "providers.js"), "utf8");
+    const started = Promise.withResolvers(),
+      release = Promise.withResolvers();
+    let attempts = 0;
+    const pause = async (stage) => {
+      if (stage === phase) {
+        started.resolve();
+        await release.promise;
+      }
+    };
+    ctx.models = vm.runInNewContext(
+      "(new class {" +
+        code.slice(
+          code.indexOf("  cancel() {"),
+          code.indexOf("module.exports ="),
+        ) +
+        ")",
+      {
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        ModelError: Error,
+        check: assert,
+        payload: () => ({}),
+        generate: async () => {
+          attempts++;
+          await pause("return");
+          return {};
+        },
+      },
+    );
+    ctx.models.config = { mode: "api", api: {} };
+    ctx.models.timeout = 1000;
+    ctx.prepareAttachments = async () => {
+      await pause("prepare");
+      return { revalidate: () => pause("revalidate") };
+    };
+    const pending = v.c.suggest();
+    await started.promise;
+    v.t.hooks.published = () => {
+      throw Error("EIO");
+    };
+    await assert.rejects(v.ui.act("clearIndex"), /已禁读/);
+    assert(ctx.models.active.signal.aborted);
+    delete v.t.hooks.published;
+    await v.open("/B", "B");
+    v.show("detail");
+    const current = v.snapshot();
+    const b = v.c.suggest();
+    v.events[0]();
+    release.resolve();
+    assert.match((await pending).error, /已取消/);
+    assert((await b).data);
+    assert.equal(attempts, phase === "return" ? 2 : 1);
+    assert.deepEqual(v.snapshot(), current);
+  });
