@@ -324,7 +324,13 @@ async function exercise() {
   const cross =
     mode === "readLate" || mode === "ackLost" || mode.endsWith("Error");
   const secondDest = cross && mode !== "ackLost";
-  const pipe = ["ackLost", "unsent", "ackCold"].includes(mode);
+  const pipe = [
+    "ackLost",
+    "unsent",
+    "ackCold",
+    "preStall",
+    "postStall",
+  ].includes(mode);
   const sample = async () => {
     const info = await ctl();
     const status = await request("start");
@@ -394,11 +400,15 @@ async function exercise() {
     assert.match(result.error, /失锁/);
   assert.equal((await ctl()).fd, null);
   if (observing) {
+    const status = await app.evaluate(() => globalThis.__shiyeObservation());
+    event("observation", { status });
+    assert(status.valid && status.closed && status.firstError === null);
     const rows = file(join(root, "observe.jsonl"))
       .toString()
       .trim()
       .split("\n")
       .map(JSON.parse);
+    assert.equal(status.seq, rows.length);
     const matching = (e) => rows.filter((r) => r.event === e);
     assert.deepEqual(
       matching("begin").map((x) => x.round),
@@ -474,6 +484,11 @@ async function exercise() {
   assert(!p.some((x) => x.event === "send" && x.gen === 1 && x.us > returned));
   verdict.check(mode, round, p);
   const when = (k) => p.find((x) => x.event === k)?.us;
+  const restored = p.find(
+    (x) => x.event === "indexSync" && x.us > when("gate"),
+  );
+  assert(restored && when("exit") <= restored.us && restored.us <= returned);
+  event("indexOrder", { exit: when("exit"), sync: restored.us, returned });
   const gen2 = p.find((x) => x.event === "holder" && x.gen === 2);
   if (cross) {
     assert(gen2 && returned < gen2.us && gen2.us < when("late"));
@@ -506,7 +521,14 @@ async function exercise() {
   });
   assert.equal((await ctl()).fd, null);
   const stable = secondDest ? facts(c.other) : null;
-  await app.close();
+  if (mode === "exitLag") {
+    const closed = new Promise((resolve) => child.once("exit", resolve));
+    await app.evaluate(({ BrowserWindow }) => {
+      setTimeout(() => BrowserWindow.getAllWindows()[0].close(), 100);
+    });
+    await closed;
+    event("closeAllowed", { code: child.exitCode });
+  } else await app.close();
   assert.equal(child.exitCode, 0);
   app = null;
   assert.deepEqual(facts(dest), observed);

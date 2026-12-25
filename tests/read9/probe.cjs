@@ -31,6 +31,12 @@ module.exports = function install({ app, dialog, ipcMain }, c) {
       }) + "\n",
       { mode: 0o600 },
     );
+  const proto = req("./content").ContentIndex.prototype;
+  const sync = proto.sync;
+  proto.sync = function (...args) {
+    log("indexSync", { active: !!args[0] });
+    return sync.apply(this, args);
+  };
   const choices = [c.source, c.dest, c.witness];
   dialog.showOpenDialog = async () => {
     assert(choices.length);
