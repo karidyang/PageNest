@@ -136,10 +136,29 @@ test("M04 同 ID 冲突、迁址及旧登记重写隔离", async (t) => {
   await assert.rejects(registered(base, b, async () => true));
   assert.equal((await registered(base)).root, a);
   await fs.rename(a, join(base, "hidden"));
-  await assert.rejects(registered(base, b, async () => false));
+  // 完整副本只证明内容相同；确认框只能用于原目录的真实搬迁。
+  const registry = join(base, "location-v2.json"),
+    before = await fs.readFile(registry);
+  let calls = 0;
+  await assert.rejects(
+    registered(base, b, async () => {
+      calls++;
+      return true;
+    }),
+    /身份/,
+  );
+  assert.equal(calls, 0);
+  assert.deepEqual(await fs.readFile(registry), before);
+  await fs.rename(b, join(base, "copy"));
+  await fs.rename(join(base, "hidden"), b);
+  await assert.rejects(
+    registered(base, b, async () => false),
+    /取消/,
+  );
+  assert.deepEqual(await fs.readFile(registry), before);
   const moved = await registered(base, b, async () => true);
   assert.notEqual(moved.secret, lib.secret);
-  await fs.rename(join(base, "hidden"), a);
+  await fs.rename(join(base, "copy"), a);
   await assert.rejects(registered(base, a, async () => true));
   await assert.rejects(registered(base, b), /重新出现/);
 });

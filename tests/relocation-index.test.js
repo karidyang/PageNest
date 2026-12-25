@@ -39,6 +39,15 @@ async function setup(state) {
     fail,
     active = "/A";
   const roots = new Set([active]);
+  const target = { dev: 3, ino: 9, birthtimeNs: 42 };
+  const hooks = {};
+  let checks = 0,
+    writes = 0;
+  function conflict(root = "/B", identity = "3:17:43") {
+    const data = JSON.parse(files.get(reg).s).data;
+    data.roots.two = { root, identity };
+    write(reg, JSON.stringify({ data, checksum: hash(data) }));
+  }
   function fault(step) {
     if (fail === step) {
       fail = null;
@@ -93,9 +102,8 @@ async function setup(state) {
       assert(roots.has(p) || p === active + "/files");
       return {
         isDirectory: () => true,
-        dev: 3,
-        ino: p.endsWith("/files") ? 11 : 9,
-        birthtimeNs: 42,
+        ...target,
+        ino: p.endsWith("/files") ? 11 : target.ino,
       };
     },
     realpath: async (p) => p,
@@ -137,7 +145,12 @@ async function setup(state) {
     },
     "./chunks": { hash },
     "./read-session": { metadata, observe: (fn) => fn() },
-    "node:fs/promises": { access: async () => fault("parent-denied") },
+    "node:fs/promises": {
+      access: async () => {
+        fault("parent-denied");
+        if (++checks === 1) hooks.beforeOffer?.();
+      },
+    },
     "./library": {
       Library,
       allFiles: () => [],
@@ -156,27 +169,49 @@ async function setup(state) {
       },
       identity: async (p) =>
         p === reg ? String(files.get(p).ino) : "manifest",
-      atomic: async (p, v) => {
-        if (active !== "/A") {
-          const target = paths(active).stop,
-            entry = files.get(target);
-          committed.push({
-            state: entry?.s,
-            durable: !!entry && flushed.get(target) === entry.ino,
-          });
-        }
-        fault("before-registry");
-        write(p, JSON.stringify(v));
-        fault("after-registry");
-      },
     },
   };
+  // 使用真实 atomic 排序；只把已刷盘的临时件和 rename 接到私有内存。
+  const io = mocks["node:fs/promises"];
+  let staged = 0,
+    recording = false;
+  io.writeFile = async (p, s, options) => {
+    assert(p.startsWith(reg + ".") && options.flush && options.flag === "wx");
+    write(p, s);
+    if (recording) {
+      staged++;
+      hooks.staged?.();
+    }
+  };
+  io.rename = async (tmp, p) => {
+    assert.equal(p, reg);
+    if (recording) {
+      const key = paths(active).stop,
+        entry = files.get(key);
+      committed.push({
+        state: entry?.s,
+        durable: !!entry && flushed.get(key) === entry.ino,
+      });
+    }
+    fault("before-registry");
+    if (recording) writes++;
+    fs.renameSync(tmp, p);
+    fault("after-registry");
+  };
+  io.open = async () => ({ sync: async () => {}, close: async () => {} });
+  io.unlink = async (p) => files.delete(p);
+  mocks["node:util"] = {
+    promisify: () => () => assert.fail("不允许执行外部程序"),
+  };
+  mocks["node:child_process"] = {};
+  mocks["./library"].atomic = load("library", mocks).atomic;
   const { ContentIndex } = (mocks["./content"] = load("content", mocks));
   const { bind, registered } = load("protection", mocks);
   const index = () => new ContentIndex(profile);
   const paths = (root) => index().paths({ root, db });
   const original = new Library(active, db);
   await bind(profile, original);
+  recording = true;
 
   write(paths(active).dir, null);
   write(paths(active).cache, "old");
@@ -200,6 +235,13 @@ async function setup(state) {
   return {
     files,
     committed,
+    hooks,
+    target,
+    conflict,
+    writes: () => writes,
+    direct: () => bind(profile, new Library(active, db)),
+    temporary: () => [...files.keys()].filter((p) => p.startsWith(reg + ".")),
+    staged: () => staged,
     roots,
     paths,
     move,
@@ -382,4 +424,164 @@ test("rowid 有空洞时不同词不得交换全文行或倒排命中", () => {
     ),
   );
   assert.throws(() => verify(words, chunks, fts, (q) => [8 - match(q)[0]]));
+});
+
+// QA 反例只取消。另走允许确认的分支，独立判断是否真的写入、返回和绑定了错误对象。
+for (const mode of [
+  "copy-cancel",
+  "copy-accept",
+  "volume",
+  "birth",
+  "unknown",
+  "bound",
+  "bound-identity",
+  "pre-target",
+  "pre-other",
+  "confirm-target",
+  "confirm-other",
+  "staged-target",
+  "staged-other",
+  "staged-stop",
+  "staged-old",
+  "staged-same-bytes",
+]) {
+  test("定位预检 " + mode, async () => {
+    const t = await setup("paused");
+    const swap = () => {
+      t.target.ino++;
+    };
+    if (mode.startsWith("copy")) swap();
+    if (mode === "volume") t.target.dev++;
+    if (mode === "birth") t.target.birthtimeNs++;
+    if (mode === "unknown") t.target.ino = 0;
+    if (mode === "bound") t.conflict();
+    if (mode === "bound-identity") t.conflict("/other", "3:9:42");
+    if (mode === "pre-target") t.hooks.beforeOffer = swap;
+    if (mode === "pre-other") t.hooks.beforeOffer = () => t.conflict();
+    if (mode === "staged-target") t.hooks.staged = swap;
+    if (mode === "staged-other") t.hooks.staged = () => t.conflict();
+    if (mode === "staged-stop")
+      t.hooks.staged = () => t.files.delete(t.paths("/A").stop);
+    if (mode === "staged-same-bytes")
+      t.hooks.staged = () => t.files.get(reg).ino++;
+    if (mode === "staged-old") t.hooks.staged = () => t.roots.add("/A");
+    let calls = 0,
+      returned = false,
+      reason;
+    try {
+      returned = !!(await t.relocate(async () => {
+        calls++;
+        if (mode === "confirm-target") swap();
+        if (mode === "confirm-other") t.conflict();
+        return mode !== "copy-cancel";
+      }));
+    } catch (e) {
+      reason = e.message;
+    }
+    const { roots } = JSON.parse(t.raw()).data;
+    const observation = {
+      mode,
+      calls,
+      staged: t.staged(),
+      writes: t.writes(),
+      returned,
+      root: roots.one.root,
+      other: !!roots.two,
+      marker: t.read(t.paths("/B").stop),
+      reason,
+    };
+    console.log(JSON.stringify(observation));
+    assert.deepEqual(t.temporary(), []);
+    assert.equal(calls, /^(confirm|staged)-/.test(mode) ? 1 : 0);
+    assert(reason && !returned);
+    assert.equal(t.writes(), 0);
+    assert.equal(roots.one.root, "/A");
+    if (mode.endsWith("-other") || mode.startsWith("bound")) assert(roots.two);
+    if (mode.startsWith("staged-")) assert.equal(t.staged(), 1);
+    assert(!t.files.has(t.paths("/B").stop));
+  });
+}
+
+for (const mode of [
+  "path",
+  "identity",
+  "confirm-other",
+  "staged-other",
+  "staged-target",
+  "cancel",
+  "valid",
+]) {
+  test("首次确认 " + mode, async () => {
+    const t = await setup(null);
+    // 已绑定 A 被移走，新库占用旧路径；或原目录被换成了另一份清单。
+    t.db.id = "new";
+    if (mode !== "identity") t.target.ino = 19;
+    if (mode === "path") t.move("/A");
+    if (mode === "staged-other") t.hooks.staged = () => t.conflict();
+    if (mode === "staged-target") t.hooks.staged = () => t.target.ino++;
+    let calls = 0,
+      returned = false,
+      reason;
+    try {
+      returned = !!(await t.relocate(async () => {
+        calls++;
+        if (mode === "confirm-other") t.conflict();
+        return mode !== "cancel";
+      }));
+    } catch (e) {
+      reason = e.message;
+    }
+    const { roots } = JSON.parse(t.raw()).data;
+    console.log(
+      JSON.stringify({
+        first: mode,
+        calls,
+        staged: t.staged(),
+        writes: t.writes(),
+        returned,
+        newRoot: roots.new?.root,
+        other: !!roots.two,
+        reason,
+      }),
+    );
+    assert.equal(calls, ["path", "identity"].includes(mode) ? 0 : 1);
+    assert.deepEqual(t.temporary(), []);
+    assert.equal(returned, mode === "valid");
+    assert.equal(!!roots.new, mode === "valid");
+    assert.equal(t.writes(), mode === "valid" ? 1 : 0);
+    if (mode !== "valid") assert(reason);
+    if (mode.endsWith("other")) assert(roots.two);
+    if (mode.startsWith("staged-")) assert.equal(t.staged(), 1);
+  });
+}
+
+test("同进程两个首次登记不能同时提交", async () => {
+  const t = await setup(null);
+  t.db.id = "new";
+  t.target.ino = 19;
+  const result = await Promise.allSettled([t.direct(), t.direct()]);
+  console.log(
+    JSON.stringify({
+      concurrent: result.map((x) => x.status),
+      writes: t.writes(),
+    }),
+  );
+  assert.equal(t.writes(), 1);
+  assert.deepEqual(result.map((x) => x.status).sort(), [
+    "fulfilled",
+    "rejected",
+  ]);
+  assert.deepEqual(t.temporary(), []);
+});
+test("直接初绑保留临时刷盘期间出现的其他登记", async () => {
+  const t = await setup(null);
+  t.db.id = "new";
+  t.target.ino = 19;
+  t.hooks.staged = () => t.conflict();
+  await assert.rejects(t.direct(), /登记/);
+  assert.equal(t.staged(), 1);
+  assert.equal(t.writes(), 0);
+  const { roots } = JSON.parse(t.raw()).data;
+  assert(roots.two && !roots.new);
+  assert.deepEqual(t.temporary(), []);
 });
