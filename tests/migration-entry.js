@@ -183,18 +183,20 @@ function observe({ app, dialog }, cfg) {
           } else if (op === "publish")
             emit("before_publish", {
               ...event,
-              floors: header.split(" ").slice(-4).map(Number),
+              floors: header.split("\t")[0].split(" ").slice(-4).map(Number),
             });
           else if (op === "release")
             emit("before_release", {
               ...event,
-              relative: header.split(" ").slice(3).join(" "),
+              relative: header.split("\t")[0].split(" ").slice(3).join(" "),
             });
           else if (op === "activate") emit("before_activation", event);
           return write(...a);
         };
         child.stdout.on("data", (data) => {
-          const value = String(data).trim();
+          const value = String(data)
+            .trim()
+            .replace(/^[a-f0-9-]{36}:\d+ /, "");
           if (value === "published") {
             state.published = true;
             emit("after_publish", event);

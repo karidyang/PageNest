@@ -81,7 +81,10 @@ module.exports = function install({ app, dialog }, c) {
       pending += String(buf);
       while (pending.includes("\n")) {
         const i = pending.indexOf("\n"),
-          value = pending.slice(0, i).trim();
+          value = pending
+            .slice(0, i)
+            .trim()
+            .replace(/^[a-f0-9-]{36}:\d+ /, "");
         pending = pending.slice(i + 1);
         emit("reply", { ...command, value, live: live() });
         if (value === "saved" && command?.file.endsWith(".intent")) {

@@ -102,7 +102,10 @@ module.exports = function observe({ app }, c) {
     child.stdin.write = (b, ...args) => {
       const n = b.indexOf(10),
         [op, name] = b.subarray(0, n).toString().split(" ");
-      command = { op };
+      const tag = b.subarray(0, n).toString().split("\t").at(-1);
+      const serial = Number(tag.split(":")[1]);
+      command = { op, serial };
+      emit("command", { op, serial });
       if (op === "save" && name.endsWith(".intent")) command.intent = true;
       if (op === "mkdir" || op === "clone" || op === "copy") {
         const body = JSON.parse(b.subarray(n + 1));
@@ -132,8 +135,20 @@ module.exports = function observe({ app }, c) {
       pending += String(b);
       while (pending.includes("\n")) {
         const n = pending.indexOf("\n"),
-          v = pending.slice(0, n).trim();
+          v = pending
+            .slice(0, n)
+            .trim()
+            .replace(/^[a-f0-9-]{36}:\d+ /, "");
         pending = pending.slice(n + 1);
+        if (v.startsWith("progress ")) {
+          emit("copied", { serial: command.serial, bytes: Number(v.slice(9)) });
+          continue;
+        }
+        emit("reply", {
+          op: command?.op || "hold",
+          serial: command?.serial || 0,
+          result: v,
+        });
         if (command?.track) sample("post_" + command.op, v === "done");
         if (command?.intent && v === "saved") {
           intent = true;

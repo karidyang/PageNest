@@ -145,7 +145,13 @@ async function run(src, mode) {
                 }
                 return send(b, ...a);
               };
-              h.stdout.on("data", (b) => emit({ reply: String(b).trim() }));
+              h.stdout.on("data", (b) =>
+                emit({
+                  reply: String(b)
+                    .trim()
+                    .replace(/^[a-f0-9-]{36}:\d+ /, ""),
+                }),
+              );
               h.on("exit", (code, signal) => emit({ code, signal }));
             }
             return h;

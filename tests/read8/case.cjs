@@ -7,7 +7,7 @@ const probe = require("./probe.cjs"),
 const root = process.cwd(),
   D = resolve(__dirname, "../../.."),
   code = resolve(D, ".."),
-  final = join(D, "phase1-r8-final");
+  final = join(D, "phase1-r9-final");
 const appdir = join(final, "signed/拾页.app/Contents"),
   pkg = join(appdir, "Resources/app"),
   exe = join(appdir, "MacOS/拾页");
@@ -34,11 +34,12 @@ const event = (type, fields = {}) =>
   );
 let app, child;
 async function exercise() {
-  assert(/^\/private\/tmp\/shiye-read8-[A-Za-z_0-9-]+$/.test(root));
+  assert(/^\/private\/tmp\/shiye-read9-[A-Za-z_0-9-]+$/.test(root));
   assert.equal(root, fs.realpathSync(root));
   assert.equal(root, process.env.HOME);
   assert.equal(root, process.env.CFFIXED_USER_HOME);
   assert.equal(root + "/tmp", process.env.TMPDIR);
+  assert.equal(root + "/tmp", process.env.MAC_CHROMIUM_TMPDIR);
   assert.deepEqual(read(join(root, "binding.json")).args, [
     surface,
     mode,
@@ -175,6 +176,18 @@ async function exercise() {
     event("app", { appPid: child.pid });
     const w = await app.firstWindow();
     await w.waitForSelector('[data-a="createLib"]', { timeout: 20000 });
+    assert.deepEqual(
+      (
+        await app.evaluate(({ app }) => [
+          app.getPath("home"),
+          app.getPath("temp"),
+          app.getPath("userData"),
+          app.getPath("exe"),
+          app.getAppPath(),
+        ])
+      ).map((x) => fs.realpathSync(x)),
+      [root, root + "/tmp", profile, exe, pkg],
+    );
     await app.evaluate(probe, c);
     const result = await w.evaluate(() => window.desktop.request("recover"));
     error = result.error;
@@ -301,11 +314,12 @@ async function exercise() {
         (
           await app.evaluate(({ app }) => [
             app.getPath("userData"),
+            app.getPath("temp"),
             app.getPath("home"),
             app.getPath("exe"),
           ])
         ).map((x) => fs.realpathSync(x)),
-        [profile, root, exe],
+        [profile, root + "/tmp", root, exe],
       );
       const status = await w.evaluate(() => window.desktop.request("start"));
       assert(!status.error && !status.data?.root);
