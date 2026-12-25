@@ -1891,7 +1891,7 @@ function closeDialog() {
     );
   for (const f of draft)
     if (f.url?.startsWith("blob:")) URL.revokeObjectURL(f.url);
-  desktop.dirty(false);
+  desktop.dirty(false, accessToken);
   $("body").parentNode && ($("body").parentNode.inert = false);
   $("toast").inert = false;
   $("side").inert = false;
@@ -2034,7 +2034,7 @@ function capture(
   $("tags").value = r?.tags || "";
   $("summary").value = r?.summary || "";
   $("src").value = r?.src || "";
-  desktop.dirty(true);
+  desktop.dirty(true, accessToken);
   $("text").oninput = () => {
     syncKind();
     renameUI();
@@ -2235,6 +2235,7 @@ function search() {
 }
 
 async function act(a) {
+  if (switching) return;
   const [cmd, x] = a.split(":"),
     r = get(x),
     rest = a.slice(cmd.length + 1);
@@ -2257,7 +2258,7 @@ async function act(a) {
       const session = accessToken,
         started = indexGeneration;
       if ($("indexState")) $("indexState").textContent = "正在准备索引…";
-      const reply = await desktop.request(cmd);
+      const reply = await desktop.request(cmd, undefined, session);
       // 即使预置报错也可能已发布保护。必须先撤回旧视图，再把错误交给提示层。
       const generation =
         reply.disabled?.generation ?? reply.indexGeneration ?? started;

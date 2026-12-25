@@ -15,7 +15,17 @@ const labels = {
   direct: "直连",
   manual: "手动配置",
 };
-const modelCall = async (cmd, arg) => unwrap(await desktop.models(cmd, arg));
+const modelCall = async (cmd, arg) => {
+  const session = accessToken;
+  if (switching) {
+    if (cmd === "cancel") return;
+    throw Error("正在切换资料库");
+  }
+  const reply = await desktop.models(cmd, arg, session);
+  if (cmd === "cancel") return;
+  if (session !== accessToken) throw Error("资料库会话已变化");
+  return unwrap(reply);
+};
 function providerLabel() {
   const { mode } = modelSettings;
   if (mode === "off") return labels.off;

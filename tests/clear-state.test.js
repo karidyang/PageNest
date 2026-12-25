@@ -596,7 +596,7 @@ test("双拒后主进程拒绝预览与按次勾选，重试并显式重建才�
   lib.db.items = [{ files: [{ key: "k", name: "doc.txt" }] }];
   const preview = () =>
     context.dispatch("preview", { key: "k", token: "t", rev: 1 });
-  const send = () => suggest(event, "suggest", { includeText: true });
+  const send = () => suggest(event, "suggest", { includeText: true }, "t");
   i.sync(lib);
   assert.equal(await preview(), "old");
   assert.equal((await send()).data, 1);
@@ -683,9 +683,10 @@ function channel(t, answer = async () => true) {
     row,
     raw: (name, cmd, arg, session) => handlers[name](event, cmd, arg, session),
     signal: (name, ...args) => listeners[name](event, ...args),
-    call: (cmd, arg) => handlers.library(event, cmd, arg),
-    model: (cmd, arg) => handlers.models(event, cmd, arg),
-    suggest: () => handlers.models(event, "suggest", { includeText: true }),
+    call: (cmd, arg) => handlers.library(event, cmd, arg, ctx.accessToken),
+    model: (cmd, arg) => handlers.models(event, cmd, arg, ctx.accessToken),
+    suggest: () =>
+      handlers.models(event, "suggest", { includeText: true }, ctx.accessToken),
   };
 }
 async function access(t, c) {
@@ -1437,6 +1438,7 @@ async function delayedView() {
     replies = [],
     timers = [];
   let listener,
+    lost,
     desktop,
     hold = false,
     cancels = 0;
@@ -1454,14 +1456,15 @@ async function delayedView() {
         on(name, fn) {
           if (name === "indexDisabled") listener = fn;
         },
-        async invoke(name, cmd, arg) {
+        async invoke(name, cmd, arg, session) {
           if (name === "models") {
             assert.equal(cmd, "cancel");
             cancels++;
-            return c.model(cmd, arg);
+            return c.raw(name, cmd, arg, session);
           }
           assert.equal(name, "library");
-          const reply = await c.call(cmd, arg);
+          const reply = await c.raw(name, cmd, arg, session);
+          if (lost === cmd) throw Error("IPC closed");
           if (!hold || (typeof hold === "string" && hold !== cmd)) return reply;
           return new Promise((resolve) => replies.push(() => resolve(reply)));
         },
@@ -1565,6 +1568,7 @@ async function delayedView() {
     snapshot,
     timers,
     nodes,
+    lose: (cmd) => (lost = cmd),
     hold: (v) => (hold = v),
     release: async () => {
       await new Promise((resolve) => setImmediate(resolve));
@@ -1817,7 +1821,7 @@ async function transition(fail = false, id = "B", root = "/B") {
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(ctx.lib, next);
   assert.equal(ctx.busy, false);
-  assert.notEqual(ctx.accessToken, token);
+  assert(ctx.accessToken !== token);
   assert.equal(v.t.files.get(p.stop), "paused");
   return { ...v, p, token, done };
 }
@@ -1914,3 +1918,182 @@ for (const name of ["one.png", "one.pdf", "one.txt"])
     assert.doesNotMatch(el.innerHTML, /缺失|重新定位|old/);
     assert.match(el.innerHTML, /停用|暂停/);
   });
+
+test("初始无库只允许引导命令，绑定后缺参不能重新启动或查询", async () => {
+  const v = await delayedView(),
+    { ctx, raw } = v.c;
+  ctx.lib = null;
+  await v.t.i.close();
+  ctx.models.view = () => ({ mode: "off" });
+  assert.equal((await raw("models", "view")).data.mode, "off");
+  for (const cmd of [
+    "clearIndex",
+    "rebuildIndex",
+    "contentQuery",
+    "cancelPending",
+  ])
+    assert.match((await raw("library", cmd)).error, /会话/);
+  ctx.protectedMigration = () => assert.fail();
+  ctx.protection.registered = async () => ({
+    ...v.t.lib,
+    bound: true,
+    warnings: [],
+  });
+  const result = await raw("library", "start");
+  assert(result.data.accessToken);
+  assert((await raw("library", "start")).error);
+  assert((await raw("library", "contentQuery", "old")).error);
+  assert.equal(
+    (await raw("library", "contentQuery", "old", result.data.accessToken)).data
+      .hits.length,
+    1,
+  );
+});
+for (const outcome of ["cancel", "fail"])
+  test("选择未完成时冻结，" + outcome + " 后原会话仍有效", async () => {
+    const v = await delayedView(),
+      { ctx } = v.c,
+      gate = Promise.withResolvers();
+    const token = ctx.accessToken;
+    ctx.select = async () => "/B";
+    ctx.confirm = () => gate.promise;
+    ctx.fs = { realpath: async (x) => x };
+    ctx.protectedMigration = () => assert.fail();
+    ctx.protection.registered = async () => {
+      throw Error("EIO");
+    };
+    let cancels = 0;
+    ctx.models.cancel = () => cancels++;
+    const before = v.t.i.generation;
+    const pending = v.ui.act("open");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert(ctx.busy);
+    assert.match((await v.c.call("contentQuery", "old")).error, /会话/);
+    assert.match((await v.c.model("cancel")).error, /会话/);
+    await v.ui.act("rebuildIndex");
+    gate.resolve(outcome === "fail");
+    if (outcome === "fail") await assert.rejects(pending, /EIO/);
+    else await pending;
+    assert(ctx.accessToken === token);
+    assert.equal(cancels, 0);
+    assert.equal(v.t.i.generation, before);
+    assert.equal((await v.c.call("contentQuery", "old")).data.hits.length, 1);
+    await v.ui.act("rebuildIndex");
+    assert(v.t.i.generation > before);
+  });
+for (const error of [true, false])
+  test(
+    "切走后旧预览" + (error ? "错误" : "成功") + "不得覆盖新内容",
+    async () => {
+      const v = await delayedView();
+      if (error) v.t.files.set(v.t.p.stop, "paused");
+      const el = (v.nodes["file-k"] = {
+        isConnected: true,
+        closest: () => ({ open: true }),
+        querySelector: () => null,
+      });
+      v.hold("preview");
+      v.ui.loadAttachments(v.t.lib.db.items[0]);
+      await new Promise((resolve) => setImmediate(resolve));
+      await v.open("/B", "B");
+      el.innerHTML = "B";
+      await v.release();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(el.innerHTML, "B");
+    },
+  );
+test("切回原根也拒绝首个会话的取消和重建", async () => {
+  const v = await transition();
+  await v.release();
+  await v.done;
+  await v.open("/A", "A");
+  const ctx = v.c.ctx;
+  v.t.i.prepareClear(ctx.lib);
+  const previous = v.t.files.get(v.t.p.question);
+  for (const cmd of ["cancelPending", "rebuildIndex", "clearIndex"]) {
+    assert.match(
+      (await v.c.raw("library", cmd, undefined, v.token)).error,
+      /会话/,
+    );
+    assert.equal(v.t.files.get(v.t.p.question), previous);
+  }
+  await v.ui.act("cancelPending");
+  assert(!v.t.files.has(v.t.p.question));
+});
+test("仅通知到达仍撤回当前授权，不借失败应答恢复旧详情", async () => {
+  const v = await delayedView();
+  v.show("detail");
+  v.lose("pauseIndex");
+  v.t.hooks.published = () => {
+    throw Error("EIO");
+  };
+  await assert.rejects(v.ui.act("pauseIndex"), /IPC closed/);
+  assert.equal(v.events.length, 1);
+  v.events[0]();
+  assert(!v.ui.analysisJob && !v.ui.modal && v.t.files.has(v.t.p.question));
+});
+test("切换应答丢失时旧操作保持冻结，重载只按新库停建凭据处理", async () => {
+  const v = await delayedView(),
+    { ctx } = v.c;
+  const next = {
+    ...v.t.lib,
+    bound: true,
+    root: "/B",
+    db: { ...v.t.lib.db, id: "B" },
+    warnings: [],
+  };
+  const p = v.t.i.paths(next);
+  v.t.files.set(p.dir, null);
+  v.t.files.set(p.stop, "paused");
+  ctx.protection.registered = async () => next;
+  ctx.select = async () => next.root;
+  ctx.protectedMigration = () => assert.fail();
+  ctx.fs = { realpath: async (p) => p };
+  v.lose("open");
+  await assert.rejects(v.ui.act("open"), /重新打开/);
+  assert.equal(ctx.lib, next);
+  const before = v.t.i.generation;
+  await v.ui.act("rebuildIndex");
+  assert.equal(v.t.i.generation, before);
+  const fresh = v.t.again();
+  await fresh.resume(next);
+  fresh.sync(next);
+  assert(!fresh.worker && fresh.blocked(next));
+  assert.equal(v.t.files.get(p.stop), "paused");
+});
+test("旧折叠卡迟到展开不得借用新会话预览同键", async () => {
+  const v = await delayedView();
+  let toggle,
+    reads = 0;
+  v.c.ctx.guard.bytes = () => {
+    reads++;
+    return Buffer.from("other");
+  };
+  v.nodes["file-k"] = {
+    isConnected: true,
+    closest: () => ({ open: false, addEventListener: (_, f) => (toggle = f) }),
+    querySelector: () => null,
+  };
+  v.ui.loadAttachments(v.t.lib.db.items[0]);
+  await v.open("/B", "B");
+  await toggle();
+  assert.equal(reads, 0);
+});
+test("有权的当前预览和真正缺件仍保留原有提示", async () => {
+  const v = await delayedView(),
+    f = v.t.lib.db.items[0].files[0];
+  const el = (v.nodes["file-k"] = {
+    isConnected: true,
+    closest: () => ({ open: true }),
+    querySelector: () => null,
+  });
+  v.ui.loadAttachments({ files: [f] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(el.innerHTML, "old");
+  v.c.ctx.guard.bytes = () => {
+    throw Error("找不到文件");
+  };
+  v.ui.loadAttachments({ files: [f] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(el.innerHTML, /重新定位/);
+});

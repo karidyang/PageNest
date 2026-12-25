@@ -108,7 +108,6 @@ async function confirm(message, detail) {
 }
 async function activate(next) {
   if (!next.bound) await protection.bind(config, next);
-  accessToken = randomUUID();
   models.cancel();
   tickets.clear();
   await content.close();
@@ -118,19 +117,30 @@ async function activate(next) {
   } catch (error) {
     next.warnings.push(error.message);
   }
+  // 切换期间拒绝两边的普通请求，完成后一次交接库和会话。取消或预检失败仍保留原绑定。
+  accessToken = randomUUID();
+  dirty = false;
   lib = next;
 }
 async function state() {
+  // 登记和激活已经完成，附加展示信息失败不能让旧界面继续代表新库。
+  let available = null,
+    snapshotTime = null;
+  try {
+    available = await free(lib.root);
+    if (lib.db.migration?.rule === 3)
+      snapshotTime = (await protection.load(config)).roots[lib.db.id]?.retired
+        ?.time;
+  } catch {
+    lib.warnings.push("无法取得剩余空间或快照时间，请核对磁盘连接。");
+  }
   return {
     accessToken,
     indexGeneration: content.generation,
     db: lib.db,
     root: lib.root,
-    snapshotTime:
-      lib.db.migration?.rule === 3
-        ? (await protection.load(config)).roots[lib.db.id]?.retired?.time
-        : null,
-    free: await free(lib.root),
+    snapshotTime,
+    free: available,
     warnings: lib.warnings.splice(0),
   };
 }
@@ -142,6 +152,7 @@ const findFile = (k) => {
 function activeFile(key, token, rev) {
   ensure(
     lib &&
+      !switchingLibrary &&
       accessToken === token &&
       lib.db.rev === rev &&
       guard.manifest(lib.root, hash(lib.db)),
@@ -279,10 +290,14 @@ async function dispatch(cmd, a) {
       return;
     case "describe": {
       if (!a) return null;
+      const session = accessToken,
+        current = lib;
       const real = await fs.realpath(a);
       if (real.startsWith((await fs.realpath(app.getPath("temp"))) + sep))
         return null;
-      const info = await lib.describe(a);
+      ensure(currentSession(session), sessionError);
+      const info = await current.describe(a);
+      ensure(currentSession(session), sessionError);
       if (info.owner) return info;
       const ticket = randomUUID();
       tickets.set(ticket, info);
@@ -529,28 +544,48 @@ async function dispatch(cmd, a) {
       return lib.db;
   }
 }
-ipcMain.handle("models", async (e, cmd, a = {}) => {
+let switchingLibrary = false;
+const sessionError = "资料库会话已变化或正在切换，请核对当前库后重试";
+function currentSession(session) {
+  return (
+    !switchingLibrary &&
+    !!lib &&
+    typeof session === "string" &&
+    !!session &&
+    session === accessToken
+  );
+}
+ipcMain.handle("models", async (e, cmd, a = {}, session) => {
   if (
     !win ||
     e.sender !== win.webContents ||
     e.senderFrame !== win.webContents.mainFrame
   )
     return { error: "窗口无效" };
+  if (
+    !currentSession(session) &&
+    !(cmd === "view" && !lib && !switchingLibrary && session === undefined)
+  )
+    return { error: sessionError };
   try {
     switch (cmd) {
       case "view":
         return { data: models.view() };
       case "detect":
         return { data: await detect() };
-      case "pick":
-        selectedCLI = await select("选择信任的模型可执行文件", false);
+      case "pick": {
+        const file = await select("选择信任的模型可执行文件", false);
+        if (!currentSession(session)) return { error: sessionError };
+        selectedCLI = file;
         return { data: selectedCLI };
+      }
       case "save": {
         const { mode, config, key } = a;
         if (mode !== "off") {
           const c = validate(mode, config);
           if (mode === "cli") {
             const detected = await detect();
+            if (!currentSession(session)) return { error: sessionError };
             if (
               ![
                 selectedCLI,
@@ -588,6 +623,7 @@ ipcMain.handle("models", async (e, cmd, a = {}) => {
           )
             return { error: "已取消启用" };
         }
+        if (!currentSession(session)) return { error: sessionError };
         return { data: await models.save(mode, config, key) };
       }
       case "clear":
@@ -609,6 +645,7 @@ ipcMain.handle("models", async (e, cmd, a = {}) => {
         );
         if (attachmentUse && generation !== content.generation)
           return { error: "附件授权已失效" };
+        if (!currentSession(session)) return { error: sessionError };
         if (cmd === "suggest" && (lib !== current || lib.db !== db))
           return { error: "资料已变化，请重新分析" };
         return { data };
@@ -634,8 +671,19 @@ ipcMain.on("cancelMigration", (event, token) => {
   )
     cancelMigration();
 });
-ipcMain.on("cancel", () => (cancelled = true));
-ipcMain.on("dirty", (_, v) => (dirty = v));
+function currentSender(e, session) {
+  return (
+    e.sender === win.webContents &&
+    e.senderFrame === e.sender.mainFrame &&
+    currentSession(session)
+  );
+}
+ipcMain.on("cancel", (e, session) => {
+  if (currentSender(e, session)) cancelled = true;
+});
+ipcMain.on("dirty", (e, v, session) => {
+  if (currentSender(e, session)) dirty = v;
+});
 // 只有本进程明确确认过的分区才进补交表。切库、普通 close 和弹窗中断都不产生清理授权。
 const handoffs = new Map();
 async function clearBinding(current, expected) {
@@ -775,17 +823,35 @@ function closeWithIntent(e) {
       else win.close();
     });
 }
-ipcMain.handle("library", async (e, cmd, arg) => {
+ipcMain.handle("library", async (e, cmd, arg, session) => {
   ensure(
     e.sender === win.webContents && e.senderFrame === win.webContents.mainFrame,
     "窗口无效",
   );
-  if (cmd === "contentQuery") return { data: await content.query(arg) };
+  const transition = ["start", "create", "open", "recover"].includes(cmd);
+  // 旧窗口仍可发出命令，必须在读索引、取消任务和 finally 的同步之前拒绝。
+  if (
+    !currentSession(session) &&
+    !(
+      !lib &&
+      !switchingLibrary &&
+      session === undefined &&
+      (transition || cmd === "choose")
+    )
+  )
+    return { error: sessionError };
+  if (cmd === "contentQuery") {
+    const data = await content.query(arg);
+    return currentSession(session) ? { data } : { error: sessionError };
+  }
   if (cmd === "indexStatus") {
     const rec = (await protection.load(config)).roots[lib.db.id]?.retired;
+    if (!currentSession(session)) return { error: sessionError };
+    const status = await content.query("");
+    if (!currentSession(session)) return { error: sessionError };
     return {
       data: {
-        ...(await content.query("")),
+        ...status,
         snapshot: rec?.snapshot,
         snapshotBytes: rec?.bytes,
         snapshotUsage: rec?.usage,
@@ -799,6 +865,7 @@ ipcMain.handle("library", async (e, cmd, arg) => {
     busy = true;
     cancelled = false;
   }
+  if (transition) switchingLibrary = true;
   const reply = {};
   try {
     if (["clearIndex", "pauseIndex", "cancelPending"].includes(cmd)) {
@@ -814,6 +881,7 @@ ipcMain.handle("library", async (e, cmd, arg) => {
     // 写入尚未落盘时就撤销旧任务的提交权，失败后也按当前清单重新建立会话。
     if (
       !readOnly &&
+      !transition &&
       ![
         "backup",
         "choose",
@@ -837,10 +905,12 @@ ipcMain.handle("library", async (e, cmd, arg) => {
     return { ...reply, error: message(error) };
   } finally {
     if (!readOnly) {
+      if (transition) switchingLibrary = false;
       busy = false;
       // 索引是派生数据，失败不能改变已提交的资料操作结果。
       try {
-        content.sync(lib, cmd === "relink" ? "refresh" : undefined);
+        if (!transition || (lib && session !== accessToken))
+          content.sync(lib, cmd === "relink" ? "refresh" : undefined);
       } catch {
         content.close();
       }

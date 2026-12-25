@@ -24,7 +24,30 @@ const unwrap = (r) => {
   if (r.error) throw Error(r.error);
   return r.data;
 };
-const call = async (cmd, arg) => unwrap(await desktop.request(cmd, arg));
+let switching = false;
+const call = async (cmd, arg) => {
+  const session = accessToken;
+  if (switching) {
+    if (cmd === "release") return;
+    throw Error("正在切换资料库");
+  }
+  const result = await desktop.request(cmd, arg, session);
+  if (session !== accessToken) throw Error("资料库会话已变化");
+  return unwrap(result);
+};
+async function switchLibrary(cmd, arg) {
+  if (switching) return;
+  switching = true;
+  let reply;
+  try {
+    reply = await desktop.request(cmd, arg, accessToken);
+  } catch {
+    // 无法判明主进程是否已经激活新库时，不能让旧界面继续提交操作。
+    throw Error("资料库切换结果未收到，请退出后重新打开核对");
+  }
+  switching = false;
+  ready(unwrap(reply));
+}
 let migrationToken;
 desktop.migration((token, state) => {
   if (state === "running") {
@@ -78,11 +101,18 @@ function ready(s) {
     setupDialog();
     return;
   }
+  // 旧对话框的关闭回调不能把释放票据或取消模型投给刚激活的库。
+  switching = true;
   closeDialog();
-  accessToken = s.accessToken || accessToken;
+  accessToken = s.accessToken;
+  switching = false;
   indexGeneration = s.indexGeneration;
   sync(s.db);
-  device.lib = { path: s.root, free: gb(s.free), snapshotTime: s.snapshotTime };
+  device.lib = {
+    path: s.root,
+    free: s.free == null ? null : gb(s.free),
+    snapshotTime: s.snapshotTime,
+  };
   let last = {};
   try {
     last = JSON.parse(localStorage.getItem(settings.id) || "{}") || {};
@@ -307,10 +337,10 @@ async function extra(cmd, x) {
     case "start":
     case "open":
     case "recover":
-      ready(await call(cmd));
+      await switchLibrary(cmd);
       break;
     case "createLib":
-      ready(await call("create", !!pick));
+      await switchLibrary("create", !!pick);
       break;
     case "togglePrefill":
       await change("prefill");
@@ -458,21 +488,23 @@ function disableIndex(stamp) {
 }
 desktop.indexDisabled(disableIndex);
 function loadAttachments(r) {
-  const generation = previewGeneration;
+  // 延迟展开属于建卡时的会话，不能在 toggle 到达时借用新库对同名键的权限。
+  const generation = previewGeneration,
+    token = accessToken,
+    rev = settings.rev;
   for (const f of r.files) {
     const el = $("file-" + f.key);
     const load = async () => {
+      const stale = () =>
+        switching ||
+        generation !== previewGeneration ||
+        !el.isConnected ||
+        token !== accessToken ||
+        rev !== settings.rev;
+      if (stale()) return;
       try {
-        const token = accessToken,
-          rev = settings.rev;
         const t = await call("preview", { key: f.key, token, rev });
-        if (
-          generation !== previewGeneration ||
-          !el.isConnected ||
-          token !== accessToken ||
-          rev !== settings.rev
-        )
-          return;
+        if (stale()) return;
         el.innerHTML = isText(f.name)
           ? textView(f.name, t)
           : isImg(f.name)
@@ -483,6 +515,12 @@ function loadAttachments(r) {
         if (img)
           img.onerror = () => (el.textContent = "图片无法预览，请用系统打开");
       } catch (e) {
+        if (stale()) return;
+        // 命中停建保护只说明预览被拒，不能据此诱导用户重新关联原件。
+        if (e.message === "索引已停用，不能读取附件预览") {
+          el.innerHTML = '<p class="small">' + esc(e.message) + "</p>";
+          return;
+        }
         el.innerHTML =
           '<p class="liberr">附件缺失或不可用 · ' +
           esc(e.message) +
@@ -496,19 +534,22 @@ function loadAttachments(r) {
   }
 }
 async function addFiles(fs) {
-  const box = $("files"),
+  const session = accessToken,
+    box = $("files"),
     arr = Array.from(fs),
     errors = [];
   loading++;
   try {
     for (const file of arr) {
       try {
-        const f = unwrap(await desktop.inspect(file)) || {
+        if (switching || session !== accessToken) return;
+        const f = unwrap(await desktop.inspect(file, session)) || {
           name: file.name || "剪贴板.png",
           size: file.size,
           clip: true,
           bytes: new Uint8Array(await file.arrayBuffer()),
         };
+        if (session !== accessToken) return;
         if (box !== $("files")) {
           if (f.ticket) call("release", [f.ticket]);
           return;
@@ -728,7 +769,8 @@ async function save() {
   $("overlay").inert = true;
   $("guard").innerHTML =
     '<div class="cover"><section class="dialog"><h2>正在保存</h2><p id="progress">核对资料和可用空间…</p><button class="outline" id="stop">取消未提交的操作</button></section></div>';
-  $("stop").onclick = () => desktop.cancel();
+  const session = accessToken;
+  $("stop").onclick = () => desktop.cancel(session);
   let response;
   try {
     response = await call("save", inputs);
@@ -1236,9 +1278,7 @@ function renderMatches(q, hits, pending = false) {
       : '<div class="empty">没有找到相关资料，请调整关键词</div>';
 }
 let limit = 60;
-modelCall("view")
-  .then((v) => {
-    modelSettings = v;
-    return call("start");
-  })
-  .then(ready);
+modelCall("view").then((v) => {
+  modelSettings = v;
+  return switchLibrary("start");
+});
