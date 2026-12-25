@@ -63,10 +63,40 @@ async function select(title, folder = true) {
   });
   return res.filePaths[0];
 }
+let migration;
+function cancelMigration() {
+  migration?.control.abort(
+    Error("已取消迁移。请保留现场，核对已发布目标后显式重开"),
+  );
+}
+// 只覆盖旧版迁移和意图补验。普通资料写入和新版恢复不能在后台被放弃。
+async function protectedMigration(run) {
+  ensure(!migration, "请等待原助手退出");
+  const control = new AbortController(),
+    token = randomUUID(),
+    owner = win.webContents;
+  const notify = (state) => {
+    if (!owner.isDestroyed()) owner.send("migration", token, state);
+  };
+  migration = { token, control, owner };
+  control.signal.addEventListener("abort", () => notify("stopping"), {
+    once: true,
+  });
+  try {
+    notify("running");
+    const result = await require("./read-session").session.run(control, run);
+    control.signal.throwIfAborted();
+    return result;
+  } finally {
+    migration = undefined;
+    notify("ended");
+  }
+}
 async function confirm(message, detail) {
   return (
     (
       await dialog.showMessageBox(win, {
+        signal: require("./read-session").session.getStore()?.signal,
         message,
         detail,
         buttons: ["取消", "确认"],
@@ -131,7 +161,12 @@ async function dispatch(cmd, a) {
     case "start": {
       let error = "";
       try {
-        const next = await protection.registered(config);
+        const next = await protection.registered(
+          config,
+          undefined,
+          undefined,
+          protectedMigration,
+        );
         if (next) {
           await activate(next);
           return await state();
@@ -159,7 +194,12 @@ async function dispatch(cmd, a) {
       if (!root) return null;
       if (lib && !(await confirm("切换资料库？", root))) return null;
       await activate(
-        await protection.registered(config, await fs.realpath(root), confirm),
+        await protection.registered(
+          config,
+          await fs.realpath(root),
+          confirm,
+          protectedMigration,
+        ),
       );
       return state();
     }
@@ -179,12 +219,14 @@ async function dispatch(cmd, a) {
           "选择预先封存的离线见证目录（含 witness.json，勿选活动原库）",
         );
         if (!origin) return null;
-        const next = await protection.upgrade(
-          await fs.realpath(source),
-          dest,
-          config,
-          confirm,
-          await fs.realpath(origin),
+        const next = await protectedMigration(async () =>
+          protection.upgrade(
+            await require("./read-session").metadata.realpath(source),
+            dest,
+            config,
+            confirm,
+            await require("./read-session").metadata.realpath(origin),
+          ),
         );
         await activate(next);
         return state();
@@ -578,6 +620,15 @@ ipcMain.handle("models", async (e, cmd, a = {}) => {
     };
   }
 });
+ipcMain.on("cancelMigration", (event, token) => {
+  if (
+    migration &&
+    event.sender === migration.owner &&
+    event.senderFrame === migration.owner.mainFrame &&
+    token === migration.token
+  )
+    cancelMigration();
+});
 ipcMain.on("cancel", () => (cancelled = true));
 ipcMain.on("dirty", (_, v) => (dirty = v));
 ipcMain.handle("library", async (e, cmd, arg) => {
@@ -720,12 +771,19 @@ else
         nodeIntegration: false,
       },
     });
-    win.webContents.on("destroyed", () => models.cancel());
-    win.webContents.on("render-process-gone", () => models.cancel());
+    win.webContents.on("destroyed", () => {
+      cancelMigration();
+      models.cancel();
+    });
+    win.webContents.on("render-process-gone", () => {
+      cancelMigration();
+      models.cancel();
+    });
     win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     win.webContents.on("will-navigate", (e) => e.preventDefault());
     win.on("close", (e) => {
       if (busy) {
+        cancelMigration();
         e.preventDefault();
         return;
       }

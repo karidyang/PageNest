@@ -1,22 +1,43 @@
-const fs = require("node:fs/promises"),
-  { execFile } = require("node:child_process");
+const { metadata, observe, session } = require("./read-session");
+const { execFile } = require("node:child_process");
 const { ensure, allFiles } = require("./library");
-const exec = require("node:util").promisify(execFile);
+const query = require("node:util").promisify(execFile);
+const exec = (tool, args, options) =>
+  observe(() =>
+    query(tool, args, { ...options, signal: session.getStore()?.signal }),
+  );
 const GiB = 1024 ** 3;
 async function plist(...args) {
   const raw = await exec("/usr/sbin/diskutil", args, { encoding: "buffer" });
-  return JSON.parse(
-    require("node:child_process").execFileSync(
-      "/usr/bin/plutil",
-      ["-convert", "json", "-o", "-", "-"],
-      { input: raw.stdout },
-    ),
-  );
+  // 同步转换会堵住事件循环，失锁和取消也就无法唤醒正在等待的会话。
+  return observe(
+    () =>
+      new Promise((resolve, reject) => {
+        const conversion = require("node:child_process").spawn(
+          "/usr/bin/plutil",
+          ["-convert", "json", "-o", "-", "-"],
+          {
+            signal: session.getStore()?.signal,
+            stdio: ["pipe", "pipe", "ignore"],
+          },
+        );
+        const chunks = [];
+        conversion.on("error", reject);
+        conversion.stdout.on("error", reject);
+        conversion.stdout.on("data", (chunk) => chunks.push(chunk));
+        conversion.stdin.on("error", reject);
+        conversion.once("close", (code) => {
+          if (code !== 0) reject(Error("卷信息无法转换"));
+          else resolve(Buffer.concat(chunks));
+        });
+        conversion.stdin.end(raw.stdout);
+      }),
+  ).then((bytes) => JSON.parse(bytes));
 }
 const unknownHfs = "无法核实 HFS+ 用户或组配额，请改用可核实配额的本地 APFS 卷";
 async function hfsQuota(path, free) {
   try {
-    const s = await fs.lstat(path, { bigint: true });
+    const s = await metadata.lstat(path, { bigint: true });
     const { stdout } = await exec(
       require("node:path").join(__dirname, "publish"),
       ["quota", path, String(s.ino)],
@@ -50,7 +71,7 @@ async function volume(path) {
     ensure(/^\/dev\/disk[0-9s]+$/.test(id), "非本地卷");
     const info = await plist("info", "-plist", id);
     const block = info.VolumeAllocationBlockSize,
-      stat = await fs.statfs(path);
+      stat = await metadata.statfs(path);
     ensure(
       info.WritableVolume && block > 0 && Number.isSafeInteger(block),
       "卷不可写",
@@ -113,7 +134,10 @@ function plan(db, block, count = 2) {
 }
 async function capacity(target, profile, db, count = 2, settled = {}) {
   const query = async () => {
-    const [t, l] = await Promise.all([fs.stat(target), fs.stat(profile)]);
+    const [t, l] = await Promise.all([
+      metadata.stat(target),
+      metadata.stat(profile),
+    ]);
     if (t.dev !== l.dev) return Promise.all([volume(target), volume(profile)]);
     // APFS 共享卷配额。HFS+ 新建文件可能继承不同目录的组，两个位置都要查。
     const v = await volume(target);
@@ -130,7 +154,7 @@ async function capacity(target, profile, db, count = 2, settled = {}) {
     seen = new Set();
   // 仅扣本次已经刷盘且仍在的元数据分配量，克隆可能分离的块仍全额保留。
   async function account(side, file, baseline = 0) {
-    const stat = await fs.lstat(file, { bigint: true }),
+    const stat = await metadata.lstat(file, { bigint: true }),
       key = [stat.dev, stat.ino].join(":");
     ensure(
       (stat.isFile() && stat.nlink === 1n) || stat.isDirectory(),

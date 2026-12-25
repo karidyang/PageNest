@@ -8,16 +8,20 @@ const session = new AsyncLocalStorage();
 const idle = 15000;
 function bounded(work, ms, controller, message) {
   const signal = controller?.signal;
-  signal?.throwIfAborted();
+  if (signal?.aborted) {
+    Promise.resolve(work).catch(() => {});
+    throw signal.reason;
+  }
   let timer, cancel;
   const stop = new Promise((_, reject) => {
     cancel = () => reject(signal.reason);
     signal?.addEventListener("abort", cancel, { once: true });
-    timer = setTimeout(() => {
-      const error = Error(message);
-      controller?.abort(error);
-      reject(error);
-    }, ms);
+    if (ms)
+      timer = setTimeout(() => {
+        const error = Error(message);
+        controller?.abort(error);
+        reject(error);
+      }, ms);
   });
   // 底层系统调用不一定可中断。即使退出比赛也必须接住迟到的异步错误。
   return Promise.race([work, stop]).finally(() => {
@@ -72,4 +76,25 @@ async function withFile(path, run) {
     }
   }
 }
-module.exports = { session, withFile, bounded };
+// 仅包住无副作用的查询。不能让写入在调用方放弃等待后继续执行。
+// 目录和卷检查允许已验证的 18 秒延迟，人的确认只响应撤权。
+async function observe(start, ms = 60000) {
+  const control = session.getStore();
+  if (!control) return start();
+  control.signal.throwIfAborted();
+  const result = await bounded(
+    start(),
+    ms,
+    control,
+    "核验持续无响应，停止操作，请保留现场",
+  );
+  control.signal.throwIfAborted();
+  return result;
+}
+const metadata = Object.fromEntries(
+  ["lstat", "stat", "realpath", "readdir", "statfs"].map((name) => [
+    name,
+    (...args) => observe(() => fs[name](...args)),
+  ]),
+);
+module.exports = { session, withFile, bounded, observe, metadata };

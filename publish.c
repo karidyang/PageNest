@@ -12,6 +12,7 @@
 #include <string.h>
 #include <limits.h>
 #include <poll.h>
+#include <time.h>
 #import <Foundation/Foundation.h>
 
 // f_bavail 只描述普通用户可用的文件系统块。另查用户和新文件继承组的配额，查询失败绝不按无限额处理。
@@ -89,7 +90,12 @@ static int checked(const char *path, const char *ino, int dir) {
      (!S_ISDIR(s.st_mode)&&(!S_ISREG(s.st_mode)||s.st_nlink!=1)))exit(70);
   return fd;
 }
-static void reply(const char *text) {puts(text); fflush(stdout);}
+// 独立管道内逐条计数，复制中的进度和终答必须属于同一请求。
+static const char *sessionId;
+static unsigned long long sequence;
+static void reply(const char *text) {
+  if(printf("%s:%llu %s\n",sessionId,sequence,text)<0||fflush(stdout))exit(107);
+}
 static int trusted(int fd) {
   struct statfs vol;
   return !fstatfs(fd,&vol)&&(!strcmp(vol.f_fstypename,"apfs")||!strcmp(vol.f_fstypename,"hfs"))&&
@@ -124,6 +130,8 @@ static NSString *objectId(int fd){
 }
 static int transfer(int from,int to){
   char buf[131072];
+  unsigned long long total=0;
+  uint64_t last=clock_gettime_nsec_np(CLOCK_MONOTONIC);
   ssize_t n;
   while((n=read(from,buf,sizeof(buf)))>0){
     for(ssize_t i=0;i<n;){
@@ -131,6 +139,15 @@ static int transfer(int from,int to){
       ssize_t sent=write(to,buf+i,n-i);
       if(sent<=0)return 0;
       i+=sent;
+      total+=sent;
+      // 只在实际写入后采样，空心跳不能掩盖复制停滞。
+      uint64_t now=clock_gettime_nsec_np(CLOCK_MONOTONIC);
+      if(now-last>=1000000000ULL){
+        char info[64];
+        snprintf(info,sizeof(info),"progress %llu",total);
+        reply(info);
+        last=now;
+      }
     }
   }
   return n==0;
@@ -174,7 +191,7 @@ static int mutate(int parent,int profile,NSString *op,size_t count){
           if(fclonefileat(source,base,name,0)){
             int err=errno;
             if(err!=EXDEV&&err!=ENOTSUP&&err!=EOPNOTSUPP)return 97;
-            close(source);close(base);printf("unsupported %d\n",err);fflush(stdout);return 0;
+            close(source);close(base);char info[64];snprintf(info,sizeof(info),"unsupported %d",err);reply(info);return 0;
           }
           fd=openat(base,name,O_RDONLY|O_NOFOLLOW_ANY);
           if(!alive()||!objectId(fd))return 98;
@@ -220,7 +237,7 @@ static int publishTree(int parent,int profile,const char *from,const char *to,
      !(current.st_flags&UF_IMMUTABLE)||!samePath(stage,object))return 103;
   if(fchflags(stage,s.st_flags&~UF_IMMUTABLE)||!roots(parent,profile)||
      fstatat(parent,from,&current,AT_SYMLINK_NOFOLLOW)||current.st_ino!=wrapper||current.st_dev!=s.st_dev||
-     renameatx_np(AT_FDCWD,object,parent,to,RENAME_EXCL|RENAME_NOFOLLOW_ANY)||
+     !alive()||renameatx_np(AT_FDCWD,object,parent,to,RENAME_EXCL|RENAME_NOFOLLOW_ANY)||
      fsync(parent)||close(library)||close(stage))return 74;
   reply("published");
   return 0;
@@ -311,12 +328,18 @@ static int locked(int parent,int profile) {
   reply("locked");
   char line[PATH_MAX+200],id[37],from[64],to[64],file[80];
   while(fgets(line,sizeof(line),stdin)){
+    sequence++;
     struct stat s;
     unsigned long long wrapper,root,t,l,tp,lp;
     size_t size;
     int pos=0;
     if(!strchr(line,'\n'))return 64;
     line[strcspn(line,"\n")]=0;
+    // 在解析命令或读取负载前拒绝跨会话和重复请求，不让过期指令获得写权。
+    char tag[64],*end=strrchr(line,'\t');
+    snprintf(tag,sizeof(tag),"%s:%llu",sessionId,sequence);
+    if(!end||strcmp(end+1,tag))return 108;
+    *end=0;
     if(!roots(parent,profile))return 86;
     char op[18];
     if(sscanf(line,"%17s %zu",op,&size)==2&&
@@ -340,7 +363,7 @@ static int locked(int parent,int profile) {
       int fd=openat(parent,path,O_RDONLY|O_NOFOLLOW_ANY);
       if(fd<0||fstat(fd,&s)||s.st_ino!=root||s.st_uid!=getuid()||(s.st_mode&077)||
         (!S_ISDIR(s.st_mode)&&(!S_ISREG(s.st_mode)||s.st_nlink!=1))||
-        fchflags(fd,s.st_flags&~UF_IMMUTABLE)||fsync(fd)||close(fd))return 83;
+        !alive()||fchflags(fd,s.st_flags&~UF_IMMUTABLE)||fsync(fd)||close(fd))return 83;
       reply("released");
     }else if(sscanf(line,"activate %36[0-9a-f-] %llu %n",id,&root,&pos)==2&&strlen(id)==36){
       int prior=-1;
@@ -348,7 +371,7 @@ static int locked(int parent,int profile) {
       snprintf(from,sizeof(from),"%s.intent",id);
       snprintf(to,sizeof(to),"%s.activated",id);
       if(fstatat(profile,from,&s,AT_SYMLINK_NOFOLLOW)||s.st_ino!=root||
-         renameatx_np(profile,from,profile,to,RENAME_EXCL)||fsync(profile))return 84;
+         !alive()||renameatx_np(profile,from,profile,to,RENAME_EXCL)||fsync(profile))return 84;
       close(prior);
       reply("activated");
     }else return 64;
@@ -357,8 +380,9 @@ static int locked(int parent,int profile) {
 }
 int main(int n,char **v) {
   if(n<4)return 64;
-  caller=getppid();parentPath=v[2];profilePath=n==6?v[4]:NULL;
-  if(!strcmp(v[1],"hold")&&n==6)
+  caller=getppid();parentPath=v[2];profilePath=n==7?v[4]:NULL;
+  sessionId=n==7?v[6]:NULL;
+  if(!strcmp(v[1],"hold")&&n==7&&strlen(sessionId)==36)
     @autoreleasepool{return locked(checked(v[2],v[3],1),checked(v[4],v[5],1));}
   if(n!=4)return 64;
   int fd=checked(v[2],v[3],0);

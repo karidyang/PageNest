@@ -1,3 +1,4 @@
+const { metadata } = require("./read-session");
 function decision(disk, stage) {
   // 回滚意图优先于先前提交，重启后只能核验已落盘的旧代。
   if (stage === "rollback") return disk === "O" ? "verifyOld" : "stop";
@@ -6,8 +7,7 @@ function decision(disk, stage) {
   return "stop";
 }
 module.exports = { decision };
-const fs = require("node:fs/promises"),
-  { join, dirname, sep } = require("node:path");
+const { join, dirname, sep } = require("node:path");
 const { createHash } = require("node:crypto");
 const {
   Library,
@@ -28,9 +28,9 @@ const digest = (v) =>
   createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const registry = (p) => join(p, "location-v2.json");
 async function rootId(root) {
-  const s = await fs.lstat(root, { bigint: true });
+  const s = await metadata.lstat(root, { bigint: true });
   ensure(
-    s.isDirectory() && (await fs.realpath(root)) === root,
+    s.isDirectory() && (await metadata.realpath(root)) === root,
     "目录身份不可信",
   );
   return [s.dev, s.ino, s.birthtimeNs].join(":");
@@ -39,7 +39,7 @@ async function load(p, proof) {
   const file = registry(p);
   if (!(await exists(file))) return { roots: {} };
   const before = await identity(file);
-  const stat = await fs.lstat(file);
+  const stat = await metadata.lstat(file);
   ensure(
     stat.isFile() &&
       stat.nlink === 1 &&
@@ -236,16 +236,16 @@ async function inspect(root, name = "backup.json", clean = true) {
     entries = [];
   if (clean)
     ensure(
-      (await fs.readdir(root)).every((x) =>
+      (await metadata.readdir(root)).every((x) =>
         [name, "files", ".DS_Store"].includes(x),
-      ) && (await fs.readdir(base)).length === files.length,
+      ) && (await metadata.readdir(base)).length === files.length,
       "目录存在未知或未决文件",
     );
   for (const f of files) {
     const dir = join(base, f.key),
       id = await rootId(dir);
     if (clean)
-      ensure((await fs.readdir(dir)).length === 1, "附件目录有额外文件");
+      ensure((await metadata.readdir(dir)).length === 1, "附件目录有额外文件");
     entries.push([f.key, id, await verified(join(dir, f.name), f)]);
   }
   ensure(
@@ -270,7 +270,7 @@ async function inspect(root, name = "backup.json", clean = true) {
     ]),
   };
 }
-async function registered(p, root, confirm) {
+async function registered(p, root, confirm, protect = (run) => run()) {
   const proofBefore = {};
   const data = await load(p, proofBefore);
   root ||= data.roots[data.id]?.root;
@@ -288,7 +288,7 @@ async function registered(p, root, confirm) {
       /^[a-f0-9-]{36}$/.test(id) &&
       (await exists(join(p, id + ".intent")))
     )
-      return require("./migration").resume(p, root, db);
+      return protect(() => require("./migration").resume(p, root, db));
     ensure(
       typeof id === "string" &&
         /^[a-f0-9-]{36}$/.test(id) &&
@@ -301,7 +301,7 @@ async function registered(p, root, confirm) {
     );
     const file = join(p, id + ".retired");
     await identity(file);
-    const stat = await fs.lstat(file);
+    const stat = await metadata.lstat(file);
     ensure(
       !(stat.mode & 0o077) && stat.uid === process.getuid(),
       "退役凭据归属异常",
@@ -347,7 +347,7 @@ async function registered(p, root, confirm) {
     if (moving) {
       ensure(
         !(await exists(old.root)) &&
-          String((await fs.stat(dirname(old.root))).dev) ===
+          String((await metadata.stat(dirname(old.root))).dev) ===
             old.identity.split(":")[0] &&
           old.checksum === digest(db),
         "旧根仍在、离线或清单有冲突，请独立恢复",
@@ -445,7 +445,7 @@ async function upgrade(source, parent, p, authorize, witness) {
   await local(source);
   await local(parent);
   await outsideLibraries(parent);
-  ensure(!(await fs.readdir(parent)).length, "请选择独立空目标");
+  ensure(!(await metadata.readdir(parent)).length, "请选择独立空目标");
   const proof = await inspect(source),
     { db } = proof;
   ensure(
@@ -462,7 +462,7 @@ async function upgrade(source, parent, p, authorize, witness) {
   );
 }
 async function exportFile(source, target, expected) {
-  const parent = await fs.realpath(dirname(target));
+  const parent = await metadata.realpath(dirname(target));
   await outsideLibraries(parent);
   const out = join(parent, require("node:path").basename(target));
   ensure(!(await exists(out)), "另存位置已存在，拒绝覆盖");

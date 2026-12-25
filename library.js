@@ -1,3 +1,4 @@
+const { metadata, observe, session } = require("./read-session");
 const execFile = require("node:util").promisify(
   require("node:child_process").execFile,
 );
@@ -10,7 +11,7 @@ const ensure = (ok, why) => {
   if (!ok) throw Error(why);
 };
 const exists = async (p) =>
-  fs.lstat(p).then(
+  metadata.lstat(p).then(
     () => true,
     (e) => {
       if (e.code === "ENOENT") return false;
@@ -32,11 +33,13 @@ const unsafe = (p) =>
   );
 async function local(p) {
   ensure(
-    !unsafe(p) && !unsafe(await fs.realpath(p)),
+    !unsafe(p) && !unsafe(await metadata.realpath(p)),
     "共享或同步位置可能传播删除，请另存到本地普通目录",
   );
   if (process.platform === "darwin") {
-    const { stdout } = await execFile("/bin/df", ["-P", p]);
+    const { stdout } = await observe(() =>
+      execFile("/bin/df", ["-P", p], { signal: session.getStore()?.signal }),
+    );
     ensure(
       stdout.split("\n")[1]?.startsWith("/dev/"),
       "无法确认本地磁盘，请另存到本地普通目录",
@@ -63,7 +66,7 @@ async function local(p) {
     );
     ensure(["Fixed", "Removable"].includes(stdout.trim()), "不支持网络驱动器");
   }
-  const { type } = await fs.statfs(p);
+  const { type } = await metadata.statfs(p);
   ensure(
     ![0x6969, 0xff534d42, 0xfe534d42, 0x517b].includes(type >>> 0),
     "不支持网络共享目录",
@@ -112,7 +115,7 @@ async function stream(src, dest, progress = () => {}) {
   }
 }
 async function identity(p) {
-  const s = await fs.lstat(p, { bigint: true });
+  const s = await metadata.lstat(p, { bigint: true });
   ensure(s.isFile() && s.nlink === 1n, "只支持普通本地文件，请先另存副本");
   return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":");
 }

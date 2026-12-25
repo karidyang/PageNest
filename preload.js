@@ -9,6 +9,9 @@ contextBridge.exposeInMainWorld("desktop", {
   inspect: (file) =>
     ipcRenderer.invoke("library", "describe", webUtils.getPathForFile(file)),
   progress: (fn) => ipcRenderer.on("progress", (_, s) => fn(s)),
+  migration: (fn) =>
+    ipcRenderer.on("migration", (_, token, state) => fn(token, state)),
+  cancelMigration: (token) => ipcRenderer.send("cancelMigration", token),
   cancel: () => ipcRenderer.send("cancel"),
   dirty: (v) => ipcRenderer.send("dirty", v),
 });

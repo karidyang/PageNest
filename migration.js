@@ -1,3 +1,4 @@
+const { metadata, observe, session } = require("./read-session");
 const fs = require("node:fs/promises"),
   { join, dirname } = require("node:path"),
   { randomUUID, createHash } = require("node:crypto");
@@ -17,16 +18,21 @@ const {
   envelope,
 } = require("./library");
 const { capacity, unknownHfs } = require("./capacity");
-const { session, bounded } = require("./read-session");
+const { held } = require("./holder-session");
 const { verified, inspect, rootId, bind, load } = require("./protection");
 const hash = (data) =>
   createHash("sha256").update(JSON.stringify(data)).digest("hex");
 const tool = join(__dirname, "publish"),
-  native = (...args) => require("node:util").promisify(execFile)(tool, args);
+  native = (...args) =>
+    observe(() =>
+      require("node:util").promisify(execFile)(tool, args, {
+        signal: session.getStore()?.signal,
+      }),
+    );
 const ino = async (path) =>
-  String((await fs.lstat(path, { bigint: true })).ino);
+  String((await metadata.lstat(path, { bigint: true })).ino);
 async function privateDir(path) {
-  const s = await fs.lstat(path);
+  const s = await metadata.lstat(path);
   ensure(
     s.isDirectory() && s.uid === process.getuid() && !(s.mode & 0o077),
     "请选择当前账户独有的 0700 私有目录",
@@ -36,71 +42,30 @@ async function privateDir(path) {
 async function hold(parent, p, fn) {
   const pid = await privateDir(parent),
     profile = await rootId(p);
-  const child = spawn(tool, [
-    "hold",
-    parent,
-    await ino(parent),
-    p,
-    await ino(p),
-  ]);
-  // 一次独占对应一个不可恢复的授权。失去任一方向的回执能力都不能再提交。
-  const control = new AbortController(),
-    { signal } = control;
-  const revoke = () =>
-    control.abort(Error("目标或登记失锁，停止操作，请保留现场核对"));
-  for (const io of [child.stdin, child.stdout]) {
-    io.on("error", revoke);
-    io.once("close", revoke);
-  }
-  child.stdout.once("end", revoke);
-  child.stdin.once("finish", revoke);
-  child.once("exit", revoke);
-  child.on("error", revoke);
-  const reader = require("node:readline").createInterface({
-    input: child.stdout,
-  });
-  reader.on("error", revoke);
-  const lines = reader[Symbol.asyncIterator]();
-  const close = new Promise((resolve) => child.once("close", resolve));
-  const next = async () => {
-    signal.throwIfAborted();
-    let cancel;
-    const stopped = new Promise((_, reject) => {
-      cancel = () => reject(signal.reason);
-      signal.addEventListener("abort", cancel, { once: true });
-    });
-    try {
-      return await Promise.race([lines.next(), stopped]);
-    } finally {
-      signal.removeEventListener("abort", cancel);
-    }
-  };
-  const check = async () => {
-    signal.throwIfAborted();
-    if (
-      (await privateDir(parent)) !== pid ||
-      (await rootId(p)) !== profile ||
-      child.exitCode !== null ||
-      child.signalCode !== null ||
-      !child.stdin.writable ||
-      !child.stdout.readable
-    )
-      revoke();
-    signal.throwIfAborted();
-  };
-  try {
-    ensure(
-      (await next()).value === "locked",
-      "不能取得独占保护，请选择启用所有权的本地 APFS 或 HFS+ 私有目录",
-    );
+  const nonce = randomUUID();
+  const args = ["hold", parent, await ino(parent), p, await ino(p), nonce];
+  session.getStore()?.signal.throwIfAborted();
+  const child = spawn(tool, args);
+  return held(child, nonce, async (signal, exchange, revoke) => {
+    const check = async () => {
+      signal.throwIfAborted();
+      if (
+        (await privateDir(parent)) !== pid ||
+        (await rootId(p)) !== profile ||
+        child.exitCode !== null ||
+        child.signalCode !== null ||
+        !child.stdin.writable ||
+        !child.stdout.readable
+      )
+        revoke();
+      signal.throwIfAborted();
+    };
     await check();
     // 指令只能由持锁助手执行，调用方在收到刷盘回执之前不能推进阶段。
-    check.command = async (line, expected, bytes) => {
+    check.command = async (line, expected, bytes, limit) => {
       await check();
-      const header = Buffer.from(line + "\n");
       signal.throwIfAborted();
-      child.stdin.write(bytes ? Buffer.concat([header, bytes]) : header);
-      const result = (await next()).value;
+      const result = await exchange(line, limit, bytes);
       if (line.startsWith("clone ") && /^unsupported (18|45|102)$/.test(result))
         throw Object.assign(Error("不支持克隆"), {
           code: Number(result.split(" ")[1]),
@@ -118,7 +83,12 @@ async function hold(parent, p, fn) {
           ...options,
         }),
       );
-      return check.command(op + " " + body.length, "done", body);
+      return check.command(
+        op + " " + body.length,
+        "done",
+        body,
+        op === "copy" ? options.size : undefined,
+      );
     };
     check.flush = async (file) =>
       check.mutate("flush", file, { ino: await ino(file) });
@@ -139,30 +109,19 @@ async function hold(parent, p, fn) {
     };
     check.record = (file, data) =>
       check.save(file, { data, checksum: hash(data) });
-    return await session.run(control, () =>
-      fn(check, async (r, floors) => {
-        await check.command(
-          [
-            "publish",
-            r.id,
-            r.wrapper.split(":")[1],
-            r.root.split(":")[1],
-            ...floors,
-          ].join(" "),
-          "published",
-        );
-      }),
-    );
-  } finally {
-    revoke();
-    child.stdin.end();
-    try {
-      await bounded(close, 2000, null, "持锁助手未退出，请保留现场核对");
-    } catch (error) {
-      if (child.exitCode === null && child.signalCode === null) child.kill();
-      throw error;
-    }
-  }
+    return fn(check, async (r, floors) => {
+      await check.command(
+        [
+          "publish",
+          r.id,
+          r.wrapper.split(":")[1],
+          r.root.split(":")[1],
+          ...floors,
+        ].join(" "),
+        "published",
+      );
+    });
+  });
 }
 async function record(file, data) {
   await fs.writeFile(file, JSON.stringify({ data, checksum: hash(data) }), {
@@ -174,7 +133,7 @@ async function record(file, data) {
 }
 async function readRecord(file) {
   const before = await identity(file),
-    stat = await fs.lstat(file);
+    stat = await metadata.lstat(file);
   ensure(!(stat.mode & 0o077) && stat.uid === process.getuid(), "日志权限异常");
   const { data, checksum } = JSON.parse(await fixedBytes(file, before));
   ensure(
@@ -197,7 +156,7 @@ async function guardTree(root, name, db, op, expected, lock, transaction) {
   const stamps = [];
   for (const [i, n] of names.entries()) {
     const path = join(root, n),
-      s = await fs.lstat(path, { bigint: true });
+      s = await metadata.lstat(path, { bigint: true });
     ensure(
       s.uid === BigInt(process.getuid()) &&
         (op === "offline" || !(s.mode & 0o077n)) &&
@@ -236,7 +195,8 @@ async function copy(root, name, db, src, space, progress, check) {
     const from = join(src, "files", f.key, f.name),
       to = join(root, "files", f.key, f.name);
     await check.mutate("mkdir", dirname(to));
-    const same = (await fs.stat(from)).dev === (await fs.stat(root)).dev;
+    const same =
+      (await metadata.stat(from)).dev === (await metadata.stat(root)).dev;
     let clone = same && space.record.target.apfs;
     if (clone) {
       // 只使用强制克隆，权限、空间或未知错误决不切换为普通复制。
@@ -259,15 +219,19 @@ async function copy(root, name, db, src, space, progress, check) {
     }
     if (!clone) {
       ensure(progress.consent, "未授权完整复制");
-      await check.mutate("copy", to, { from, ino: await ino(from) });
+      await check.mutate("copy", to, {
+        from,
+        size: f.size,
+        ino: await ino(from),
+      });
       await verified(to, f);
       progress.copied +=
         Math.ceil(f.size / space.record.target.block) *
         space.record.target.block;
     }
-    const stat = await fs.stat(to, { bigint: true });
+    const stat = await metadata.stat(to, { bigint: true });
     ensure(
-      !same || stat.ino !== (await fs.stat(from, { bigint: true })).ino,
+      !same || stat.ino !== (await metadata.stat(from, { bigint: true })).ino,
       "副本身份重复",
     );
     progress.operations.push({
@@ -307,7 +271,7 @@ async function registryState(p) {
   const f = join(p, "location-v2.json");
   if (!(await exists(f))) return { bytes: 0 };
   const id = await identity(f),
-    bytes = (await fs.lstat(f)).blocks * 512;
+    bytes = (await metadata.lstat(f)).blocks * 512;
   const digest = createHash("sha256")
     .update(await fixedBytes(f, id))
     .digest("hex");
@@ -328,7 +292,7 @@ async function usage(r, db) {
     ".",
   ];
   for (const [i, n] of parts.entries()) {
-    const s = await fs.lstat(join(r.snapshot, n), { bigint: true });
+    const s = await metadata.lstat(join(r.snapshot, n), { bigint: true });
     ensure(
       [s.dev, s.ino, s.birthtimeNs].join(":") === r.snapshotIds[i],
       "快照统计对象变化",
@@ -559,7 +523,15 @@ async function resume(p, target, db) {
     r.target === target && r.id === id && r.stage === "intent" && r.seq === 2,
     "退役中断或回滚意图冲突",
   );
-  return hold(dirname(dirname(target)), p, (check) => finish(p, r, db, check));
+  return hold(dirname(dirname(target)), p, async (check) => {
+    // 失去终答不能推断改名结果。重新取得两把锁后先排除回滚或变更，再按磁盘实物补验。
+    const current = await readRecord(join(p, id + ".intent"));
+    ensure(
+      current.stage === "intent" && hash(current) === hash(r),
+      "回滚或提交意图冲突",
+    );
+    return finish(p, current, db, check);
+  });
 }
 async function migrate(source, parent, p, authorize, witness, proof) {
   ensure(
@@ -600,16 +572,18 @@ async function migrate(source, parent, p, authorize, witness, proof) {
   );
   ensure(!(await load(p)).roots[db.id], "旧库 ID 已登记，停止迁移");
   return hold(parent, p, async (check, publish) => {
+    const request = authorize;
+    authorize = (...args) => observe(() => request(...args), 0);
     const id = randomUUID(),
       snapshot = join(parent, "snapshot-" + id),
       stage = join(parent, ".stage-" + id),
       target = join(parent, "Shiye-" + id, "library");
-    ensure(!(await fs.readdir(parent)).length, "目标被占用");
+    ensure(!(await metadata.readdir(parent)).length, "目标被占用");
     const registryBefore = await registryState(p);
     const space = await capacity(parent, p, db);
     const physical =
       !space.record.target.apfs ||
-      (await fs.stat(source)).dev !== (await fs.stat(parent)).dev;
+      (await metadata.stat(source)).dev !== (await metadata.stat(parent)).dev;
     const progress = {
       copied: 0,
       operations: [],
@@ -791,7 +765,7 @@ async function handoff(p, lib, delta, dest, confirm, deliver) {
     await local(d);
     await outsideLibraries(d);
     await privateDir(d);
-    ensure(!(await fs.readdir(d)).length, "请选择独立的空目录");
+    ensure(!(await metadata.readdir(d)).length, "请选择独立的空目录");
   }
   ensure(delta !== dest, "两个目录必须独立");
   const old = await verifySnapshot(r);
@@ -855,7 +829,7 @@ async function handoff(p, lib, delta, dest, confirm, deliver) {
     ensure(
       (await privateDir(delta)) === dId &&
         (await privateDir(dest)) === tId &&
-        !(await fs.readdir(dest)).length,
+        !(await metadata.readdir(dest)).length,
       "交接目标变化或已占用",
     );
     ensure(
