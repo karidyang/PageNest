@@ -81,7 +81,7 @@ async function syncDir(p) {
     await h.close();
   }
 }
-async function atomic(p, data) {
+async function atomic(p, data, beforeRename) {
   const t = p + "." + uuid() + ".tmp";
   try {
     await fs.writeFile(t, JSON.stringify(data), {
@@ -89,6 +89,8 @@ async function atomic(p, data) {
       mode: 0o600,
       flush: true,
     });
+    // 临时件刷盘可能让出执行权，登记的最终核验必须紧邻替换。
+    if (beforeRename) await beforeRename();
     await fs.rename(t, p);
     await syncDir(dirname(p));
   } finally {

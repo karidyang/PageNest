@@ -53,36 +53,71 @@ async function load(p, proof) {
   ensure(data?.roots && digest(data) === checksum, "登记损坏，请独立恢复");
   return data;
 }
-async function bind(p, lib, receipt, relocate = false, save = atomic) {
+function exclusive(data, id, root, rid) {
+  ensure(
+    !Object.entries(data.roots).some(
+      ([key, row]) => key !== id && (row.root === root || row.identity === rid),
+    ),
+    "目标已有其他绑定",
+  );
+}
+function trustedTarget(data, db, root, rid) {
+  exclusive(data, db.id, root, rid);
+  // 字节相同的副本不能继承旧绑定。卷、目录号和出生时间必须来自同一个可信目录。
+  const old = data.roots[db.id];
+  ensure(
+    /^[1-9]\d*:[1-9]\d*:[1-9]\d*$/.test(rid) && (!old || old.identity === rid),
+    "目标目录身份与可信登记冲突或无法确认，请独立恢复",
+  );
+}
+async function unchanged(p, expected, root, db) {
+  const proof = {};
+  const data = await load(p, proof);
+  ensure(
+    proof.identity === expected.registry &&
+      digest(data) === expected.digest &&
+      (await rootId(root)) === expected.target,
+    "登记或目标身份已变化，请重新核对",
+  );
+  trustedTarget(data, db, root, expected.target);
+}
+// 主窗口已有忙状态；同进程其他调用也不能同时提交同一份登记。
+const writing = new Set();
+async function bind(p, lib, receipt, approval = false, save = atomic) {
+  const path = registry(p);
+  ensure(!writing.has(path), "登记正在更新，请重试");
+  writing.add(path);
+  try {
+    await commitBinding(p, lib, receipt, approval, save);
+  } finally {
+    writing.delete(path);
+  }
+}
+async function commitBinding(p, lib, receipt, approval, save) {
   const proof = {};
   const data = await load(p, proof),
     { db, root, secret } = lib,
     old = data.roots[db.id],
     identity = await rootId(root);
+  const relocate = approval && !!old;
+  const baseline = approval || {
+    registry: proof.identity,
+    digest: digest(data),
+    target: identity,
+  };
+  exclusive(data, db.id, root, identity);
   ensure(
-    !old || relocate || (old.root === root && old.identity === identity),
+    !old || (old.identity === identity && (relocate || old.root === root)),
     "同 ID 库冲突，请独立恢复",
   );
-  if (relocate) {
+  if (approval) {
     ensure(
-      old &&
-        proof.identity === relocate.registry &&
-        digest(data) === relocate.digest &&
-        identity === relocate.target,
-      "重新定位期间登记或目标身份已变化",
+      proof.identity === approval.registry &&
+        digest(data) === approval.digest &&
+        identity === approval.target,
+      "确认期间登记或目标身份已变化",
     );
-    await checkMissing(old, db);
-    for (const previous of old.priorRoots || [])
-      ensure(!(await exists(previous)), "原登记根已重新出现，请核对副本冲突");
-    // 在登记前落实停建，故障只会留下无授权的标记；重试仍须从预检和用户确认开始。
-    const finalProof = {};
-    ensure(
-      digest(await load(p, finalProof)) === relocate.digest &&
-        finalProof.identity === relocate.registry &&
-        (await rootId(root)) === identity,
-      "提交前登记或目标已变化",
-    );
-    relocate.index.inheritStop({ root: old.root, db }, lib, relocate.state);
+    trustedTarget(data, db, root, identity);
   }
   const retired = receipt || old?.retired;
   ensure(!db.migration || retired?.id === db.migration.id, "缺少迁移退役凭据");
@@ -100,7 +135,22 @@ async function bind(p, lib, receipt, relocate = false, save = atomic) {
     retired,
   };
   data.id = db.id;
-  await save(registry(p), { data, checksum: digest(data) });
+  const record = { data, checksum: digest(data) };
+  // 迁移使用持锁助手核验原登记和目标；普通登记由 atomic 在临时件刷盘后核验。
+  if (save !== atomic) return save(registry(p), record);
+  await save(registry(p), record, async () => {
+    if (relocate) {
+      await checkMissing(old, db);
+      for (const previous of old.priorRoots || [])
+        ensure(!(await exists(previous)), "原登记根已重新出现，请核对副本冲突");
+    }
+    if (approval)
+      ensure(digest(await read(root)) === digest(db), "提交前清单已变化");
+    await unchanged(p, baseline, root, db);
+    // 拒绝之前不动新分区；一旦登记改名成功，禁读标记必须已刷盘。
+    if (relocate)
+      approval.index.inheritStop({ root: old.root, db }, lib, approval.state);
+  });
 }
 async function verified(file, f) {
   const before = await identity(file);
@@ -380,29 +430,24 @@ async function registered(p, root, confirm, protect = (run) => run()) {
     if (db.rev === old.retired.rev) ensure(digest(db) === r.N, "发布摘要不符");
   } else ensure(!old?.retired, "迁移证据缺失");
   const moving = old && old.root !== root;
+  if (old && !moving) exclusive(data, db.id, root, rid);
   if (!old || moving) {
     ensure(confirm, "未登记资料库，请手动核对");
     const proof = await inspect(root, "library.json");
-    let relocation = false;
+    const approval = {
+      registry: proofBefore.identity,
+      digest: digest(data),
+      target: rid,
+    };
+    trustedTarget(data, db, root, rid);
     if (moving) {
-      ensure(
-        !Object.entries(data.roots).some(
-          ([id, row]) =>
-            id !== db.id && (row.root === root || row.identity === rid),
-        ),
-        "目标已有其他绑定",
-      );
       await checkMissing(old, db);
       const { ContentIndex } = require("./content");
-      const index = new ContentIndex(p);
-      relocation = {
-        registry: proofBefore.identity,
-        digest: digest(data),
-        target: rid,
-        index,
-        state: index.stopState({ root: old.root, db }),
-      };
+      approval.index = new ContentIndex(p);
+      approval.state = approval.index.stopState({ root: old.root, db });
     }
+    ensure(digest(proof.db) === digest(db), "预检期间清单已变化");
+    await unchanged(p, approval, root, db);
     ensure(
       await confirm(
         moving ? "重新定位资料库？" : "确认此资料库来源可信？",
@@ -416,7 +461,7 @@ async function registered(p, root, confirm, protect = (run) => run()) {
         (!moving || !(await exists(old.root))),
       "确认期间位置或清单已变化",
     );
-    await bind(p, new Library(root, db), null, relocation);
+    await bind(p, new Library(root, db), null, approval);
     return registered(p, root);
   }
   ensure(
