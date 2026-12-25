@@ -435,7 +435,18 @@ function attachmentList(r) {
       .join("")
   );
 }
+let previewGeneration = 0;
+desktop.indexDisabled(() => {
+  // 已发出的预览或检索响应可能晚于清空确认到达，先让旧视图与模型任务失效。
+  previewGeneration++;
+  lookupToken++;
+  clearTimeout(lookupTimer);
+  stopAnalysis();
+  if (modal === "search") lookup();
+  if (modal === "detail") closeDialog();
+});
 function loadAttachments(r) {
+  const generation = previewGeneration;
   for (const f of r.files) {
     const el = $("file-" + f.key);
     const load = async () => {
@@ -443,7 +454,12 @@ function loadAttachments(r) {
         const token = accessToken,
           rev = settings.rev;
         const t = await call("preview", { key: f.key, token, rev });
-        if (!el.isConnected || token !== accessToken || rev !== settings.rev)
+        if (
+          generation !== previewGeneration ||
+          !el.isConnected ||
+          token !== accessToken ||
+          rev !== settings.rev
+        )
           return;
         el.innerHTML = isText(f.name)
           ? textView(f.name, t)
@@ -1069,14 +1085,18 @@ function lookup() {
     const expanded = state.querySelector("details")?.open;
     state.innerHTML =
       '<div class="row"><small class="grow">' +
-      (result.paused
-        ? "已暂停，重建后恢复"
-        : failed
-          ? "全文索引不可用"
-          : "本机全文索引 · " + done + "/" + total) +
+      (result.residual
+        ? esc(result.residual)
+        : result.paused
+          ? "已暂停，重建后恢复"
+          : failed
+            ? "全文索引不可用"
+            : "本机全文索引 · " + done + "/" + total) +
       (done < total ? " · 处理中…" : "") +
       "</small>" +
-      btn("rebuildIndex", "重建索引", "indexAction") +
+      (result.residual
+        ? btn("clearIndex", "重试清理", "indexAction")
+        : btn("rebuildIndex", "重建索引", "indexAction")) +
       "</div>" +
       (errors.length
         ? "<details " +

@@ -67,6 +67,26 @@ try {
     if (fs.existsSync(cache + suffix)) fs.unlinkSync(cache + suffix);
   open();
 }
+// 删除和回收欠账同事务提交，崩溃或磁盘不足后必须先完成回收，才可恢复检索。
+// application_id 属于本应用私有 SQLite 文件，不改变原表结构或 user_version。
+function compact() {
+  const state = db.prepare("PRAGMA application_id").get().application_id;
+  if (!state) return;
+  if (state !== 1) throw Error("索引维护状态异常");
+  db.exec("INSERT INTO search(search) VALUES('optimize')");
+  db.exec("VACUUM");
+  // 旧版 chunks 使用隐式 rowid，VACUUM 后必须仍和 FTS 一一对应。
+  if (
+    db
+      .prepare(
+        "SELECT EXISTS(SELECT rowid FROM chunks EXCEPT SELECT rowid FROM search) OR EXISTS(SELECT rowid FROM search EXCEPT SELECT rowid FROM chunks) AS mismatch",
+      )
+      .get().mismatch
+  )
+    throw Error("全文索引与正文不一致");
+  db.exec("PRAGMA application_id=0");
+}
+compact();
 const records = new Map(
   db
     .prepare("SELECT * FROM files")
@@ -119,7 +139,8 @@ function valid(f) {
     stamp(f) === f.stamp
   );
 }
-function remove(key) {
+function remove(key, obsolete = true) {
+  if (obsolete) db.exec("PRAGMA application_id=1");
   db.prepare(
     "DELETE FROM search WHERE rowid IN (SELECT rowid FROM chunks WHERE key=?)",
   ).run(key);
@@ -144,6 +165,7 @@ function reconcile(files, retry, reset, generation) {
       refreshing.add(key);
   }
   db.exec("COMMIT");
+  compact();
   queue = [...active.values()].filter(
     (f) => !records.has(f.key) || refreshing.has(f.key),
   );
@@ -223,7 +245,8 @@ async function pump() {
       continue;
     }
     db.exec("BEGIN");
-    if (previous) remove(key);
+    // 同一仍有效的完整代只是在原事务内换新，避免全库重建时逐件 VACUUM。
+    if (previous) remove(key, !valid(f));
     const insert = db.prepare("INSERT INTO chunks VALUES(?,?,?,?)"),
       fts = db.prepare("INSERT INTO search(rowid,body) VALUES(?,?)");
     for (const { text, meta } of rows) {
@@ -253,11 +276,13 @@ async function pump() {
         const error = "对象或权限变化，拒绝发布";
         db.prepare("INSERT INTO files VALUES(?,?,?)").run(key, f.stamp, error);
         db.exec("COMMIT");
+        compact();
         records.set(key, { stamp: f.stamp, error });
       }
       continue;
     }
     db.exec("COMMIT");
+    if (previous) compact();
     refreshing.delete(key);
     records.set(key, { stamp: f.stamp, error: issue });
   }

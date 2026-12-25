@@ -22,6 +22,10 @@ class ContentIndex {
   constructor(profile) {
     this.profile = profile;
     this.seq = 0;
+    this.failures = new Map();
+    this.unavailable = new Set();
+    this.generation = 0;
+    this.temporaryJobs = new Set();
     this.pending = new Map();
   }
   paths(lib) {
@@ -43,13 +47,14 @@ class ContentIndex {
     if (this.lib !== lib || !this.worker || this.rev !== lib.db.rev)
       throw Error("索引会话已失效");
     const worker = this.worker;
-    const result = await guard.staged(
-      this.paths(lib).dir,
-      "excerpt",
-      name,
-      bytes,
-      fn,
-    );
+    const task = guard.staged(this.paths(lib).dir, "excerpt", name, bytes, fn);
+    this.temporaryJobs.add(task);
+    let result;
+    try {
+      result = await task;
+    } finally {
+      this.temporaryJobs.delete(task);
+    }
     if (this.worker !== worker || this.rev !== lib.db.rev)
       throw Error("资料库已变化");
     return result;
@@ -57,7 +62,13 @@ class ContentIndex {
   sync(lib, action) {
     if (!lib) return;
     const { id, dir, cache, stop } = this.paths(lib);
-    if (this.lib !== lib || !this.worker) {
+    // 写入标记本身也可能失败；仅看磁盘会让 IPC 的 finally 重启旧任务。
+    if (this.stopping || this.failures.has(stop)) {
+      if (action === "rebuild") throw Error("清理尚未完成，请重新清理残留");
+      return;
+    }
+    if (this.unavailable.has(stop) && !action) return;
+    if (this.lib !== lib || !this.worker || present(stop)) {
       this.close();
       this.lib = lib;
       if (present(stop)) {
@@ -89,7 +100,14 @@ class ContentIndex {
         this.pending.get(id)?.(result);
         this.pending.delete(id);
       });
-      worker.on("error", () => {});
+      this.unavailable.delete(stop);
+      worker.on("error", () => {
+        // SQLite 回收失败必须先隔离该分区；普通 IPC 收尾不能无限重试并误报完成。
+        if (worker === this.worker) {
+          this.unavailable.add(stop);
+          this.close();
+        }
+      });
       worker.on("exit", () => {
         if (worker === this.worker) this.close();
       });
@@ -130,27 +148,87 @@ class ContentIndex {
     });
   }
   invalidate() {
+    this.generation++;
     if (this.epoch) Atomics.add(this.epoch, 0, 1);
     for (const resolve of this.pending.values()) resolve(offline);
     this.pending.clear();
   }
+  blocked(lib) {
+    if (!lib || this.stopping) return true;
+    const { stop } = this.paths(lib);
+    return (
+      this.failures.has(stop) || this.unavailable.has(stop) || present(stop)
+    );
+  }
+  // 只有主进程完成库登记和根身份核对后才能调用；查询本身绝不触发删除。
+  async resume(lib) {
+    const { stop } = this.paths(lib);
+    this.lib = lib;
+    try {
+      if (present(stop)) {
+        check(stop);
+        const state = fs.readFileSync(stop, "utf8");
+        if (state === "clearing") return await this.stop(lib, true);
+        if (state !== "paused") throw Error("停建标记异常 " + stop);
+      }
+      for (const root of lib.priorRoots || [])
+        await this.stop({ root, db: lib.db }, true);
+    } catch (e) {
+      this.failures.set(stop, e.message);
+      throw e;
+    }
+  }
   async stop(lib, clear) {
+    if (this.stopping) throw Error("正在清理，请稍后重试");
+    this.stopping = true;
+    // 在任何可失败的磁盘操作之前撤销消息代次，先禁读，等线程及摘录退出后才删除。
+    this.suspend();
+    const { stop } = this.paths(lib);
+    try {
+      await this.cleanPartition(lib, true);
+      this.failures.delete(stop);
+      this.unavailable.delete(stop);
+    } catch (e) {
+      const reason =
+        "缓存清理未完成，请核对残留后重试 " + stop + " · " + e.message;
+      this.failures.set(stop, reason);
+      throw Error(reason);
+    } finally {
+      this.stopping = false;
+    }
+  }
+  async cleanPartition(lib, closeCurrent = false) {
     const { dir, cache, legacy, stop } = this.paths(lib);
     const mark = (value) => {
+      if (present(stop)) {
+        check(stop);
+        if (!["clearing", "paused"].includes(fs.readFileSync(stop, "utf8")))
+          throw Error("未知停建标记 " + stop);
+      }
+      // 同名未知文件不能因写入异常而被兜底删除；未改名的随机标记仅含状态字。
       const tmp = stop + "." + require("node:crypto").randomUUID();
       fs.writeFileSync(tmp, value, { flag: "wx", mode: 0o600, flush: true });
       fs.renameSync(tmp, stop);
+      guard.flush(this.profile);
     };
-    if (present(stop)) check(stop);
-    mark("clearing");
-    const fd = fs.openSync(this.profile, "r");
     try {
-      fs.fsyncSync(fd);
+      mark("clearing");
+    } catch (error) {
+      // 瞬态错误时尽力补写禁读意图；本次一律不删，长期不可写时不能保证跨进程持久化。
+      try {
+        mark("clearing");
+      } catch {
+        throw Error(
+          "无法确认停建意图已持久化，下次启动前请核对 " +
+            stop +
+            " · " +
+            error.message,
+        );
+      }
+      throw error;
     } finally {
-      fs.closeSync(fd);
+      if (closeCurrent) await this.close();
     }
-    await this.close();
-
     const residual = [];
     if (present(dir)) {
       check(dir, true);
@@ -174,20 +252,25 @@ class ContentIndex {
     if (lib.priorRoots?.length) {
       for (const root of lib.priorRoots)
         try {
-          await this.stop({ root, db: lib.db }, true);
+          await this.cleanPartition({ root, db: lib.db });
         } catch (e) {
           residual.push(e.message);
         }
     }
     if (!residual.length) {
       if (present(dir)) guard.flush(dir);
-      mark("paused");
-      guard.flush(this.profile);
+      try {
+        mark("paused");
+      } catch (e) {
+        mark("clearing");
+        throw e;
+      }
     }
     if (residual.length)
       throw Error("缓存仍有残留，请核对权限后重新清理 " + residual.join("、"));
   }
   async query(q) {
+    const generation = this.generation;
     const result = await this.request({ q: String(q).trim().slice(0, 256) });
     if (!this.lib) return result;
     const { cache, stop } = this.paths(this.lib);
@@ -196,23 +279,40 @@ class ContentIndex {
       try {
         size += check(cache + s).size;
       } catch {}
-    return { ...result, cache, size, paused: present(stop) };
+    return {
+      ...(generation === this.generation ? result : offline),
+      cache,
+      size,
+      paused: this.blocked(this.lib),
+      residual:
+        this.failures.get(stop) ||
+        (this.unavailable.has(stop)
+          ? "索引或空间回收失败，请核对空间后重建或清理 " + cache
+          : undefined),
+    };
   }
   async validate(key) {
-    return !!(await this.request({ validate: key })).valid;
+    const generation = this.generation;
+    return (
+      !!(await this.request({ validate: key })).valid &&
+      generation === this.generation
+    );
   }
   async excerpt(key, budget, signal) {
     const worker = this.worker;
     while (worker && worker === this.worker) {
       signal.throwIfAborted();
+      const generation = this.generation;
       const result = await this.request({ key, budget });
+      if (generation !== this.generation || worker !== this.worker)
+        return offline;
       if (!result.pending) return result;
       await require("node:timers/promises").setTimeout(120, null, { signal });
     }
     return offline;
   }
   request(message) {
-    if (!this.worker || this.rev !== this.lib.db.rev)
+    if (!this.worker || this.rev !== this.lib.db.rev || this.blocked(this.lib))
       return Promise.resolve(offline);
     const id = ++this.seq;
     return new Promise((resolve) => {
@@ -225,7 +325,15 @@ class ContentIndex {
     const worker = this.worker;
     this.worker = null;
     this.rev = null;
-    await worker?.terminate();
+    // close 可在切库或重复失效时再次进入，后一次必须继承尚未完成的关闭。
+    const pending = Promise.all([
+      this.closing,
+      worker?.terminate(),
+      Promise.allSettled(this.temporaryJobs),
+    ]);
+    this.closing = pending;
+    await pending;
+    if (this.closing === pending) this.closing = null;
   }
 }
 module.exports = { ContentIndex };

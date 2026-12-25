@@ -109,18 +109,15 @@ async function confirm(message, detail) {
 async function activate(next) {
   if (!next.bound) await protection.bind(config, next);
   accessToken = randomUUID();
-  if (next.priorRoots?.length) {
-    for (const root of next.priorRoots) {
-      try {
-        await content.stop({ root, db: next.db }, true);
-      } catch (e) {
-        next.warnings.push(e.message);
-      }
-    }
-  }
-  await content.close();
   models.cancel();
   tickets.clear();
+  await content.close();
+  // 登记、根身份和迁移预检通过后才允许按库续清，失败仍可查看原件并重试。
+  try {
+    await content.resume(next);
+  } catch (error) {
+    next.warnings.push(error.message);
+  }
   lib = next;
 }
 async function state() {
@@ -378,6 +375,7 @@ async function dispatch(cmd, a) {
       const f =
         cmd === "preview" ? activeFile(a.key, a.token, a.rev) : findFile(a);
       if (cmd === "preview") {
+        ensure(!content.blocked(lib), "索引已停用，不能读取附件预览");
         if (!/\.(txt|md|markdown)$/i.test(f.name)) return null;
         const data = guard.bytes(lib.root, f);
         ensure(activeFile(a.key, a.token, a.rev) === f, "附件已变化");
@@ -601,9 +599,15 @@ ipcMain.handle("models", async (e, cmd, a = {}) => {
       case "suggest": {
         const current = lib,
           db = current?.db;
+        const generation = content.generation;
+        const attachmentUse = cmd === "suggest" && a.includeText === true;
+        if (attachmentUse && content.blocked(current))
+          return { error: "索引已停用，请先重建" };
         const data = await models.run(cmd, a, db, (signal) =>
           prepareAttachments(current, content, tickets, a, signal),
         );
+        if (attachmentUse && generation !== content.generation)
+          return { error: "附件授权已失效" };
         if (cmd === "suggest" && (lib !== current || lib.db !== db))
           return { error: "资料已变化，请重新分析" };
         return { data };
@@ -666,7 +670,12 @@ ipcMain.handle("library", async (e, cmd, arg) => {
       )
         return { data: false };
       models.cancel();
-      await content.stop(lib, cmd === "clearIndex");
+      const stopped = content.stop(lib, cmd === "clearIndex");
+      try {
+        if (!win.isDestroyed()) win.webContents.send("indexDisabled");
+      } finally {
+        await stopped;
+      }
       return { data: true };
     }
     if (cmd === "rebuildIndex" || cmd === "retryIndex") {

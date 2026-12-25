@@ -1624,7 +1624,7 @@ function settingsPage() {
     m.label +
     " 本机设置，不影响另一台电脑的资料库。</p>" +
     modelCard() +
-    '<section class="setcard"><h3>隐私与索引缓存</h3><p class="small" id="privacyStatus">正在核对…</p><p class="small">本机明文索引仅用于检索。模型摘录须逐次授权。清空保留原件和备份，不擦除系统快照。旧 DOC、XLS 仅按文件名搜索，请用可信软件另存为 DOCX、XLSX。图片仅 PNG、JPEG 支持识别，其他格式可保存，预览取决于系统。</p><div class="row"><button class="outline" data-a="pauseIndex">暂停并清理</button><button class="outline" data-a="clearIndex">清空缓存</button><button class="primary" data-a="rebuildIndex">重建索引</button></div></section>' +
+    '<section class="setcard"><h3>隐私与索引缓存</h3><p class="small" id="privacyStatus">正在核对…</p><p class="small">本机明文索引仅用于检索。模型摘录须逐次授权。清空保留原件和备份，不擦除系统快照。旧 DOC、XLS 仅按文件名搜索，请用可信软件另存为 DOCX、XLSX。图片仅 PNG、JPEG 支持识别，其他格式可保存，预览取决于系统。</p><div class="row"><button class="outline" data-a="pauseIndex">暂停并清理</button><button class="outline" data-a="clearIndex">清空缓存或重试清理</button><button class="primary" data-a="rebuildIndex">重建索引</button></div></section>' +
     '<section class="setcard" id="setLib"><div class="row"><span class="symbol">' +
     i("folder") +
     '</span><div class="grow"><h3>资料库位置</h3><div class="libpath">' +
@@ -1706,11 +1706,17 @@ function render(reset = false) {
       .then(
         (r) =>
           (status.textContent = [
-            r.paused
-              ? "已停建"
-              : r.failed
-                ? "不可用"
-                : r.done + "/" + r.total + " · " + r.errors.length + " 项异常",
+            r.residual ||
+              (r.paused
+                ? "已停建"
+                : r.failed
+                  ? "不可用"
+                  : r.done +
+                    "/" +
+                    r.total +
+                    " · " +
+                    r.errors.length +
+                    " 项异常"),
             r.cache,
             r.size + " 字节",
             r.snapshot &&
@@ -2243,9 +2249,12 @@ async function act(a) {
     case "retryIndex":
     case "rebuildIndex":
       if ($("indexState")) $("indexState").textContent = "正在准备索引…";
-      await call(cmd);
-      if (modal === "search") lookup();
-      else if (page === "settings") render();
+      try {
+        await call(cmd);
+      } finally {
+        if (modal === "search") lookup();
+        else if (page === "settings") render();
+      }
       break;
     case "hit":
       await showDetail(

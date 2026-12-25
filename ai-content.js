@@ -94,7 +94,15 @@ async function fresh(lib, tickets, ref, signal, index) {
   }
 }
 async function prepareAttachments(lib, index, tickets, item, signal) {
-  const db = lib.db;
+  const db = lib.db,
+    generation = index?.generation;
+  // 旧载荷不能因同库显式重建后 key 又有效而恢复授权。
+  const current = () =>
+    check(
+      index?.generation === generation && !index?.blocked?.(lib),
+      "附件授权已失效",
+    );
+  current();
   check(
     item.library === db.id && item.rev === db.rev,
     "资料库已变化，请重新打开",
@@ -134,6 +142,7 @@ async function prepareAttachments(lib, index, tickets, item, signal) {
     });
   }
   async function revalidate() {
+    current();
     for (const { index: i } of attachments) {
       const ref = refs[i - 1];
       if (ref.key && index.validate)
@@ -147,6 +156,7 @@ async function prepareAttachments(lib, index, tickets, item, signal) {
       }
     }
     signal.throwIfAborted();
+    current();
     check(db === lib.db, "资料已变化，请重新分析");
   }
   await revalidate();
