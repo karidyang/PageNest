@@ -39,7 +39,7 @@ async function hfsQuota(path, free) {
   try {
     const s = await metadata.lstat(path, { bigint: true });
     const { stdout } = await exec(
-      require("node:path").join(__dirname, "publish"),
+      require("node:path").join(__dirname, "dist", "publish"),
       ["quota", path, String(s.ino)],
     );
     const value = stdout.trim();

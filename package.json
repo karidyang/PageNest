@@ -19,13 +19,13 @@
   "license": "UNLICENSED",
   "description": "",
   "devDependencies": {
-    "@electron/packager": "^18.4.4",
-    "electron": "^45.8.2",
-    "esbuild": "^0.28.2",
+    "@electron/packager": "18.4.4",
+    "electron": "45.8.2",
+    "esbuild": "0.28.2",
     "playwright-core": "^1.66.1",
     "prettier": "^3.10.3",
-    "saxes": "^6.0.0",
-    "yauzl": "^3.4.0"
+    "saxes": "6.0.0",
+    "yauzl": "3.4.0"
   },
   "productName": "拾页",
   "private": true,

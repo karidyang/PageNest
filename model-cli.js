@@ -7,7 +7,7 @@ class ModelError extends Error {}
 function check(ok, msg) {
   if (!ok) throw new ModelError(msg);
 }
-function execute(c, args, input, signal, cwd, paths) {
+function execute(c, args, input, signal, cwd, paths, authorize) {
   return new Promise((resolve, reject) => {
     const windows = process.platform === "win32";
     const env = {
@@ -30,6 +30,9 @@ function execute(c, args, input, signal, cwd, paths) {
     signal.throwIfAborted();
     if (c.adapter === "codex" && process.env.CODEX_HOME)
       env.CODEX_HOME = process.env.CODEX_HOME;
+    // 路径探测和配置落盘可能跨越撤权。启动前拒绝可以避免创建无用子进程。
+    authorize?.();
+    signal.throwIfAborted();
     const child = spawn(c.file, args, {
       shell: false,
       windowsHide: true,
@@ -81,7 +84,19 @@ function execute(c, args, input, signal, cwd, paths) {
         code === 0 ? null : failure(Buffer.concat([...err, ...out]).toString()),
       ),
     );
-    child.stdin.end(input + "\n");
+    // 正文只经标准输入交付。进程已创建，拒绝和同步管道异常也必须走同一收尾。
+    const body = input + "\n";
+    try {
+      authorize?.();
+      signal.throwIfAborted();
+    } catch {
+      return finish("附件已失效，本次未发送");
+    }
+    try {
+      child.stdin.end(body);
+    } catch {
+      finish("CLI 未能读取标准输入");
+    }
   });
 }
 async function searchPaths() {
@@ -182,7 +197,7 @@ function finalText(adapter, raw) {
     throw new ModelError("无法解析 CLI 输出，请检查版本和输出格式");
   }
 }
-async function cli(c, input, signal) {
+async function cli(c, input, signal, authorize) {
   const paths = await searchPaths();
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "shiye-model-"));
   try {
@@ -253,7 +268,7 @@ async function cli(c, input, signal) {
     }
     return finalText(
       c.adapter,
-      await execute(c, args, input, signal, cwd, paths),
+      await execute(c, args, input, signal, cwd, paths, authorize),
     );
   } finally {
     await fs.rm(cwd, { recursive: true, force: true });

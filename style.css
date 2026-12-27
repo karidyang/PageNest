@@ -2401,6 +2401,58 @@ summary::-webkit-details-marker {
 .form-capture .liberr .detailtext {
   margin: 2px;
 }
+/* 避免预检原因被内层滚动区遮住，仅由原有的外层处理溢出。 */
+.form-capture #saveStatus:has(> :is(.attachment-preflight, .note-preflight)) {
+  flex: none;
+  outline-offset: -2px;
+}
+.form-capture #saveStatus > :is(.attachment-preflight, .note-preflight) {
+  margin: 0;
+  padding-block: 6px;
+  max-height: none;
+  overflow: visible;
+  line-height: 1.4;
+}
+.form-capture #saveStatus > :is(.attachment-preflight, .note-preflight) .detailtext {
+  line-height: inherit;
+}
+/* 从草稿末端和从保存按钮回访正文时，分别需要上沿和下沿留白。 */
+.form-capture:has(> #saveStatus > .note-preflight) .formscroll {
+  scroll-padding-block: 2em min(40%, 96px);
+}
+/* 浏览器会把插入点居中，预留底部空间才能同时看清正文框的下沿。 */
+.form-capture:has(> #saveStatus > .attachment-preflight) .formscroll {
+  scroll-padding-bottom: min(40%, 96px);
+}
+/* 折叠时也要留出说明和两个入口的自然高度，长明细仍由原来的 25vh 上限约束。 */
+.form-capture #saveStatus[data-attachment-review="1"] {
+  flex: none;
+  line-height: 1.3;
+  scroll-padding-block: 1em;
+}
+/* 核对区本身接收焦点并滚动，避免把长路径困在不可聚焦的内层。 */
+.form-capture #saveStatus[data-attachment-review="1"] > .liberr {
+  max-height: none;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  margin: 0;
+  padding-block: 6px;
+}
+/* 摘要随长路径滚出视野后，仍要标明哪个区域在接收翻页键。 */
+.form-capture #saveStatus[data-attachment-review="1"]:focus-within {
+  outline: 3px solid var(--accent);
+  outline-offset: -3px;
+}
+.form-capture #saveStatus[data-attachment-review="1"] summary {
+  cursor: pointer;
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+/* 让键盘回访正文时为多行输入留出空间，避免只露出上沿。 */
+.form-capture:has(> #saveStatus[data-attachment-review="1"]) .formscroll {
+  scroll-padding-bottom: min(40%, 96px);
+}
 .form-capture .formscroll {
   min-height: 85px;
 }
@@ -2409,6 +2461,30 @@ summary::-webkit-details-marker {
 }
 .notice button {
   pointer-events: auto;
+}
+/* 大字提示须随字号留行距。为撤销保留真实空间，避免穿透点击时遮住安全说明。 */
+#toast.recycle {
+  position: static;
+  flex: none;
+  align-self: center;
+  transform: none;
+  margin: 4px 0;
+  line-height: 1.5;
+  pointer-events: auto;
+  overflow-wrap: anywhere;
+}
+#toast.recycle button {
+  flex: none;
+}
+/* 状态贴着滚动边界会裁去焦点框和首行字框上沿。保留本卡标题供核对。 */
+#privacyStatus[tabindex] {
+  scroll-margin-block-start: 40px;
+}
+#toast.recycle:focus-visible,
+#moveWarning:focus-visible,
+#privacyStatus:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .form-detail .attach .grow,
 .filematch {
@@ -2440,6 +2516,7 @@ summary::-webkit-details-marker {
 .movebox .sources > div {
   max-height: 110px;
 }
+#toast.aboveRebuild,
 #overlay:not(:empty) ~ #toast {
   bottom: auto;
   top: 8px;
@@ -2651,16 +2728,80 @@ summary::-webkit-details-marker {
 .form-merge .small + .small {
   margin-top: 7px;
 }
+@media (max-width: 740px) {
+  /* 无单位行高能跟随浏览器的最小字号，避免大字隐私说明沿用固定行距。 */
+  .settings h3,
+  .settings p.small,
+  .settings .libpath {
+    line-height: 1.43;
+    overflow-wrap: anywhere;
+  }
+  .body:has(> .settings) {
+    padding: 8px 12px 28px;
+  }
+  .settings .setcard {
+    padding: 8px 12px;
+  }
+  .settings .setcard > .row {
+    gap: 8px;
+  }
+  .settings .index-cleanup {
+    margin-top: 6px;
+  }
+}
+@media (min-width: 560px) and (max-width: 740px) {
+  /* 仅在标题旁有余量时并排，保留卡片顺序和全文，更窄时回到分行滚动。 */
+  .settings > h2,
+  .settings > .small,
+  .settings .setcard:has([data-a="models"]) :is(h3, small) {
+    display: inline;
+  }
+  .settings > h2,
+  .settings .setcard:has([data-a="models"]) h3 {
+    margin-right: 12px;
+  }
+}
+/* 大字下清理按钮要能换行，重建说明与操作保持相邻。 */
+.index-cleanup {
+  flex-wrap: wrap;
+}
+/* 大字换行时原生 Tab 滚动可能把下沿停在半像素外，给焦点轮廓留出空间。 */
+.settings .index-cleanup > button {
+  scroll-margin-block: 8px;
+}
+.rebuild-control {
+  margin-top: 8px;
+  scroll-margin-block: 6px;
+}
+/* 窄窗按阅读顺序露出末行与按钮，避免按钮先完整露出而末行仍在屏外。 */
+@media (max-width: 740px) {
+  .rebuild-control button {
+    align-self: flex-end;
+  }
+}
+.rebuild-control small {
+  line-height: 1.55;
+}
+.rebuild-control button {
+  flex: none;
+  scroll-margin-block: 4em;
+}
 #indexState {
   margin: 8px 0;
   font-size: 12px;
   color: #596879;
 }
+/* 大字下中断和待核可能分行，不让行距沿用小字号固定值。 */
 #indexState summary {
+  line-height: 1.5;
   cursor: pointer;
   color: #895720;
 }
 .issues {
+  /* 浮动滚动条覆盖行尾时，仍要能读到拆分建议的末字。 */
+  padding-inline-end: 18px;
+  /* 大字号下固定的正文行高比汉字还小，换行后的办法需留足行距。 */
+  line-height: 1.67;
   max-height: 95px;
   overflow: auto;
   overflow-wrap: anywhere;

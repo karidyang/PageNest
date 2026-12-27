@@ -22,7 +22,7 @@ const { held } = require("./holder-session");
 const { verified, inspect, rootId, bind, load } = require("./protection");
 const hash = (data) =>
   createHash("sha256").update(JSON.stringify(data)).digest("hex");
-const tool = join(__dirname, "publish"),
+const tool = join(__dirname, "dist", "publish"),
   native = (...args) =>
     observe(() =>
       require("node:util").promisify(execFile)(tool, args, {
@@ -38,6 +38,13 @@ async function privateDir(path) {
     "请选择当前账户独有的 0700 私有目录",
   );
   return rootId(path);
+}
+// 只导出核验方。原双锁会话的创建与撤销留在迁移模块，不能凭目录名再造持有。
+const migrationOrders = new WeakMap();
+function heldUpgrade(token) {
+  const pin=migrationOrders.get(token);
+  ensure(pin && pin.intact(),"迁移独占已失效");
+  return pin;
 }
 async function hold(parent, p, fn) {
   const pid = await privateDir(parent),
@@ -113,7 +120,14 @@ async function hold(parent, p, fn) {
     };
     check.record = (file, data) =>
       check.save(file, { data, checksum: hash(data) });
-    return fn(check, async (r) => {
+    const token=Object.freeze({});
+    const intact=()=>migrationOrders.get(token)===pin && !signal.aborted && child.exitCode===null &&
+      child.signalCode===null && child.stdin.writable && child.stdout.readable &&
+      require("./private.cjs").directory(p)===profile && require("./private.cjs").directory(parent)===pid;
+    const pin=Object.freeze({profile:p,identity:profile,writer:randomUUID(),intact,verify:intact});
+    migrationOrders.set(token,pin);
+    check.order=token;
+    try { return await fn(check, async (r) => {
       await check.command(
         (floors) =>
           [
@@ -125,7 +139,7 @@ async function hold(parent, p, fn) {
           ].join(" "),
         "published",
       );
-    });
+    }); } finally { migrationOrders.delete(token); }
   });
 }
 async function record(file, data, space) {
@@ -481,27 +495,39 @@ async function finish(p, r, db, check) {
         snapshot: r.snapshot,
         ...allocation,
         time: r.time,
+        proof: hash(done),
         protocol: 4,
       },
       false,
-      async (file, data) => {
+      async (file, data, previous) => {
         // bind 会重读登记，统计和组装期间发生的变化也必须在提交时拒绝。
         ensure(
           hash(await registryState(p)) === hash(baseline || { bytes: 0 }),
           "原登记变化",
         );
+        await check();
+        const order = require("./guard");
+        const commit = order.registrationTransition(p,check.order,previous,data,"upgrade",done);
         await check.save(file, data, guard(baseline));
+        const stamp = order.registrationStamp(p);
         bound = await registryState(p);
         ensure(
           bound.digest ===
             createHash("sha256").update(JSON.stringify(data)).digest("hex"),
           "登记写入不一致",
         );
+        await check();
+        await verify("check");
+        commit(stamp);
       },
     );
     if (baseline) await space.account("logs", registry, baseline.bytes);
   }
   const registered = async () => {
+    // 中断续程同样要查到原提交，不能根据已经改名的配置补认未决 G。
+    await check();
+    const data=await load(p);
+    require("./guard").registrationTransition(p,check.order,hash(data),{data,checksum:hash(data)},"upgrade",done,true);
     const rec = (await load(p)).roots[db.id];
     ensure(
       hash(await registryState(p)) === hash(bound) &&
@@ -757,7 +783,7 @@ async function migrate(source, parent, p, authorize, witness, proof) {
     return finish(p, intent, next, check);
   });
 }
-module.exports = { migrate, resume, verifySnapshot, readRecord };
+module.exports = { migrate, resume, verifySnapshot, readRecord, heldUpgrade };
 // 旧包不会合并增量。先在私有库外保留新版全量副本和变化清单，再独立核算恢复目标。
 async function rollbackCopy(p, lib, delta, dest, confirm, deliver) {
   ensure(!lib.frozen && confirm && deliver, "需要本次冻结与交接确认");

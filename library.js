@@ -97,11 +97,72 @@ async function writeBudgeted(p, data, budget, created) {
     await h.close();
   }
 }
-async function atomic(p, data, beforeRename, budget, writes) {
+// 仅沿当前保存调用传递阶段。登记和独立清理也会替换文件，不能据此推断入库。
+const savePreparation = Symbol(), saveRecord = Symbol(), saveFinish = Symbol();
+class SaveUnconfirmed extends Error {
+  constructor(purpose) {
+    super();
+    this.finalRecord = purpose === saveRecord;
+    // 只有最终记录提交已返回，才会进入本项收尾。来源状态不能由此推断。
+    this.savedCount = purpose === saveFinish ? 1 : 0;
+  }
+}
+function propagateUnconfirmed(error) {
+  if (error instanceof SaveUnconfirmed) throw error;
+}
+// 登记的路径在改名后才出现，必须从独占创建起持有同一引用，不能事后认领同字节副本。
+async function registryWriter(t, bytes, h) {
+  const stamp = (s) => {
+    ensure(s.isFile() && s.nlink === 1n && s.ino > 0n && s.birthtimeNs > 0n &&
+      s.uid === BigInt(process.getuid()) && (s.mode & 0o7777n) === 0o600n,
+      "登记文件归属或权限异常");
+    return [s.dev, s.ino, s.birthtimeNs, s.gid].join(":");
+  };
+  const stat = () => h.stat({ bigint: true });
+  const created = await stat(), id = stamp(created);
+  ensure(created.size === 0n && stamp(await metadata.lstat(t, { bigint: true })) === id,
+    "登记临时件身份异常");
+  await h.writeFile(bytes);
+  await h.sync();
+  const flushed = await stat();
+  // 改名可正常改变 ctime。跨改名固定实体、大小和 mtime，每次回读内部仍核 ctime。
+  const version = (s) => {
+    ensure(stamp(s) === id && s.size === BigInt(bytes.length) &&
+      s.mtimeNs === flushed.mtimeNs, "登记文件已变化");
+    return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(":");
+  };
+  const initial = version(flushed);
+  return async (file) => {
+    const expected = version(await stat());
+    ensure(file !== t || expected === initial, "登记临时件已变化");
+    ensure((await fixedBytes(file, expected)).equals(bytes), "登记内容已变化");
+    // 关闭期间也可能换件。只沿用关闭前核准的版本，不能用关闭后的首次观察重新定基线。
+    const pathCurrent = async () => ensure(
+      version(await metadata.lstat(file, { bigint: true })) === expected, "登记实体已变化");
+    return {
+      async confirm() {
+        ensure(version(await stat()) === expected, "登记实体已变化");
+        await pathCurrent();
+      },
+      async afterClose(checkTarget) {
+        await pathCurrent();
+        ensure((await fixedBytes(file, expected)).equals(bytes), "登记内容已变化");
+        await checkTarget();
+        await pathCurrent();
+      },
+    };
+  };
+}
+async function atomic(p, data, beforeRename, budget, writes, purpose, binding) {
   const t = p + "." + uuid() + ".tmp";
-  let owned = !budget && !writes;
+  let owned = !budget && !writes && !binding, handle, verify, confirmTemp, published;
   try {
-    if (budget || writes)
+    if (binding) {
+      const bytes = Buffer.from(JSON.stringify(data));
+      handle = await fs.open(t, "wx", 0o600);
+      verify = await registryWriter(t, bytes, handle);
+      confirmTemp = await verify(t);
+    } else if (budget || writes)
       await writeBudgeted(t, JSON.stringify(data), budget, (h) => {
         if (writes) return writes.created(t, h);
         owned = true;
@@ -119,12 +180,31 @@ async function atomic(p, data, beforeRename, budget, writes) {
     }
     if (budget) await budget.verify();
     if (beforeRename) await beforeRename();
+    if (confirmTemp) await confirmTemp.confirm();
+    // 临时件复核也会让出执行权，登记沿革末检必须紧贴改名且不能再等待。
+    if (binding?.beforeReplace) ensure(binding.beforeReplace() === undefined, "登记顺序未确认");
     await fs.rename(t, p);
     if (writes) writes.published = true;
-    await syncDir(dirname(p), budget?.verify);
+    try {
+      await syncDir(dirname(p), budget?.verify);
+    } catch (error) {
+      // 改名已返回，目录确认失败不能证明目标未变，禁止当成普通失败重试。
+      if (purpose === saveRecord || purpose === savePreparation || purpose === saveFinish)
+        throw new SaveUnconfirmed(purpose);
+      throw error;
+    }
+    if (binding) {
+      published = await verify(p);
+      await binding();
+      await published.confirm();
+    }
   } finally {
+    // 登记异常时临时名可能已由其他实体占用，不按名称清除或回滚。
+    if (handle) await handle.close();
     if (owned) await fs.unlink(t).catch(() => {});
   }
+  // 只有原写句柄正常关闭才到这里。关错直接上抛，不能重关或继续确认。
+  if (published) await published.afterClose(binding);
 }
 async function stream(src, dest, progress = () => {}, beforeSync, writes) {
   const sha = createHash("sha256");
@@ -671,7 +751,7 @@ class Library {
     );
     await fs.access(this.root, constants.W_OK);
   }
-  async commit(edit) {
+  async commit(edit, purpose) {
     ensure(!this.frozen, "正在冻结增量，禁止写入");
     await this.check();
     const db = structuredClone(this.db);
@@ -684,7 +764,7 @@ class Library {
     db.rev++;
     db.mapping = mapping(db);
     ensure(!this.frozen, "正在冻结增量，禁止写入");
-    await atomic(join(this.root, "library.json"), envelope(db));
+    await atomic(join(this.root, "library.json"), envelope(db), undefined, undefined, undefined, purpose);
     this.db = db;
     return result;
   }
@@ -759,7 +839,7 @@ class Library {
       .update(JSON.stringify([this.db.id, f.key, f.hash, f.pending]))
       .digest("hex");
   }
-  async updateSource(key, pending) {
+  async updateSource(key, pending, purpose) {
     await this.commit((db) => {
       const a = allFiles(db).find((a) => a.key === key);
       if (pending) {
@@ -769,9 +849,9 @@ class Library {
         delete a.pending;
         delete a.signature;
       }
-    });
+    }, purpose);
   }
-  async clean(key) {
+  async clean(key, purpose) {
     const f = allFiles(this.db).find((f) => f.key === key);
     ensure(
       f?.pending && f.signature === this.sign(f),
@@ -790,8 +870,8 @@ class Library {
         await checkPrivate(dirname(hold), owner);
         await fs.rmdir(dirname(hold));
       }
-      await this.updateSource(key, { source, id });
-      return this.clean(key);
+      await this.updateSource(key, { source, id }, purpose);
+      return this.clean(key, purpose);
     }
     if (!hold) {
       ensure(
@@ -807,18 +887,19 @@ class Library {
         owner = await checkPrivate(dir);
         await syncDir(parent);
         // 先持久化定位信息，移动后即使立即退出也能从附件详情找回。
-        await this.updateSource(key, { source, id, hold, owner });
+        await this.updateSource(key, { source, id, hold, owner }, purpose);
         await checkPrivate(dir, owner);
         ensure(!(await exists(hold)), "隔离位置已占用，原件保留在原处");
         ensure((await identity(source)) === id, "原件已变化，保留原件");
         await fs.rename(source, hold);
       } catch (e) {
+        propagateUnconfirmed(e);
         if (!(await exists(hold))) {
           await fs.rmdir(dir).catch(() => {});
           if (
             allFiles(this.db).find((a) => a.key === key)?.pending?.hold === hold
           )
-            await this.updateSource(key, { source, id });
+            await this.updateSource(key, { source, id }, purpose);
         }
         throw e;
       }
@@ -863,13 +944,13 @@ class Library {
         throw Error(e.message + "，请核对隔离位置（未覆盖原路径） " + hold);
       }
       await fs.rmdir(dir).catch(() => {});
-      await this.updateSource(key, { source, id });
+      await this.updateSource(key, { source, id }, purpose);
       throw Error(e.message + "，已无覆盖恢复至 " + source);
     }
     await syncDir(dir);
     await fs.rmdir(dir);
     await syncDir(parent);
-    await this.updateSource(key, null);
+    await this.updateSource(key, null, purpose);
   }
   async recover() {
     // 中断后只自动核对，不根据磁盘清单主动删除库外文件。
@@ -918,7 +999,7 @@ class Library {
         ),
       );
   }
-  async sweep() {
+  async sweep(purpose) {
     await this.check();
     for (const f of this.db.garbage || []) {
       try {
@@ -932,9 +1013,9 @@ class Library {
         if (e.code !== "ENOENT") throw e;
       }
     }
-    await this.commit((db) => delete db.garbage);
+    await this.commit((db) => delete db.garbage, purpose);
   }
-  async clearStage(afterCrash = false) {
+  async clearStage(afterCrash = false, purpose) {
     await this.check();
     for (const f of this.db.stage || []) {
       try {
@@ -961,7 +1042,7 @@ class Library {
         if (e.code !== "ENOENT") throw e;
       }
     }
-    await this.commit((db) => delete db.stage);
+    await this.commit((db) => delete db.stage, purpose);
   }
   async save(input, progress = () => {}) {
     // 只有本次明确选择移动才登记清理任务，旧清单中待核对的移动仍沿用原签名。
@@ -971,8 +1052,8 @@ class Library {
     ensure(text.trim() || files.length, "请输入正文或添加附件");
     const old = id ? record(this.db, id) : null;
     ensure(!old?.deleted, "资料已回收");
-    if (this.db.stage) await this.clearStage();
-    if (this.db.garbage) await this.sweep();
+    if (this.db.stage) await this.clearStage(false, savePreparation);
+    if (this.db.garbage) await this.sweep(savePreparation);
     const fresh = [],
       seen = new Set();
     const prepared = files.map((f) => {
@@ -1066,7 +1147,7 @@ class Library {
           }
           return stage;
         });
-      });
+      }, savePreparation);
     try {
       for (const { a, f } of fresh) {
         try {
@@ -1130,21 +1211,28 @@ class Library {
         }
         const copies = fresh.filter((v) => v.f.copy).map((v) => v.f.copy);
         if (copies.length) db.garbage = copies;
-      });
+      }, saveRecord);
     } catch (e) {
-      if (this.db.stage) await this.clearStage().catch(() => {});
+      // 已替换时不能按旧暂存回收。回收自己若发生确认异常，也不能被先前的附件错误覆盖。
+      propagateUnconfirmed(e);
+      if (this.db.stage)
+        await this.clearStage(false, savePreparation).catch(propagateUnconfirmed);
       throw e;
     }
     const errors = [];
     for (const { a } of fresh)
       if (a.pending)
         try {
-          await this.clean(a.key);
+          await this.clean(a.key, saveFinish);
         } catch (e) {
+          propagateUnconfirmed(e);
           errors.push(a.name + " · " + e.message);
         }
     if (this.db.garbage)
-      await this.sweep().catch((e) => errors.push(e.message));
+      await this.sweep(saveFinish).catch((e) => {
+        propagateUnconfirmed(e);
+        errors.push(e.message);
+      });
     return { id: r.id, errors };
   }
   async verifyMergeFiles(rows) {
@@ -1539,6 +1627,7 @@ class Library {
   }
 }
 module.exports = {
+  SaveUnconfirmed,
   fixedBytes,
   mapping,
   envelope,

@@ -86,8 +86,8 @@ function parse(s) {
     throw new ModelError("模型未返回有效 JSON，请检查模型与接口");
   }
 }
-async function request(url, body, key, signal) {
-  const r = await fetch(url, {
+async function request(url, body, key, signal, authorize) {
+  const options = {
     method: body ? "POST" : "GET",
     redirect: "error",
     signal,
@@ -96,7 +96,11 @@ async function request(url, body, key, signal) {
       ...(key ? { Authorization: "Bearer " + key } : {}),
     },
     body: body && JSON.stringify(body),
-  });
+  };
+  // 先结束序列化，再作本次交付的同步裁决，避免等待期间的旧授权进入请求。
+  authorize?.();
+  signal.throwIfAborted();
+  const r = await fetch(url, options);
   if (!r.ok) {
     await r.body?.cancel();
     throw new ModelError(
@@ -169,14 +173,19 @@ function payload(item, db, prepared) {
     .map(({ id, name }) => ({ id, name }));
   return { data, candidates };
 }
-async function generate(mode, c, key, input, signal) {
+async function generate(mode, c, key, input, signal, authorize) {
   const messages = [
     { role: "system", content: instruction },
     { role: "user", content: JSON.stringify(input) },
   ];
   let output;
   if (mode === "cli")
-    output = await cli(c, instruction + "\n" + messages[1].content, signal);
+    output = await cli(
+      c,
+      instruction + "\n" + messages[1].content,
+      signal,
+      authorize,
+    );
   else {
     const local = mode === "ollama";
     const r = await request(
@@ -189,6 +198,7 @@ async function generate(mode, c, key, input, signal) {
       },
       key,
       signal,
+      authorize,
     );
     output = local ? r?.message?.content : r?.choices?.[0]?.message?.content;
   }
@@ -376,7 +386,19 @@ class Providers {
       if (mode === "cli" && c.adapter !== "custom")
         network = await cliNetwork(c, this.resolveProxy, ctl.signal);
       // CLI 代理解析也可能等待授权，直到实际交付前都要允许撤回。
-      await prepared?.revalidate?.();
+      let authorize;
+      if (include) {
+        check(
+          typeof prepared?.revalidate === "function" &&
+            typeof prepared.authorize === "function",
+          "缺少附件授权，本次未发送",
+        );
+        await prepared.revalidate();
+        // 只接受同步肯定结果。凭据留在闭包里，不能进入模型载荷或 CLI 参数。
+        authorize = () =>
+          check(prepared.authorize() === true, "附件已失效，本次未发送");
+        authorize();
+      }
       ctl.signal.throwIfAborted();
       const result = await generate(
         mode,
@@ -384,6 +406,7 @@ class Providers {
         key,
         input,
         ctl.signal,
+        authorize,
       );
       ctl.signal.throwIfAborted();
       if (action === "test") return network ? { network: network.label } : true;

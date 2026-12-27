@@ -13,6 +13,8 @@
 #include <limits.h>
 #include <poll.h>
 #include <time.h>
+#include <sys/acl.h>
+#include <sys/socket.h>
 #import <Foundation/Foundation.h>
 
 // f_bavail 只描述普通用户可用的文件系统块。另查用户和新文件继承组的配额，查询失败绝不按无限额处理。
@@ -406,7 +408,62 @@ static int publishRequest(enum requestKind kind,const char *path,const char *fol
      renameatx_np(dir,name,dir,dest,RENAME_EXCL|RENAME_NOFOLLOW_ANY)||fsync(dir))return 81;
   return 0;
 }
+
+// 只接受内核身份的规范十进制原文，避免截断、符号或尾随字符被当成同一对象。
+static int configNumber(unsigned long long value,const char *text){
+  char decimal[32];
+  int n=snprintf(decimal,sizeof decimal,"%llu",value);
+  return n>0&&n<(int)sizeof decimal&&!strcmp(decimal,text);
+}
+static int configPrivate(int fd,const char *path,struct stat *s){
+  char actual[PATH_MAX];
+  if(fstat(fd,s)||!S_ISDIR(s->st_mode)||s->st_uid!=getuid()||(s->st_mode&07777)!=0700||
+     !trusted(fd)||fcntl(fd,F_GETPATH,actual)<0||strcmp(actual,path))return 0;
+  // 权限位不能排除额外授权。仅接受有效目录上明确没有扩展 ACL 的结果。
+  errno=0;
+  acl_t acl=acl_get_fd_np(fd,ACL_TYPE_EXTENDED);
+  if(acl){acl_free(acl);return 0;}
+  return errno==ENOENT;
+}
+static int configMatch(char **v,struct stat *mapped){
+  // 先查继承位，防止缺映射时独开核身意外复用 3。核身引用绝不参与加锁。
+  int flags=fcntl(3,F_GETFL);
+  if(flags<0||(flags&O_ACCMODE)!=O_RDONLY||(flags&O_EVTONLY)||
+     !configPrivate(3,v[2],mapped)||!configNumber(mapped->st_dev,v[3])||
+     !configNumber(mapped->st_ino,v[4]))return 0;
+  int fd=open(v[2],O_RDONLY|O_DIRECTORY|O_NOFOLLOW_ANY|O_CLOEXEC);
+  if(fd<0)return 0;
+  struct stat path;
+  char canonical[PATH_MAX];
+  int match=configPrivate(fd,v[2],&path)&&path.st_dev==mapped->st_dev&&
+    path.st_ino==mapped->st_ino&&path.st_gid==mapped->st_gid&&
+    realpath(v[2],canonical)&&!strcmp(canonical,v[2]);
+  return close(fd)==0&&match;
+}
+static int configLockV1(int n,char **v){
+  if(n!=6||v[2][0]!='/'||!v[2][1]||strlen(v[2])>=PATH_MAX||
+     strlen(v[5])!=32||strspn(v[5],"0123456789abcdef")!=32)return 64;
+  // 仅通过本地私有管道回执，不向重定向的常规文件写入。
+  struct stat out,before,after;
+  struct sockaddr_storage addr;
+  socklen_t len=sizeof addr;
+  if(!getuid()||getuid()!=geteuid()||getgid()!=getegid()||fstat(STDOUT_FILENO,&out)||
+     !(S_ISFIFO(out.st_mode)||(S_ISSOCK(out.st_mode)&&
+       !getsockname(STDOUT_FILENO,(struct sockaddr *)&addr,&len)&&addr.ss_family==AF_UNIX))||
+     !configMatch(v,&before))return 70;
+  // 父端保留同一打开引用。即使回执失败也不能主动解锁，否则父端持有期失效。
+  int rc=flock(3,LOCK_EX|LOCK_NB);
+  int err=rc==0?0:errno;
+  if(!configMatch(v,&after)||after.st_gid!=before.st_gid)return 70;
+  if(rc!=0&&!(rc==-1&&err==EWOULDBLOCK))return 71;
+  char frame[128];
+  int count=snprintf(frame,sizeof frame,"config-lock-v1 %s %s %s %s\n",
+    v[5],v[3],v[4],rc==0?"locked":"busy");
+  if(count<1||count>=(int)sizeof frame||write(STDOUT_FILENO,frame,(size_t)count)!=count)return 74;
+  return rc==0?0:75;
+}
 int main(int n,char **v) {
+  if(n>1&&!strcmp(v[1],"config-lock-v1"))return configLockV1(n,v);
   if(n==6&&!strcmp(v[1],"clear-request"))return publishRequest(Clear,v[2],v[3],v[4],v[5]);
   if(n==6&&!strcmp(v[1],"guard-request"))return publishRequest(Guard,v[2],v[3],v[4],v[5]);
   if(n==6&&!strcmp(v[1],"cancel-request"))return publishRequest(Cancel,v[2],v[3],v[4],v[5]);

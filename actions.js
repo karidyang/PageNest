@@ -33,15 +33,30 @@ const call = async (cmd, arg, session = accessToken) => {
   }
   const result = await desktop.request(cmd, arg, session);
   if (session !== accessToken) throw Error("资料库会话已变化");
+  // 只有主进程这条明确的预览应答代表整库禁读，传输异常或单件拒权没有这个含义。
+  if (
+    cmd === "preview" &&
+    result.error === "索引已停用，不能读取附件预览" &&
+    Object.keys(result).length === 1
+  )
+    throw Error(result.error, { cause: previewStopped });
   return unwrap(result);
 };
 async function switchLibrary(cmd, arg) {
   if (switching) return;
   if (modal === "capture") return msg("请先保存或取消当前收集");
   switching = true;
+  recycling = null;
+  if (timer?.recycle) clearNotice();
+  settingsView?.clear();
+  settingsView = undefined;
   lookupToken++;
   clearTimeout(lookupTimer);
-  if (modal === "search") $("matches").innerHTML = "";
+  if (modal === "search") {
+    // 缺区页码同样来自旧库，不能等切换结果返回后才撤下。
+    $("matches").innerHTML = "";
+    $("indexState").innerHTML = "";
+  }
   let reply;
   try {
     reply = await desktop.request(cmd, arg, accessToken);
@@ -51,6 +66,7 @@ async function switchLibrary(cmd, arg) {
   }
   switching = false;
   if (!reply.data && modal === "search") lookup();
+  if (!reply.data && page === "settings") render();
   ready(unwrap(reply));
 }
 let migrationToken;
@@ -75,7 +91,10 @@ window.addEventListener("unhandledrejection", (e) => {
   e.preventDefault();
 });
 function sync(db) {
+  // 撤销或换版后即使旧提示尚未到期，也不能把它留在新资料旁。
+  if (timer?.recycle && db !== settings) clearNotice();
   settings = db;
+  settingsView?.onSync();
   projects = db.projects;
   folders = db.folders;
   items = db.items;
@@ -119,7 +138,6 @@ function ready(s) {
   device.lib = {
     path: s.root,
     free: s.free == null ? null : gb(s.free),
-    snapshotTime: s.snapshotTime,
   };
   let last = {};
   try {
@@ -264,8 +282,11 @@ async function applyPlan() {
 }
 async function undoAI(session = accessToken, batch = settings.undo?.batch) {
   const { db, count, errors } = await call("undo", { batch }, session);
+  const changed = db.rev !== settings.rev;
   sync(db);
   render();
+  // 撤销可与快捷搜索交错。底页重绘不更新搜索框，不能让旧片段等到下一轮。
+  if (changed && modal === "search") lookup();
   msg(
     "已撤销 " +
       count +
@@ -284,7 +305,56 @@ async function move(r, p, dir) {
   render();
   msg("已移至 " + pathName(p, dir));
 }
+let recycling;
+// 旧框即使重新打开也不能重投尚未核实的同一条记录。同步新快照后由新对象重新判断。
+const recycleTargets = new WeakMap(), unverifiedMoves = new WeakSet();
+function moveWarning(restore, error, keepFocus = false) {
+  // 错误可能含正文或路径。只引用固定的可公开反馈，是否写入仍须靠资料回执确认。
+  const reason = restore
+    ? error === "索引已隔离，无法恢复，请核对资料库状态" ? error + "。" : ""
+    : error === "资料预检未通过" || error === "登记尚未确认" ? error + "。" : "";
+  const text = reason + (restore
+    ? "恢复结果未确认。请重新打开本库，核对资料和回收站，勿重复操作。"
+    : "回收结果未确认。请重新打开本库，核对资料、回收站和索引状态，勿重复回收。");
+  // 等待撤销时用户可能已经移走焦点，此时只在原页报告，不抢键盘输入。
+  if (keepFocus) {
+    msg(text);
+    timer.recycle = true;
+    const toast = $("toast"), origin = document.activeElement;
+    toast.classList.add("recycle");
+    // 用户正在别处操作，短时消失会让键盘来不及回读。仅保留核对文字，绝不延长撤销。
+    clearTimeout(timer.timeout);
+    const dismiss = document.createElement("button");
+    dismiss.className = "outline";
+    dismiss.textContent = "关闭提示";
+    dismiss.setAttribute("aria-description", text);
+    dismiss.onclick = () => {
+      if (!dismiss.isConnected) return;
+      const back = document.activeElement === dismiss;
+      clearNotice();
+      if (back && !modal && origin.isConnected) origin.focus();
+    };
+    toast.append(dismiss);
+    return;
+  }
+  // 背景提示在弹窗中不可达。保留原确认框，撤掉提交能力，按住回车也不能直接关掉错误。
+  if (!restore && modal === "delete") {
+    const footer = $("overlay").querySelector(".actions");
+    footer.lastElementChild.disabled = true;
+    footer.querySelector('[data-a="close"]').textContent = "关闭";
+    footer.insertAdjacentHTML("beforebegin", '<p class="detailtext" id="moveWarning" role="alert" tabindex="-1"></p>');
+  } else {
+    openDialog("moveCheck", "请核对资料库",
+      '<p class="detailtext" id="moveWarning" role="alert" tabindex="-1"></p>' + btn("close", "关闭"));
+  }
+  const warning = $("moveWarning");
+  warning.textContent = text;
+  for (const b of $("overlay").querySelectorAll('[data-a="close"]'))
+    b.setAttribute("aria-describedby", warning.id);
+  warning.focus();
+}
 async function recycle(r, cmd, session = accessToken) {
+  if (unverifiedMoves.has(r)) return moveWarning(cmd === "restore");
   if (cmd === "del") {
     openDialog(
       "delete",
@@ -296,6 +366,7 @@ async function recycle(r, cmd, session = accessToken) {
         " 个附件，可在回收站恢复。</p>" +
         footer("trashIt:" + r.id, "移入回收站"),
     );
+    recycleTargets.set($("overlay").firstElementChild, r);
     return;
   }
   if ((r.p >= 0 && !projects[r.p]) || (r.dir && !directory(r.dir))) {
@@ -310,16 +381,39 @@ async function recycle(r, cmd, session = accessToken) {
     );
     return;
   }
-  sync(
-    await call(
-      "restore",
-      { id: r.id, p: r.p, dir: r.dir, deleted: r.deleted, moveRev: r.moveRev },
-      session,
-    ),
-  );
-  closeDialog();
-  render();
+  const owner = settings, version = owner.rev, screen = $("body").firstElementChild,
+    dialog = $("overlay").firstElementChild, round = dialogRound, focus = document.activeElement;
+  const { id, p, dir, deleted, moveRev } = r;
+  unverifiedMoves.add(r);
+  let db, error;
+  try {
+    db = await call("restore", { id, p, dir, deleted, moveRev }, session);
+  } catch (failure) {
+    error = failure?.message;
+  }
+  if (switching || session !== accessToken || owner !== settings || version !== owner.rev ||
+      get(id) !== r || r.deleted !== deleted || r.moveRev !== moveRev) return;
+  // 无弹窗时发起的撤销也可能跨过一次完整的打开和关闭，不能只看当前弹窗是否为空。
+  const current = screen === $("body").firstElementChild && round === dialogRound &&
+    dialog === $("overlay").firstElementChild && !timer;
+  const row = Array.isArray(db?.items) && db.items.find(v => v?.id === id);
+  if (db?.id !== owner.id || db.rev !== version + 1 || row?.deleted !== false ||
+      row.moveRev !== moveRev + 1 || row.p !== p || row.dir !== dir) {
+    if (current) moveWarning(true, error, !dialog && focus !== document.activeElement);
+    return;
+  }
+  const returnFocus = current && document.activeElement === focus;
+  sync(db);
+  if (current) closeDialog();
+  render(false, true);
+  if (!current) return;
   msg("已恢复至 " + pathName(r.p, r.dir));
+  timer.recycle = true;
+  $("toast").classList.add("recycle");
+  // 只在原焦点随旧控件一并消失时回访。设置、详情或筛选页可能没有恢复后的资料行。
+  if (returnFocus && document.activeElement === document.body)
+    ($("body").querySelector('[data-a="detail:' + id + '"]') ||
+      $("head").querySelector('[data-a="search"]'))?.focus();
 }
 async function purge() {
   const s = await call("purge", purgeIds);
@@ -360,7 +454,17 @@ async function extra(cmd, x) {
       await change("prefill");
       render();
       break;
-    case "rollbackCopy":
+    case "rollbackCopy": {
+      // 展示凭据只对当前设置页有效，回退本身仍由主进程核验原件和完整快照。
+      const view = settingsView;
+      if (!view?.available || !view.current()) return;
+      try {
+        await call(cmd);
+      } finally {
+        if (view.current()) render();
+      }
+      break;
+    }
     case "backup": {
       const s = await call(cmd);
       if (s) msg(s);
@@ -373,15 +477,50 @@ async function extra(cmd, x) {
       break;
     }
     case "trashIt": {
-      await change("del", { id: +x });
-      closeDialog();
-      render();
-      const r = get(x),
-        { deleted, moveRev } = r;
+      const id = +x, owner = settings, session = accessToken, before = get(id);
+      const dialog = $("overlay").firstElementChild, version = owner.rev,
+        screen = $("body").firstElementChild;
+      if (!session || switching || modal !== "delete" || !dialog || !before || before.deleted ||
+          recycleTargets.get(dialog) !== before || unverifiedMoves.has(before) ||
+          recycling?.owner === owner) return;
+      unverifiedMoves.add(before);
+      const task = recycling = { owner };
+      let reply;
+      try {
+        reply = await desktop.request("del", { id }, session);
+      } catch {
+        // 只收到停发通知也无法确认资料结果。失答不得自动重发或提供猜测的撤销。
+      }
+      if (recycling !== task) return;
+      recycling = null;
+      if (switching || session !== accessToken || settings !== owner ||
+          version !== owner.rev || get(id) !== before) return;
+      const sameDialog = modal === "delete" && $("overlay").firstElementChild === dialog &&
+        screen === $("body").firstElementChild;
+      const db = reply?.data;
+      const r = Array.isArray(db?.items) && db.items.find(row => row?.id === id);
+      if (reply?.error || !db || db.id !== owner.id || db.rev !== version + 1 ||
+          !Number.isSafeInteger(r?.deleted) || r.deleted <= 0 || r.moveRev !== before.moveRev + 1 ||
+          !Array.isArray(r.files) || !Array.isArray(r.removed)) {
+        if (sameDialog) moveWarning(false, reply?.error);
+        return;
+      }
+      const returnFocus = sameDialog && dialog.contains(document.activeElement);
+      const stamp = reply.recycleCleanup;
+      const warning = stamp?.state === "unconfirmed" && stamp.token === session &&
+        stamp.id === id && stamp.rev === db.rev && Number.isSafeInteger(stamp.generation) &&
+        stamp.generation > 0 && stamp.generation >= indexGeneration;
+      // 回包先到或独立通知缺失时同样撤回旧视图，重复同代沿用原去重规则。
+      if (warning) disableIndex(stamp);
+      sync(db);
+      if (sameDialog) closeDialog();
+      render(false, true);
+      if (!sameDialog) return;
+      const { deleted, moveRev } = r;
       msg(
-        "已回收 1 条资料，含 " +
-          (r.files.length + r.removed.length) +
-          " 个附件",
+        (warning ? "1 条资料已移入回收站，含 " : "已回收 1 条资料，含 ") +
+          (r.files.length + r.removed.length) + " 个附件" +
+          (warning ? "。索引清理未确认，可能有残留。无需重复回收。" : ""),
         "restore:" + x,
         (session) => {
           const current = get(x);
@@ -393,6 +532,14 @@ async function extra(cmd, x) {
             return recycle(current, "restore", session);
         },
       );
+      timer.recycle = true;
+      $("toast").classList.add("recycle");
+      if (warning) $("toast").insertAdjacentHTML("beforeend", btn("go:settings", "到设置核对"));
+      // 先落在无动作的状态上，松开或继续按确认键都不会误撤销。再按一次 Tab 才到撤销。
+      if (returnFocus && document.activeElement === document.body) {
+        $("toast").tabIndex = -1;
+        $("toast").focus({ preventScroll: true });
+      }
       break;
     }
     case "reveal":
@@ -489,44 +636,84 @@ function attachmentList(r) {
   );
 }
 let previewGeneration = 0;
+const stoppingHere = new Map();
 let indexGeneration = -1;
+let lastDisabled, retryAdvance;
+// 重试确认可能晚于用户的新查询。只有这次非撤权的推进允许原请求继续核对。
+function sameReadGeneration(generation) {
+  return generation === indexGeneration ||
+    (retryAdvance && retryAdvance.session === accessToken &&
+      retryAdvance.from === generation && retryAdvance.to === indexGeneration);
+}
+let settingsView;
+const previewStopped = Symbol();
+const withdrawnPreviews = new WeakMap();
 function disableIndex(stamp) {
   // 同库重开会更换会话，原地重建只推进代次。两者都要核对，重复事件也不能取消新任务。
   if (
     !stamp ||
     stamp.token !== accessToken ||
     !Number.isSafeInteger(stamp.generation) ||
-    stamp.generation <= indexGeneration
+    stamp.generation < indexGeneration ||
+    (lastDisabled && lastDisabled.token === accessToken && lastDisabled.generation === stamp.generation)
   )
     return;
+  // 控制答复先到时，同代首个禁读仍有效。只有已执行过的撤回可以去重。
+  lastDisabled = { token: accessToken, generation: stamp.generation };
+  retryAdvance = undefined;
   indexGeneration = stamp.generation;
+  revokeIndexView();
+  return true;
+}
+function revokeIndexView() {
   // 已发出的预览或检索响应可能晚于清空确认到达，先让旧视图与模型任务失效。
   previewGeneration++;
   lookupToken++;
   clearTimeout(lookupTimer);
   stopAnalysis();
-  if (modal === "search") lookup();
+  if (modal === "search") {
+    if ($("indexState").contains?.(document.activeElement)) $("q").focus();
+    $("indexState").innerHTML = "";
+    lookup();
+  }
   if (modal === "detail") closeDialog();
 }
-desktop.indexDisabled(disableIndex);
+desktop.indexDisabled((stamp) => {
+  const revoked = disableIndex(stamp);
+  // 主动停建应答可能丢失，独立通知也须使仍在底页的设置重新核对登记。
+  if (revoked && settingsView?.attached())
+    refreshSettingsStatus();
+});
 function loadAttachments(r) {
   // 延迟展开属于建卡时的会话，不能在 toggle 到达时借用新库对同名键的权限。
   const generation = previewGeneration,
+    index = indexGeneration,
+    search = lookupToken,
+    detail = modal === "detail",
     token = accessToken,
     rev = settings.rev;
-  for (const f of r.files) {
-    const el = $("file-" + f.key);
+  for (const [position, f] of r.files.entries()) {
+    const { key, hash } = f;
+    const el = $("file-" + key);
     const load = async () => {
-      const stale = () =>
+      const staleOwner = () =>
         switching ||
         generation !== previewGeneration ||
-        !el.isConnected ||
+        panel.isConnected === false ||
+        !sameReadGeneration(index) ||
+        search !== lookupToken ||
+        (detail &&
+          (modal !== "detail" || working !== r.id || get(working) !== r)) ||
+        r.files[position] !== f ||
+        key !== f.key ||
+        hash !== f.hash ||
         token !== accessToken ||
         rev !== settings.rev;
-      if (stale()) return;
+      const writable = () => el.isConnected && el === $("file-" + key);
+      if (staleOwner() || !writable()) return;
       try {
         const t = await call("preview", { key: f.key, token, rev });
-        if (stale()) return;
+        if (staleOwner() || !writable()) return;
         el.innerHTML = isText(f.name)
           ? textView(f.name, t)
           : isImg(f.name)
@@ -535,12 +722,33 @@ function loadAttachments(r) {
               '<p class="small">此类文件请用系统默认应用打开。</p>';
         const img = el.querySelector("img");
         if (img)
-          img.onerror = () => (el.textContent = "图片无法预览，请用系统打开");
+          img.onerror = () => {
+            if (staleOwner() || !writable() || img !== el.querySelector("img"))
+              return;
+            panel.querySelector?.(".hitContext")?.remove();
+            el.textContent = "图片无法预览，请用系统打开";
+          };
       } catch (e) {
-        if (stale()) return;
-        // 命中停建保护只说明预览被拒，不能据此诱导用户重新关联原件。
-        if (e.message === "索引已停用，不能读取附件预览") {
+        if (staleOwner()) return;
+        if (!writable()) {
+          // 逐件撤回只终止正文写入。仅原面板仍持有本轮替换的提示时，整库禁读仍有效。
+          const marker = withdrawnPreviews.get(el);
+          if (
+            detail &&
+            e.cause === previewStopped &&
+            panel.isConnected &&
+            marker &&
+            marker === $("file-" + key)
+          )
+            revokeIndexView();
+          return;
+        }
+        // 片段在预览容器外，替换卡片正文时也须撤回它。
+        panel.querySelector?.(".hitContext")?.remove();
+        // 预览拒读可能先于停建通知。立即撤下同窗其他副本，但不能猜测主进程代次。
+        if (e.cause === previewStopped) {
           el.innerHTML = '<p class="small">' + esc(e.message) + "</p>";
+          if (detail) revokeIndexView();
           return;
         }
         el.innerHTML =
@@ -699,7 +907,7 @@ function updateMove() {
         ? "合成"
         : "保存";
   const label = how + " " + count + " 条";
-  $("moveNote").innerHTML =
+  $("moveNote").innerHTML = $("saveStatus")?.dataset.attachmentReview ? "" :
     (n
       ? '<div class="movebox ' +
         (moving ? "" : "copy-note") +
@@ -734,7 +942,8 @@ function updateMove() {
         (n ? "" : " · " + esc(route)) +
         "</small>"
       : "");
-  $("saveBtn").textContent = n
+  if ($("saveChecked")) $("saveChecked").disabled = !!draft.length;
+  if (!$("saveStatus")?.dataset.attachmentReview) $("saveBtn").textContent = n
     ? label +
       " · " +
       (moving ? "移动 " + n + " 个原件" : "复制 " + n + " 个文件")
@@ -749,7 +958,120 @@ function updateMove() {
 desktop.progress((s) => {
   if ($("progress")) $("progress").textContent = s;
 });
+// 逐条结论必须与原批次和旧回包同时吻合。总数、错误文字和附件次序都不能补齐缺项。
+function checkedSaveReview(reply, count) {
+  const exact = (v, ...keys) => v && typeof v === "object" && !Array.isArray(v) &&
+    Reflect.ownKeys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
+  const review = reply.saveReview;
+  if (!exact(review, "phase", "states", "savedCount")) return;
+  const { phase, states, savedCount } = review;
+  if (!["save", "registration"].includes(phase) || !Number.isSafeInteger(savedCount) ||
+      !Array.isArray(states) || states.length !== count || Reflect.ownKeys(states).length !== count + 1) return;
+  let entered = count, saved = 0;
+  while (entered && states[entered - 1] === "unprocessed") entered--;
+  if (!entered) return;
+  for (let j = 0; j < count; j++) {
+    if (!Object.hasOwn(states, j)) return;
+    if (j >= entered) continue;
+    if (states[j] === "saved") saved++;
+    else if (states[j] !== (phase === "save" && j === entered - 1 ? "unknown" : "failed")) return;
+  }
+  if (saved !== savedCount) return;
+  if (phase === "registration" && saved) {
+    const old = reply.saveOutcome;
+    if (!exact(reply, "error", "saveReview", "saveOutcome") ||
+        !exact(old, "state", "savedCount") || old.state !== "registrationPending" ||
+        old.savedCount !== saved) return;
+  } else if (!exact(reply, "error", "saveReview")) return;
+  return review;
+}
+// 原因文案不能证明写入阶段。保护跟随本框，附件建议重画 moveNote 时仍须保留。
+function saveProblem(box, session, reason, outcome, count, plain, routes, detail) {
+  const shape = outcome && typeof outcome === "object" && !Array.isArray(outcome)
+    ? Object.keys(outcome).sort().join(",") : "";
+  const notStarted = shape === "state" && outcome.state === "notStarted";
+  const pending = shape === "savedCount,state" && outcome.state === "registrationPending" &&
+    Number.isSafeInteger(outcome.savedCount) && outcome.savedCount > 0 && outcome.savedCount <= count;
+  const review = !pending && !notStarted && plain;
+  const facts = pending ? "已确认保存 " + outcome.savedCount + " 条，登记结果未确认。" +
+    (outcome.savedCount < count ? "其余条目的保存结果未确认。" : "") : "";
+  const advice = notStarted ? "本次保存尚未开始。请核对原因后再保存。"
+    : pending ? facts +
+      "请勿重复保存。请复制草稿，核对资料和登记后再单独处理未保存的条目。"
+    : "保存结果未确认。当前列表可能尚未更新，请勿直接重发。" +
+      (review ? "请另行核对原笔记，确定未保存后再解除限制。如有新增附件，请先移除新增附件。"
+        : "请复制草稿并逐项核对，关闭后仅单独处理确认未保存的条目。");
+  if (!notStarted) {
+    box.dataset.blocked = "1";
+    $("saveBtn").disabled = true;
+  }
+  if (routes && !notStarted) {
+    // 收尾未确认时可能已经入库。只展示回包给出的事实，不从原因文字推算结果。
+    box.dataset.attachmentReview = "1";
+    // 附件答复已锁定，继续提示回车确认会让用户误以为仍可提交。
+    document.querySelector(".form-capture .actions small").textContent = "仅保存在本机";
+    // 核对期间不能重投，改稿重画时也要保留状态，避免把旧的重试计划当成可执行操作。
+    $("saveBtn").textContent = "待核对";
+    // 让快捷键、答复焦点和 Tab 回访指向唯一的滚动区，避免整份明细与焦点提示重复播报。
+    const heading = "核对明细共 " + routes.length + " 组";
+    const guide = "请先复制草稿，再关闭收集框，重新打开资料库逐件核对资料和原件。请勿重复提交。";
+    box.role = "region";
+    box.tabIndex = 0;
+    box.scrollTop = 0;
+    $("moveNote").textContent = "";
+    if (detail) {
+      // 入库凭据不证明原件去向。沿用原框的锁定和焦点，只给一次核对指引。
+      const labels = { saved: "已入库", failed: "处理失败，需核对", unknown: "结果待核对", unprocessed: "未处理" };
+      const summary = "已入库 " + detail.savedCount + " 条（仅计已确认项）。" +
+        (detail.phase === "registration" ? "登记结果未确认。" : "");
+      box.ariaLabel = summary + heading + "。" + guide;
+      box.innerHTML = '<div class="liberr">' + esc(summary) +
+        '<strong>' + heading + '，见下方。</strong>' + guide +
+        '<div class="detailtext">提交时的附件和目标位置<br>' +
+        routes.map((files, j) => "第 " + (j + 1) + " 条 · " + labels[detail.states[j]] +
+          "<br>" + files.join("<br>")).join("<br>") +
+        "<br>本机资料库 · " + esc(device.lib.path) + "</div></div>";
+      return box.focus();
+    }
+    // 旧原因可能要求先重开，草稿会丢失。只用结构化凭据报数，把原话与操作顺序分开。
+    const summary = facts || "本次保存或登记结果仍待核对。";
+    box.ariaLabel = summary + heading + "，可展开。" + guide;
+    box.innerHTML = '<div class="liberr">' + esc(summary) + guide +
+      '<details class="sources"><summary>提交时的附件和目标位置（共 ' + routes.length + ' 组）</summary><div>' +
+      routes.flatMap((files, j) => files.map(f => "第 " + (j + 1) + " 条 · " + f)).join("<br>") +
+      "<br>本机资料库 · " + esc(device.lib.path) + "</div></details>" +
+      '<details><summary>详细说明（操作顺序以上方为准）</summary>' +
+      '<div class="detailtext">' + esc(reason) + '</div></details></div>';
+  } else {
+    // 预检已结束，回车确认不再适用。标记随本次提示一起清空，避免影响下一次提交。
+    const preflight = routes && notStarted;
+    if (preflight)
+      document.querySelector(".form-capture .actions small").textContent = "仅保存在本机";
+    // 仅明确未开始的新笔记共用预检展示，结果未知时仍须人工核对。
+    const errorClass = preflight ? "liberr attachment-preflight"
+      : plain && notStarted ? "liberr note-preflight" : "liberr";
+    box.innerHTML = '<div class="' + errorClass + '">' + esc(advice) + '<div class="detailtext">' +
+      esc(reason) + '</div></div>' + (review
+        ? '<button type="button" class="outline" id="saveChecked">我已另行核实本条未保存，允许再次保存</button>' : "");
+  }
+  if (review) {
+    const button = $("saveChecked");
+    button.onclick = () => {
+      // 未知批次没有逐件凭据，单条核对不能放开整批重投。
+      if (session !== accessToken || modal !== "capture" || switching || discarding ||
+          saving || box !== $("saveStatus") || button !== $("saveChecked")) return;
+      if (draft.length || loading.get($("files"))) return;
+      delete box.dataset.blocked;
+      $("saveBtn").disabled = false;
+      box.textContent = "已按你的核对恢复保存，尚未重新提交。";
+    };
+  }
+  box.focus();
+}
 async function save() {
+  const box = $("saveStatus"), session = accessToken;
+  if (modal !== "capture" || !box || !session || switching || discarding) return;
+  if (box.dataset.blocked) return box.focus();
   if (saving || loading.get($("files"))) return msg("正在处理文件");
   const text = $("text").value,
     note = $("note").value,
@@ -792,6 +1114,11 @@ async function save() {
       })),
     };
   });
+  // 草稿可继续编辑，核对时必须保留发出请求那一刻的来源和分组目标。
+  const library = device.lib, libraryId = settings.id, root = library?.path;
+  const routes = inputs.some(v => v.files.length) ? groups.map((g, j) => g.files.map((f) =>
+    esc(f.source || f.name) + " → " + esc(pathName(inputs[j].p, inputs[j].dir))
+  )) : null;
   const n = freshFiles().length,
     copies = draft.filter((f) => f.clip).length,
     moving = transfer === "move";
@@ -799,15 +1126,51 @@ async function save() {
   $("overlay").inert = true;
   $("guard").innerHTML =
     '<div class="cover"><section class="dialog"><h2>正在保存</h2><p id="progress">核对资料和可用空间…</p><button class="outline" id="stop">取消未提交的操作</button></section></div>';
-  const session = accessToken;
   $("stop").onclick = () => desktop.cancel(session);
-  let response;
+  box.dataset.waiting = "1";
+  box.textContent = "";
+  const current = () => box === $("saveStatus") && modal === "capture" &&
+    session === accessToken && !switching &&
+    library === device.lib && libraryId === settings.id && root === device.lib?.path;
+  let reply, rejected;
   try {
-    response = await call("save", inputs);
+    reply = await desktop.request("save", inputs, session);
+  } catch (error) {
+    rejected = typeof error?.message === "string" && error.message || "未收到保存答复";
   } finally {
-    saving = false;
-    $("guard").innerHTML = "";
-    $("overlay").inert = false;
+    if (box === $("saveStatus") && modal === "capture") {
+      delete box.dataset.waiting;
+      saving = false;
+      $("guard").innerHTML = "";
+      $("overlay").inert = false;
+      if (!current()) {
+        box.dataset.blocked = "1";
+        $("saveBtn").disabled = true;
+      }
+    }
+  }
+  if (!current()) return;
+  const response = reply?.data, indexes = new Set();
+  const unique = (v) => Number.isInteger(v?.index) && v.index >= 0 && v.index < inputs.length &&
+    !indexes.has(v.index) && indexes.add(v.index);
+  // 顶层错误与正常逐项回包分开处理，矛盾或残缺答复不能用来解锁。
+  const top = !Array.isArray(reply) && typeof reply?.error === "string" && reply.error.trim() && !("data" in reply);
+  // 矛盾的新字段不能借正常 data 或 notStarted 放开保存。旧回包仍按原约定处理。
+  if (reply && typeof reply === "object" && "saveReview" in reply) {
+    const detail = top && routes && libraryId && root && checkedSaveReview(reply, inputs.length);
+    saveProblem(box, session, "未收到有效的逐条核对结果。", null, inputs.length, false, routes, detail);
+    return;
+  }
+  if (!response || "error" in reply || "saveOutcome" in reply ||
+      !Array.isArray(response.db?.items) || !Array.isArray(response.result) ||
+      !Array.isArray(response.errors) ||
+      !response.result.every(v => unique(v) && Array.isArray(v.errors) &&
+        response.db.items.some(r => r?.id === v.id && Array.isArray(r.files))) ||
+      !response.errors.every(v => unique(v) && typeof v.message === "string") ||
+      (!response.errors.length && response.result.length !== inputs.length)) {
+    saveProblem(box, session, rejected || typeof reply?.error === "string" && reply.error || "未收到有效保存答复",
+      top ? reply.saveOutcome : null, inputs.length, !working && inputs.length === 1 && !inputs[0].files.length, routes);
+    return;
   }
   const { db, result, errors } = response;
   sync(db);
@@ -1147,87 +1510,496 @@ async function confirmSplit(r) {
   }
 }
 let lookupToken = 0,
-  lookupTimer;
-function lookup() {
-  if (switching || !accessToken) return;
-  const input = $("q"),
-    token = ++lookupToken,
-    q = input.value.trim().toLowerCase();
+  lookupTimer,
+  queryIssued = 0,
+  queryApplied = 0;
+const lookupDetails = new WeakMap();
+const blockedQuery = (r) => r.failed || r.paused || r.awaiting || r.residual;
+// 计入数排除部分待核记录。只有本轮查询明确还有工作，才安排下一次检查。
+const queryWorking = (r) => !blockedQuery(r) && r.working === true;
+function validProgress(r) {
+  return Number.isSafeInteger(r.done) && r.done >= 0 &&
+    Number.isSafeInteger(r.total) && r.total >= r.done && Array.isArray(r.errors);
+}
+function indexProgress(r, when = "当前") {
+  return "已计入 " + r.done + "/" + r.total +
+    (r.errors.length && r.done ? "（可含失败或部分完成）" : "") +
+    (queryWorking(r) ? " · 有任务排队或提取中" :
+      r.done < r.total ? (r.working === false ? " · 仍有内容未计入，" + when + "无排队或提取任务" : " · 仍有内容未计入") : "");
+}
+// 普通解析失败、缺区和未命中都不表示原件已失效。
+const invalidAttachments = new Set([
+  "附件已变化，请重建",
+  "附件缺失或权限变化",
+  "权限或身份变化",
+  "对象或权限变化，拒绝发布",
+]);
+function reviewDetail(view, result) {
+  if (!result || blockedQuery(result)) return closeDialog();
+  for (const { key, error, partial } of result.errors) {
+    if (partial === true || !invalidAttachments.has(error)) continue;
+    const card = view.cards.get(key);
+    if (!card) continue;
+    const { file, index, hash, body, panel } = card;
+    if (
+      view.record.files[index] !== file ||
+      file.key !== key ||
+      file.hash !== hash
+    )
+      continue;
+    if (key === view.key) view.context.remove();
+    if (
+      !body?.isConnected ||
+      body !== $("file-" + key) ||
+      !panel?.contains(body)
+    )
+      continue;
+    // 断开当时的预览容器，让进行中的读操作和延迟展开都不能再填入原文。
+    const message = document.createElement("p");
+    message.id = "file-" + key;
+    message.className = "liberr";
+    message.textContent = error;
+    body.replaceWith(message);
+    withdrawnPreviews.set(body, message);
+  }
+}
+function beginSearchRead(input) {
+  // 同一输入框的轮询与点击可以交错。只按已采用的请求序号淘汰旧答复，重绘本身不能抵消后发拒权。
+  const token = lookupToken,
+    session = accessToken,
+    generation = indexGeneration,
+    rev = settings.rev,
+    value = input.value,
+    order = ++queryIssued;
+  return (result) => {
+    if (
+      switching ||
+      token !== lookupToken ||
+      session !== accessToken ||
+      !sameReadGeneration(generation) ||
+      value !== input.value ||
+      order < queryApplied
+    )
+      return false;
+    // 只让仍占有输入框的最新请求接续，收藏等操作可能已经另发了新查。
+    if (rev !== settings.rev) {
+      if (modal === "search" && input === $("q") && order === queryIssued)
+        lookup();
+      return false;
+    }
+    // 拒绝、空答或缺少必要字段时撤销旧片段，不把异常当作一次成功空查。
+    if (result && !blockedQuery(result) && (!validProgress(result) || !Array.isArray(result.hits)))
+      result = undefined;
+    if (modal === "detail") {
+      // 同一详情可以同时展开多件。点击片段先被撤下时，其他卡片仍要接收失效通知。
+      const view = lookupDetails.get(input);
+      if (
+        !view ||
+        !(view.panel.isConnected ?? view.context.isConnected) ||
+        working !== view.record.id ||
+        get(working) !== view.record ||
+        rev !== view.rev ||
+        settings.rev !== view.rev
+      )
+        return false;
+      queryApplied = order;
+      reviewDetail(view, result);
+      return false;
+    }
+    if (modal !== "search" || input !== $("q") || input.isConnected === false)
+      return false;
+    queryApplied = order;
+    if (!result) {
+      clearFailedSearch();
+      renderMatches(value.trim().toLowerCase(), new Map(), "可继续搜索资料和附件名。");
+      $("indexState").innerHTML =
+        "搜索未完成，请重试。" + btn("retrySearch", "重试搜索");
+      return false;
+    }
+    return true;
+  };
+}
+function clearFailedSearch() {
+  if ($("indexState").contains(document.activeElement) || $("matches").contains(document.activeElement))
+    $("q").focus();
+  // 点击回查可能与定时刷新同时在途，错误后两者的旧响应都不能回填。
+  lookupToken++;
+  clearTimeout(lookupTimer);
+  $("indexState").innerHTML = "";
+  $("matches").innerHTML = "";
+  $("matches").setAttribute("aria-busy", "false");
+}
+function indexIssues(errors) {
+  // 旧缓存只有固定的缺区提示。当前词没有命中，不能据此判定整件没有有效块。
+  const partial = new Set();
+  for (const e of errors)
+    if (
+      e.partial === true ||
+      (e.partial === undefined &&
+        e.error === "部分完成，位置或区域缺失，请重试")
+    )
+      partial.add(e.key);
+  // 只有当前未删除资料中的附件登记能说明类别。搜索与设置共用同一口径，
+  // 不靠键前缀或错误文字判断，混合列表也保留已知附件的计数。
+  const files = new Map();
+  if (errors.length)
+    for (const row of items)
+      if (!row.deleted)
+        for (const file of row.files)
+          if (typeof file.key === "string" && file.key)
+            files.set(file.key, file.name);
+  let filePartial = 0, fileCheck = 0, otherPartial = 0, otherCheck = 0, interrupted = 0;
+  let unchecked = 0, timedOut = 0, unfinished = 0;
+  for (const e of errors) {
+    // 中断仅说明更新未完成。不能反推旧代可读，也不能因为旧错误或待核就判断没有索引。
+    if (e.refreshInterrupted === true) interrupted++;
+    // 设置只展示汇总。仅按本轮固定回包保留未更新原因，避免再算进普通待核项。
+    else if (e.error === "本次刷新未通过原件核验，索引未更新。请核对原件和读取权限。") unchecked++;
+    else if (e.error === "本次刷新解析超时，索引未更新。") timedOut++;
+    else if (e.error === "本次刷新未完成，索引未更新。") unfinished++;
+    else if (files.has(e.key)) {
+      if (partial.has(e.key)) filePartial++;
+      else fileCheck++;
+    } else if (partial.has(e.key)) otherPartial++;
+    else otherCheck++;
+  }
+  const summary = [
+    interrupted && "本次刷新中断，" + interrupted + " 项未更新",
+    unchecked && "本次刷新 " + unchecked + " 项未通过原件核验，索引未更新",
+    timedOut && "本次刷新 " + timedOut + " 项解析超时，索引未更新",
+    unfinished && "本次刷新 " + unfinished + " 项未完成，索引未更新",
+    filePartial && filePartial + " 个附件部分完成",
+    fileCheck && fileCheck + " 个附件需核对",
+    otherPartial && otherPartial + " 项部分完成",
+    otherCheck && otherCheck + " 项需核对",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return { partial, summary, files };
+}
+const validPdfPage = (n) => Number.isInteger(n) && n >= 1 && n <= 100;
+// 仅在展示时补办法。精确匹配可避免重复追加，也不把重名误判成单项过大。
+const extractionHints = new Map([
+  ["超过正文上限 1500000 单元", "（含位置信息，按 UTF-16 计）。请按章节或行拆分另存。"],
+  ["超过段落或单元格上限 50000", "。请将长文按章节、表格按行拆成多个文件。"],
+  ["超过 256 张工作表上限", "。请将工作表分批另存为多个工作簿。"],
+  ["超过解压条目上限 3000", "。请把内容和插图分成多个文件另存。"],
+  ["超过解压总量上限 64000000 字节", "。请按章节或工作表拆分，分别另存。"],
+  ["重复 XML 或超过解压单项上限 16000000 字节", "。请用可信的本地软件另存为新副本，仍有此提示时按段落或行拆分。"],
+  ["超过解压 XML 累计上限 32000000 字节", "。请将工作表分批另存为多个工作簿。"],
+]);
+function issueReason(e, partial, name) {
+  if (e.refreshInterrupted === true)
+    return "本次刷新中断，未更新。原索引能否使用仍需核对。";
+  let reason = e.error;
+  if (reason === "本次刷新读取已中断，未更新索引，请核对权限后重建")
+    reason = "索引状态待核对。";
+  // 撤权、版本或身份不符都可能返回同一句，不能把重建当成恢复访问的办法。
+  if (reason === "附件已变化，请重建") reason = "附件状态待核对，请检查原件和读取权限。";
+  // 历史原因附带的操作指令没有本轮资格证明。只保留事实，仍由同一请求入口交主侧核对。
+  if (reason === "索引尚未确认，请手动重试") reason = "索引尚未确认";
+  if (reason === "附件读取失败，请重试") reason = "附件读取失败";
+  if (reason === "部分完成，位置或区域缺失，请重试") reason = "部分完成，位置或区域缺失";
+  // 未确认时可能只收到带页号的原始标记。不能据此断言已有可读块、确认缺区页或建议重试。
+  if (e.partial === undefined && /^部分完成，位置或区域缺失，请重试（缺区页：[1-9]\d{0,2}(?:、[1-9]\d{0,2}){0,99}）$/.test(reason))
+    reason = "位置或区域缺失，索引状态待核对。";
+  if (!partial) reason += extractionHints.get(reason) || "";
+  if (partial && !reason.startsWith("部分完成")) reason = "部分完成，" + reason;
+  if (e.partial === false) reason = reason.replace(/^部分完成/, "未建立索引");
+  // 本次命中只能证明片段所在页，缺区页必须来自同一附件的索引记录。
+  if (/\.pdf$/i.test(name) && Array.isArray(e.missingPages)) {
+    const pages = [...new Set(e.missingPages.filter(validPdfPage))].sort(
+      (a, b) => a - b,
+    );
+    if (pages.length)
+      reason +=
+        "（缺区页码 " +
+        pages.slice(0, 5).join("、") +
+        (pages.length > 5 ? " 等 " + pages.length + " 页" : "") +
+        "）";
+  }
+  return reason;
+}
+const retryingHere = new Map();
+function unavailableSearch(result) {
+  return result.failed && !result.paused && !result.awaiting && !result.residual;
+}
+async function retrySearchIndex(arg) {
+  const session = accessToken,
+    input = $("q");
+  if (!session || !input || input.isConnected === false || stoppingHere.has(session))
+    return;
+  // 等待时按钮会被移除，不能让键盘焦点随它离开搜索弹窗。
+  if ($("indexState").contains?.(document.activeElement)) input.focus();
+  // 先撤销旧点击和在途轮询，仅留下普通匹配。重试本身不代表详情或分析被禁用。
+  clearFailedSearch();
+  const token = lookupToken, value = input.value;
+  renderMatches(value.trim().toLowerCase(), new Map(), "可继续搜索资料和附件名。");
+  $("indexState").textContent = "正在等待重试答复…";
+  const retry = {};
+  retryingHere.set(session, retry);
+  let reply;
+  try {
+    reply = await desktop.request("retryIndex", arg, session);
+  } catch {
+    // 失答时写入结果未知，只能重新读取，不补发命令。
+  } finally {
+    // 只收回这次等待写过的提示，旧轮不能清掉重绘后的新节点。
+    if (retry.wait?.isConnected) retry.wait.textContent = "";
+    if (retryingHere.get(session) === retry) retryingHere.delete(session);
+  }
+  if (session !== accessToken || switching) return;
+  // 搜索框可在命令期间换词或重开，控制代和底页登记仍属于当前会话。
+  // 维护回执只确认清单受理，不给出实际重试项数。失答后也只能核对，不能代用户重发。
+  let notice = "未能确认重试结果，请核对索引状态。";
+  const generation = reply?.indexGeneration;
+  if (reply?.disabled) disableIndex(reply.disabled);
+  else if (!reply?.error && reply?.data === true &&
+           Number.isSafeInteger(generation) && generation > indexGeneration) {
+    notice = "请求已受理，不保证重新提取。";
+    retryAdvance = { session, from: indexGeneration, to: generation };
+    indexGeneration = generation;
+  }
+  retry.settled = true;
+  if (
+    modal === "search" &&
+    input === $("q") &&
+    input.isConnected !== false &&
+    value === input.value &&
+    token === lookupToken
+  ) lookup(true, notice);
+  else retry.recheck?.();
+  if (settingsView?.attached()) refreshSettingsStatus();
+}
+function lookup(afterRetry = false, retryNotice = "", delayed = false) {
+  const input = $("q");
+  if (switching || !accessToken || !input || input.isConnected === false) return;
+  const session = accessToken,
+    value = input.value;
+  if (stoppingHere.has(session)) {
+    clearFailedSearch();
+    // 等待期间换词和禁读通知只更新最后一次需求，不排队重发控制命令。
+    const token = lookupToken;
+    stoppingHere.set(session, () => {
+      if (
+        session === accessToken &&
+        modal === "search" &&
+        token === lookupToken &&
+        input === $("q") &&
+        input.value === value
+      )
+        lookup();
+    });
+    return;
+  }
+  const token = ++lookupToken,
+    q = value.trim().toLowerCase();
+  if ($("indexState").contains(document.activeElement)) input.focus();
+  $("indexState").innerHTML = "";
   clearTimeout(lookupTimer);
   $("matches").setAttribute("aria-busy", "true");
-  renderMatches(q, new Map(), Boolean(q));
+  renderMatches(q, new Map(), q ? "正在检索附件全文…" : "");
   async function refresh() {
-    const stale = () => switching || token !== lookupToken || input !== $("q");
+    const stale = () =>
+      switching ||
+      session !== accessToken ||
+      token !== lookupToken ||
+      input !== $("q") ||
+      input.isConnected === false ||
+      input.value !== value;
     if (stale()) return;
+    const accept = beginSearchRead(input);
+    const retry = retryingHere.get(session);
     let result;
     try {
       result = await call("contentQuery", q);
-    } catch (error) {
-      if (stale()) return;
-      throw error;
+    } catch {
+      // 原查询的拒绝只在仍有效时由本页提供重新搜索入口，不把底层异常传入全局提示。
+      accept();
+      return;
     }
-    if (stale()) return;
-    const { hits, errors, done, total, failed } = result;
-    const state = $("indexState");
-    const files = new Map(
-      items
-        .filter((r) => !r.deleted)
-        .flatMap((r) => r.files.map((f) => [f.key, f.name])),
-    );
-    const expanded = state.querySelector("details")?.open;
-    state.innerHTML =
-      '<div class="row"><small class="grow">' +
-      (result.residual
-        ? esc(result.residual)
-        : result.paused
-          ? "已暂停，重建后恢复"
-          : failed
-            ? "全文索引不可用"
-            : "本机全文索引 · " + done + "/" + total) +
-      (done < total ? " · 处理中…" : "") +
-      "</small>" +
-      (result.residual
-        ? btn("clearIndex", "重试清理", "indexAction")
-        : btn("rebuildIndex", "重建索引", "indexAction")) +
-      "</div>" +
-      (errors.length
-        ? "<details " +
-          (expanded ? "open" : "") +
-          "><summary>" +
-          errors.length +
-          ' 个附件未建立索引</summary><div class="issues">' +
-          errors
-            .map(
-              (e) =>
-                "<div>" +
-                esc(files.get(e.key) || "附件") +
-                " · " +
-                esc(e.error) +
-                "</div>",
-            )
-            .join("") +
-          "</div>" +
-          btn("retryIndex", "重试失败项", "indexAction") +
-          "</details>"
-        : "");
-    if (q) {
-      const grouped = new Map();
-      for (const hit of hits) {
-        if (!grouped.has(hit.key)) grouped.set(hit.key, []);
-        grouped.get(hit.key).push(hit);
+    if (!accept(result)) return;
+    // 提示只跟随本次查询。换词、禁读或切库均不能把旧回执带回。
+    if (blockedQuery(result)) retryNotice = "";
+    renderLookup(q, result, retryNotice);
+    if (unavailableSearch(result)) {
+      // 排空时查询可能先于清单投递。两边都结算后才补查，已换轮和禁读不借用旧请求。
+      if (retry) {
+        retry.recheck = () => {
+          if (modal === "search" && !stale()) lookup(true);
+        };
+        if (retry.settled) retry.recheck();
+      } else if (afterRetry === true) {
+        $("indexState").innerHTML = "搜索未完成，请重试。" + btn("retrySearch", "重试搜索");
       }
-      renderMatches(q, grouped);
     }
-    $("matches").setAttribute("aria-busy", "false");
-    if (done < total) lookupTimer = setTimeout(refresh, 450);
+    if (queryWorking(result))
+      lookupTimer = setTimeout(refresh, 450);
   }
-  lookupTimer = setTimeout(refresh, q ? 90 : 0);
+  lookupTimer = setTimeout(refresh, delayed ? 450 : q ? 90 : 0);
+}
+function onIssueEnd(e) {
+  const list = e.currentTarget;
+  if (e.key !== "End" || e.defaultPrevented || e.isComposing ||
+      e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
+      e.target !== list || document.activeElement !== list) return;
+  // 整数高度差可能多出一像素。只有明细实际向下移动才拦住外层，末端仍可继续翻页。
+  const before = list.scrollTop;
+  list.scrollTop = list.scrollHeight;
+  if (list.scrollTop > before) e.preventDefault();
+}
+function renderLookup(q, result, retryNotice = "") {
+  const { done, total, failed } = result;
+  // 旧回包和真正的暂停看起来相同。缺少明确的本轮提示时绝不猜测。
+  const manual = failed === true && result.paused === true &&
+    !result.awaiting && !result.residual &&
+    Number.isSafeInteger(result.manualRetry) && result.manualRetry > 0;
+  const state = $("indexState");
+  const focused = state.contains?.(document.activeElement) ? document.activeElement : null;
+  // 与当前按钮一起重绘，换词、禁读和关闭自然撤下提示。
+  const wait = retryingHere.has(accessToken)
+    ? '<div id="retryWait" role="status"></div>'
+    : "";
+  if (blockedQuery(result)) {
+    // 禁读原因可能是失答或隔离。主侧原文留给设置页核对，不能据此建议清空或重建。
+    const notice = manual
+      ? "上次重试未发出，全文检索暂不可用"
+      : result.awaiting === true
+        ? "清理待确认，全文检索暂不可用。请在设置中重新确认或取消待确认清理。"
+        : "全文索引不可用，请在设置的「隐私与索引缓存」中核对详情。";
+    if (focused) $("q").focus();
+    state.innerHTML =
+      '<div class="row"><small class="grow">' + notice + "</small>" +
+      (manual ? btn("retryIndex:" + result.manualRetry, "再次重试", "indexAction") : "") +
+      "</div>" + (manual ? wait : "");
+    // 空词也要撤掉旧块，保留普通结果。全文未查成时无法断定没有匹配。
+    renderMatches(q, new Map(), "可继续搜索资料和附件名。");
+    $("matches").setAttribute("aria-busy", "false");
+    return;
+  }
+  const { hits, errors } = result;
+  const { partial, summary, files } = indexIssues(errors);
+  const expanded = state.querySelector("details")?.open;
+  // 未计入的失败项会伴随进度轮询反复重绘。同一份详情应当能读到末行。
+  const reading = expanded && state.querySelector(".issues");
+  const top = reading?.scrollTop;
+  // 计入的记录可能失败或部分完成，异常也可能尚未计入，不能用差值推算成功数。
+  state.innerHTML =
+    '<div class="row"><small class="grow" style="line-height:1.55">' +
+    "本机全文索引 · " + indexProgress(result) +
+    "</small></div>" +
+    (retryNotice ? '<div id="retryResult" style="line-height:1.55">' + esc(retryNotice) + "</div>" : "") +
+    rebuildControl("searchRebuild", "indexAction") +
+    (errors.length
+      ? "<details " +
+        (expanded ? "open" : "") +
+        "><summary>" +
+        summary +
+        '</summary><div class="issues" tabindex="0" role="region" aria-label="索引异常详情">' +
+        errors
+          .map(
+            (e) =>
+              "<div>" +
+              esc(files.get(e.key) || (files.has(e.key) ? "附件" : "索引项")) +
+              " · " +
+              esc(issueReason(e, partial.has(e.key), files.get(e.key))) +
+              "</div>",
+          )
+          .join("") +
+        "</div>" +
+        // 查询未返回资格。是否入队由本次请求的授权和逐件检查决定，不能靠错误文字筛选。
+        '<div class="row"><small id="retryHint" class="grow" style="line-height:1.55">系统会核对条件，可能没有可重试项。</small>' +
+        '<button class="indexAction" style="flex:none" data-a="retryIndex" aria-describedby="retryHint">请求重试</button></div>' +
+        "</details>" + wait
+      : "");
+  const list = state.querySelector(".issues");
+  list?.addEventListener("keydown", onIssueEnd);
+  const same = reading && list?.isEqualNode(reading);
+  if (same) list.scrollTop = top;
+  // 轮询会替换整块。只续接原位置，明细变化时不能把旧焦点直接交给新一批的重试键。
+  if (focused) {
+    const next = same && focused === reading ? list
+      : same && focused.dataset.a === "retryIndex" ? state.querySelector('[data-a="retryIndex"]')
+      : focused.dataset.a === "rebuildIndex" ? state.querySelector('[data-a="rebuildIndex"]')
+      : focused.tagName === "SUMMARY" ? state.querySelector("summary")
+      : null;
+    if (next) next.focus({ preventScroll: true });
+    else $("q").focus();
+  }
+  bindRebuildControl("searchRebuild");
+  if (q) {
+    const grouped = new Map();
+    for (const hit of hits) {
+      if (!grouped.has(hit.key)) grouped.set(hit.key, []);
+      grouped.get(hit.key).push(hit);
+    }
+    // 逐件失败也可能计入总数。名搜和有效前代仍照常展示，只限定空结果的范围。
+    const empty = errors.length
+      ? "已检范围内没有匹配。请核对上方索引详情或调整关键词。"
+      : done < total
+        ? "已检范围内没有匹配。仍有内容未计入，请调整关键词。"
+        : "";
+    renderMatches(q, grouped, empty, partial);
+  }
+  $("matches").setAttribute("aria-busy", "false");
 }
 function highlight(h) {
   return esc(h.before) + "<mark>" + esc(h.match) + "</mark>" + esc(h.after);
 }
-function renderMatches(q, hits, pending = false) {
+function hitLocation(name, h, k, group) {
+  const pdf = /\.pdf$/i.test(name);
+  if (!pdf && h.source !== "ocr") return h.loc;
+  const b = h.box;
+  const located =
+    Array.isArray(b) &&
+    b.length === 4 &&
+    b.every((v) => Number.isFinite(v) && v >= 0 && v <= 1) &&
+    b[0] < b[2] &&
+    b[1] < b[3];
+  if (!pdf) return located ? h.loc : h.loc + " · 无法精确定位";
+
+  const page = validPdfPage(h.page);
+  const parts = [page ? "第 " + h.page + " 页" : "页码未知"];
+  if (h.source === "ocr") parts.push("OCR");
+  if (h.source === "text")
+    parts.push(
+      Array.isArray(h.sources) && h.sources.includes("ocr")
+        ? "文字层及 OCR"
+        : "文字层",
+    );
+  if (!page || !located) parts.push("无法精确定位");
+  else if (Number.isInteger(h.column) && h.column >= 0 && h.column <= 2)
+    parts.push(["跨栏", "左栏", "右栏"][h.column]);
+
+  // 同一页可能有多条同栏同文。用原块顺序和码点起点区分，不能用本次结果序号冒充原文位置。
+  const neighbors = [group[k - 1], group[k + 1]].filter(Boolean);
+  if (
+    Number.isSafeInteger(h.order) &&
+    h.order >= 0 &&
+    neighbors.some((v) => v.page === h.page)
+  )
+    parts.push("全文第 " + (h.order + 1) + " 块");
+  if (
+    neighbors.some((v) => v.chunk_id === h.chunk_id) &&
+    Number.isSafeInteger(h.range[0]) &&
+    h.range[0] >= 0
+  )
+    parts.push("块内第 " + (h.range[0] + 1) + " 个字符");
+  return parts.join(" · ");
+}
+function hitLabel(file, h, k, group, partial) {
+  return (
+    file.name +
+    " · " +
+    hitLocation(file.name, h, k, group) +
+    (h.conflict ? " · 待核" : "") +
+    (partial.has(file.key) ? " · 部分完成" : "")
+  );
+}
+function renderMatches(q, hits, emptyText, partial = new Set()) {
   if (switching || !accessToken) return;
+  // 结果行即将被替换，避免键盘落到弹窗后的页面上。
+  if ($("matches").contains(document.activeElement)) $("q").focus();
   const matches = listed("all").filter(
     (r) =>
       [
@@ -1271,7 +2043,7 @@ function renderMatches(q, hits, pending = false) {
                       ? hits
                           .get(f.key)
                           .map(
-                            (h, k) =>
+                            (h, k, group) =>
                               '<button class="filematch contentHit" data-chunk="' +
                               esc(h.chunk_id) +
                               '" data-start="' +
@@ -1282,10 +2054,7 @@ function renderMatches(q, hits, pending = false) {
                               j +
                               (k ? ":" + k : "") +
                               '"><b>' +
-                              esc(f.name) +
-                              " · " +
-                              esc(h.loc) +
-                              (h.conflict ? " · 待核" : "") +
+                              esc(hitLabel(f, h, k, group, partial)) +
                               "</b><span>" +
                               highlight(h) +
                               "</span></button>",
@@ -1312,9 +2081,7 @@ function renderMatches(q, hits, pending = false) {
         .join("") +
       "</div>" +
       (matches.length > limit ? btn("more", "更多结果") : "")
-    : pending
-      ? '<div class="empty">正在检索附件全文…</div>'
-      : '<div class="empty">没有找到相关资料，请调整关键词</div>';
+    : '<div class="empty">' + esc(emptyText || "没有找到相关资料，请调整关键词") + "</div>";
 }
 let limit = 60;
 modelCall("view").then((v) => {

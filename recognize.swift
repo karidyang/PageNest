@@ -64,6 +64,639 @@ func inkBox(_ box: [CGFloat]?, image: CGImage, rotation: Int) -> [CGFloat]? {
                        (padded.minX+CGFloat(x1))/w, (padded.minY+CGFloat(y1))/h], rotation)
 }
 
+// 同一张图可以在不同位置反复绘制。资源字典只能解释 Do，不能代替实际绘制次数。
+private final class PDFDrawings {
+    struct State {
+        var transform: CGAffineTransform
+        var clip: CGRect
+        var exact = true
+        var fontSize: CGFloat = 0
+        var horizontalScale: CGFloat = 1
+        var spaceWidth: CGFloat?
+        var wordSpacing: CGFloat = 0
+        var characterSpacing: CGFloat = 0
+    }
+    var state: State
+    var stack = [State]()
+    var rectangle: CGRect?
+    var complex = false
+    var clipping = false
+    var regions = [CGRect]()
+    typealias Placement = (origin: CGPoint, advance: CGFloat, after: Int?, spaced: Bool)
+    // 相邻 Tj、TJ 共用文字矩阵。只在同一定位内累计，避免把前一行的调整给下一行。
+    private struct Run {
+        var origin: CGPoint?
+        var adjustment: CGFloat = 0
+        var spaced = false
+        var count = 0
+        var simple = true
+    }
+    private var run = Run()
+    var placements = [Placement]()
+    private var elementBudget = 65536
+    private var byteBudget = 4_000_000
+    private var textMatrix: CGAffineTransform? {
+        didSet { run = Run() }
+    }
+    // 空显示指令不消费定位。纯调整只移动下次起点，不能凭空产生分栏依据。
+    private var pending: CGFloat?
+    private(set) var textLimit = false
+    var unknown = false
+    var budget = 4096
+    var forms = 128
+    var depth = 0
+
+    init(_ crop: CGRect) { state = State(transform: .identity, clip: crop) }
+
+    static func owner(_ p: UnsafeMutableRawPointer?) -> PDFDrawings {
+        Unmanaged<PDFDrawings>.fromOpaque(p!).takeUnretainedValue()
+    }
+    func numbers(_ s: CGPDFScannerRef, _ n: Int) -> [CGFloat]? {
+        var values = [CGFloat](repeating: 0, count: n)
+        for i in values.indices.reversed() {
+            guard CGPDFScannerPopNumber(s, &values[i]), values[i].isFinite else {
+                unknown = true
+                return nil
+            }
+        }
+        return values
+    }
+    func concatenate(_ v: [CGFloat]) {
+        let t = CGAffineTransform(a: v[0], b: v[1], c: v[2], d: v[3], tx: v[4], ty: v[5])
+        state.transform = t.concatenating(state.transform)
+    }
+    func bounds(_ r: CGRect) -> CGRect {
+        let t = state.transform
+        // 斜切和任意角度的包围盒不能充当真实裁剪区。
+        if !(t.b == 0 && t.c == 0 || t.a == 0 && t.d == 0) { state.exact = false }
+        let b = r.applying(t)
+        guard [b.minX, b.minY, b.maxX, b.maxY].allSatisfy({ $0.isFinite }) else {
+            unknown = true
+            return .null
+        }
+        return b
+    }
+    func endPath() {
+        if clipping {
+            if let r = rectangle, !complex { state.clip = state.clip.intersection(r) } else { state.exact = false }
+        }
+        rectangle = nil
+        complex = false
+        clipping = false
+    }
+    func draw(_ scanner: CGPDFScannerRef) {
+        let parent = CGPDFScannerGetContentStream(scanner)
+        var name: UnsafePointer<CChar>?
+        var stream: CGPDFStreamRef?
+        var type: UnsafePointer<CChar>?
+        guard CGPDFScannerPopName(scanner, &name), let name = name,
+            let obj = CGPDFContentStreamGetResource(parent, "XObject", name),
+            CGPDFObjectGetValue(obj, .stream, &stream), let stream = stream,
+            let dict = CGPDFStreamGetDictionary(stream), CGPDFDictionaryGetName(dict, "Subtype", &type), let type = type
+        else {
+            unknown = true
+            return
+        }
+        if strcmp(type, "Image") == 0 {
+            // 缺尺寸或空流的坏图可能只渲染出白底，不能降级成装饰图。
+            for key in ["Width", "Height", "Length"] {
+                var value: CGPDFInteger = 0
+                guard CGPDFDictionaryGetInteger(dict, key, &value), value > 0 else {
+                    unknown = true
+                    return
+                }
+            }
+            let r = bounds(CGRect(x: 0, y: 0, width: 1, height: 1)).intersection(state.clip)
+            if !r.isEmpty { if !state.exact || regions.count >= 256 { unknown = true } else { regions.append(r) } }
+            return
+        }
+        // Form 内的矩阵和裁剪不能泄漏到外层；损坏或递归引用只允许有限展开。
+        guard strcmp(type, "Form") == 0, depth < 8, forms > 0 else {
+            unknown = true
+            return
+        }
+        forms -= 1
+        let saved = (state, stack, rectangle, complex, clipping)
+        defer { (state, stack, rectangle, complex, clipping) = saved }
+        stack = []
+        rectangle = nil
+        complex = false
+        clipping = false
+        func array(_ key: String, _ count: Int) -> [CGFloat]? {
+            var a: CGPDFArrayRef?
+            guard CGPDFDictionaryGetArray(dict, key, &a), let a = a, CGPDFArrayGetCount(a) == count else { return nil }
+            var v = [CGFloat](repeating: 0, count: count)
+            for i in v.indices where !CGPDFArrayGetNumber(a, i, &v[i]) || !v[i].isFinite { return nil }
+            return v
+        }
+        if CGPDFDictionaryGetObject(dict, "Matrix", nil) {
+            guard let m = array("Matrix", 6) else {
+                unknown = true
+                return
+            }
+            concatenate(m)
+        }
+        guard let b = array("BBox", 4) else {
+            unknown = true
+            return
+        }
+        let clip = bounds(CGRect(x: b[0], y: b[1], width: b[2] - b[0], height: b[3] - b[1]))
+        state.clip = state.clip.intersection(clip)
+        var resources: CGPDFDictionaryRef?
+        guard CGPDFDictionaryGetDictionary(dict, "Resources", &resources), let resources = resources else {
+            unknown = true
+            return
+        }
+        let child = CGPDFContentStreamCreateWithStream(stream, resources, parent)
+        defer { CGPDFContentStreamRelease(child) }
+        scan(child)
+    }
+
+    // 简单字体的空格宽度按 PDF 的千分之一字身计算。复合字体和自定义编码
+    // 不能假定字节 32 表示空格，缺少依据时不推测可见字的起点。
+    private static func spaceWidth(_ scanner: CGPDFScannerRef) -> CGFloat? {
+        var key, subtype, encoding, base: UnsafePointer<CChar>?
+        var font: CGPDFDictionaryRef?
+        let resources = CGPDFScannerGetContentStream(scanner)
+        guard CGPDFScannerPopName(scanner, &key), let key,
+              let obj = CGPDFContentStreamGetResource(resources, "Font", key),
+              CGPDFObjectGetValue(obj, .dictionary, &font), let font,
+              CGPDFDictionaryGetName(font, "Subtype", &subtype), let subtype,
+              ["Type1", "TrueType", "MMType1"].contains(String(cString: subtype)) else { return nil }
+        var entry: CGPDFObjectRef?
+        if CGPDFDictionaryGetObject(font, "Encoding", &entry) {
+            guard CGPDFDictionaryGetName(font, "Encoding", &encoding), let encoding,
+                  ["WinAnsiEncoding", "MacRomanEncoding", "StandardEncoding"].contains(String(cString: encoding))
+            else { return nil }
+        }
+        if CGPDFDictionaryGetObject(font, "Widths", &entry) {
+            var widths: CGPDFArrayRef?
+            var first: CGPDFInteger = 0
+            var width: CGFloat = 0
+            guard CGPDFDictionaryGetInteger(font, "FirstChar", &first), (0...32).contains(first),
+                  CGPDFDictionaryGetArray(font, "Widths", &widths), let widths,
+                  CGPDFArrayGetNumber(widths, 32 - first, &width), width.isFinite, width >= 0 else { return nil }
+            return width / 1000
+        }
+        // PDF 标准西文字体可以省略 Widths，采用其公开 AFM 中 space 的 WX。
+        guard strcmp(subtype, "Type1") == 0, CGPDFDictionaryGetName(font, "BaseFont", &base), let base else { return nil }
+        switch String(cString: base) {
+        case "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique": return 0.278
+        case "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic": return 0.25
+        case "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique": return 0.6
+        default: return nil
+        }
+    }
+
+    // PDFKit 折叠词内空白。仅有定位或数值调整时没有字形，不能据此切断可查短语。
+    private func show(_ scanner: CGPDFScannerRef, array: Bool) {
+        guard let matrix = textMatrix, !textLimit else { return }
+        let transform = matrix.concatenating(state.transform)
+        func invalidate() { textMatrix = nil; pending = nil; textLimit = true }
+        func display(_ string: CGPDFStringRef) {
+            let length = CGPDFStringGetLength(string)
+            guard length > 0 else { return }
+            guard length <= byteBudget, let bytes = CGPDFStringGetBytePtr(string) else { invalidate(); return }
+            byteBudget -= length
+            let buffer = UnsafeBufferPointer(start: bytes, count: length)
+            let first = buffer.firstIndex(where: { $0 > 32 }) ?? length
+            // 缩进可能跨多个字符串和绘制指令。空白只推进尚未消费的定位，
+            // 等真正出现字形才登记，避免把空绘制误作另一栏。
+            if first > 0, let offset = pending {
+                if let width = state.spaceWidth, buffer.prefix(first).allSatisfy({ $0 == 32 }) {
+                    let step = (width * state.fontSize + state.wordSpacing + state.characterSpacing) * state.horizontalScale
+                    let next = offset + CGFloat(first) * step
+                    guard next.isFinite else { invalidate(); return }
+                    pending = next
+                } else {
+                    pending = nil
+                }
+            }
+            guard first < length else { run.spaced = true; return }
+            guard placements.count < 4096 else { invalidate(); return }
+            let simple = buffer.allSatisfy { $0 >= 32 && $0 < 127 }
+            if let origin = run.origin {
+                let dx = run.adjustment * transform.a
+                guard dx.isFinite else { invalidate(); return }
+                if dx > 0, transform.b == 0 {
+                    // 空格被 PDFKit 折叠后，只有单字节可核的前缀才可按字数对齐。
+                    let offset = run.simple && simple ? run.count : nil
+                    placements.append((origin, dx, offset, run.spaced || first > 0))
+                }
+            } else if let offset = pending {
+                let origin = CGPoint(x: offset, y: 0).applying(transform)
+                if state.clip.contains(origin) {
+                    placements.append((origin, 0, nil, false))
+                    run.origin = origin
+                }
+            }
+            pending = nil
+            run.adjustment = 0
+            run.spaced = buffer.last == 32
+            run.simple = run.simple && simple
+            run.count += buffer.reduce(0) { $0 + ($1 > 32 ? 1 : 0) }
+        }
+        if !array {
+            var string: CGPDFStringRef?
+            guard CGPDFScannerPopString(scanner, &string), let string else { invalidate(); return }
+            display(string)
+            return
+        }
+        var ref: CGPDFArrayRef?
+        guard CGPDFScannerPopArray(scanner, &ref), let ref else { invalidate(); return }
+        let count = CGPDFArrayGetCount(ref)
+        guard count <= elementBudget else { invalidate(); return }
+        elementBudget -= count
+        // 各段按当时的字号及水平缩放换算，只有后续实际字形才会消费位移。
+        let unit = -state.fontSize * state.horizontalScale / 1000
+        for i in 0..<count {
+            var value: CGFloat = 0
+            if CGPDFArrayGetNumber(ref, i, &value) {
+                let next = (pending ?? run.adjustment) + value * unit
+                guard next.isFinite else { invalidate(); return }
+                if pending != nil { pending = next } else { run.adjustment = next }
+            } else {
+                var string: CGPDFStringRef?
+                guard CGPDFArrayGetString(ref, i, &string), let string else { invalidate(); return }
+                display(string)
+                if textLimit { return }
+            }
+        }
+    }
+
+    func scan(_ content: CGPDFContentStreamRef) {
+        guard let table = CGPDFOperatorTableCreate() else {
+            unknown = true
+            return
+        }
+        let outerText = (textMatrix, pending, run)
+        textMatrix = nil
+        pending = nil
+        defer { (textMatrix, pending, run) = outerText }
+        depth += 1
+        defer {
+            depth -= 1
+            CGPDFOperatorTableRelease(table)
+        }
+        CGPDFOperatorTableSetCallback(table, "BT") { _, p in
+            let d = PDFDrawings.owner(p)
+            d.textMatrix = .identity
+            d.pending = 0
+        }
+        CGPDFOperatorTableSetCallback(table, "Tm") { s, p in
+            let d = PDFDrawings.owner(p)
+            guard let v = d.numbers(s, 6) else { d.textMatrix = nil; return }
+            d.textMatrix = CGAffineTransform(a: v[0], b: v[1], c: v[2], d: v[3], tx: v[4], ty: v[5])
+            d.pending = 0
+        }
+        for op in ["Td", "TD"] {
+            CGPDFOperatorTableSetCallback(table, op) { s, p in
+                let d = PDFDrawings.owner(p)
+                guard let v = d.numbers(s, 2) else { d.textMatrix = nil; return }
+                d.textMatrix = d.textMatrix?.translatedBy(x: v[0], y: v[1])
+                d.pending = 0
+            }
+        }
+        for op in ["T*", "'", "\"", "ET"] {
+            CGPDFOperatorTableSetCallback(table, op) { _, p in PDFDrawings.owner(p).textMatrix = nil }
+        }
+        CGPDFOperatorTableSetCallback(table, "Tf") { s, p in
+            var size: CGFloat = 0
+            let d = PDFDrawings.owner(p)
+            d.state.spaceWidth = nil
+            guard CGPDFScannerPopNumber(s, &size), size.isFinite else { d.textMatrix = nil; return }
+            d.state.fontSize = size
+            d.state.spaceWidth = PDFDrawings.spaceWidth(s)
+        }
+        CGPDFOperatorTableSetCallback(table, "Tw") { s, p in
+            var value: CGFloat = 0
+            if CGPDFScannerPopNumber(s, &value) { PDFDrawings.owner(p).state.wordSpacing = value }
+        }
+        CGPDFOperatorTableSetCallback(table, "Tc") { s, p in
+            var value: CGFloat = 0
+            if CGPDFScannerPopNumber(s, &value) { PDFDrawings.owner(p).state.characterSpacing = value }
+        }
+        CGPDFOperatorTableSetCallback(table, "Tz") { s, p in
+            var scale: CGFloat = 0
+            if CGPDFScannerPopNumber(s, &scale) { PDFDrawings.owner(p).state.horizontalScale = scale / 100 }
+        }
+        CGPDFOperatorTableSetCallback(table, "Tj") { s, p in PDFDrawings.owner(p).show(s, array: false) }
+        CGPDFOperatorTableSetCallback(table, "TJ") { s, p in PDFDrawings.owner(p).show(s, array: true) }
+        CGPDFOperatorTableSetCallback(table, "q") { _, p in
+            let d = PDFDrawings.owner(p)
+            guard d.stack.count < 128 else {
+                d.unknown = true
+                return
+            }
+            d.stack.append(d.state)
+        }
+        CGPDFOperatorTableSetCallback(table, "Q") { _, p in
+            let d = PDFDrawings.owner(p)
+            guard let previous = d.stack.popLast() else {
+                d.unknown = true
+                return
+            }
+            if d.state.transform != previous.transform { d.textMatrix = nil }
+            d.state = previous
+        }
+        CGPDFOperatorTableSetCallback(table, "cm") { s, p in
+            let d = PDFDrawings.owner(p)
+            d.textMatrix = nil
+            if let v = d.numbers(s, 6) { d.concatenate(v) }
+        }
+        CGPDFOperatorTableSetCallback(table, "re") { s, p in
+            let d = PDFDrawings.owner(p)
+            if d.rectangle != nil { d.complex = true }
+            if let v = d.numbers(s, 4) { d.rectangle = d.bounds(CGRect(x: v[0], y: v[1], width: v[2], height: v[3])) }
+        }
+        for op in ["m", "l", "c", "v", "y"] {
+            CGPDFOperatorTableSetCallback(table, op) { _, p in PDFDrawings.owner(p).complex = true }
+        }
+        for op in ["W", "W*"] {
+            CGPDFOperatorTableSetCallback(table, op) { _, p in PDFDrawings.owner(p).clipping = true }
+        }
+        for op in ["n", "S", "s", "f", "F", "f*", "B", "B*", "b", "b*"] {
+            CGPDFOperatorTableSetCallback(table, op) { _, p in PDFDrawings.owner(p).endPath() }
+        }
+        CGPDFOperatorTableSetCallback(table, "BI") { _, p in PDFDrawings.owner(p).unknown = true }
+        CGPDFOperatorTableSetCallback(table, "Do") { s, p in
+            let d = PDFDrawings.owner(p)
+            guard d.budget > 0 else {
+                d.unknown = true
+                return
+            }
+            d.budget -= 1
+            d.draw(s)
+        }
+        let scanner = CGPDFScannerCreate(content, table, Unmanaged.passUnretained(self).toOpaque())
+        defer { CGPDFScannerRelease(scanner) }
+        if !CGPDFScannerScan(scanner) || !stack.isEmpty || clipping { unknown = true }
+    }
+}
+
+// 在未旋转的 CropBox 位图上核对墨迹。纯色底图、细框和未使用资源不能单独证明有扫描文字。
+// 在两方向抽取有连续笔画的行，按实际覆盖密度判断，避免页码或水印替整幅图作证。
+private func scanInk(_ region: CGRect, _ image: CGImage) -> [CGPoint]? {
+    let pixels = region.applying(CGAffineTransform(scaleX: CGFloat(image.width), y: CGFloat(image.height))).integral
+    guard let piece = image.cropping(to: pixels) else { return nil }
+    let w = min(192, piece.width)
+    let h = min(192, piece.height)
+    guard
+        let ctx = CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(),
+            bitmapInfo: 0), let data = ctx.data?.assumingMemoryBound(to: UInt8.self)
+    else { return nil }
+    defer { withExtendedLifetime(ctx) {} }
+    ctx.draw(piece, in: CGRect(x: 0, y: 0, width: w, height: h))
+    // 低对比扫描不能套用黑字阈值，否则淡字会被误当作空白装饰。
+    let samples = UnsafeBufferPointer(start: data, count: w * h)
+    let contrast = Int(samples.max() ?? 0) - Int(samples.min() ?? 0)
+    guard contrast >= 2 else { return [] }
+    let weak = contrast < 18
+    let edge = weak ? max(2, contrast / 3) : min(24, contrast / 6)
+    var directions = 0
+    var runs = [Int: Int]()
+    var points = [CGPoint]()
+    for vertical in [false, true] {
+        let start = points.count
+        var supported = 0, run = 0
+        let count = vertical ? h : w
+        for j in 0..<(vertical ? w : h) {
+            var edges = [CGPoint]()
+            // 缩放后的单个边缘可能跨数个像素，沿同一方向的渐变只算一次。
+            var previous = Int(data[vertical ? j : j * w])
+            var direction = 0
+            for i in 1..<count {
+                let x = vertical ? j : i
+                let y = vertical ? i : j
+                let k = y * w + x
+                let delta = Int(data[k]) - previous
+                if abs(delta) >= edge {
+                    previous = Int(data[k])
+                    guard direction != delta.signum() else { continue }
+                    direction = delta.signum()
+                    edges.append(
+                        CGPoint(
+                            x: region.minX + (CGFloat(x) + 0.5) * region.width / CGFloat(w),
+                            y: region.minY + (CGFloat(y) + 0.5) * region.height / CGFloat(h)))
+                }
+            }
+            if edges.count >= (weak ? 6 : 4) {
+                run += 1
+                supported = max(supported, run)
+                runs[edges.count, default: 0] += 1
+                points += edges
+            } else { run = 0 }
+        }
+        // 弱信号需要相邻多条扫描线共同支持，避免单条噪线被放大。
+        if weak && supported < 3 { points.removeSubrange(start...) }
+        if points.count > start { directions += 1 }
+    }
+    // 仅有单向平行线且中间大段空白，不能据此把分隔条当作独立文字栏。
+    if directions == 1, let repeated = runs.values.max(), repeated >= 6,
+       repeated * 10 >= runs.values.reduce(0, +) * 9, inkGroups(points, region).count > 1 { return [] }
+    return points
+}
+
+// 一次绘制也可包含多个栏目。按墨迹投影的连续留白分段，避免长栏替短栏通过覆盖核验。
+private func inkGroups(_ points: [CGPoint], _ region: CGRect) -> [[CGPoint]] {
+    guard points.count >= 12, region.width > 0 else { return [points] }
+    func bin(_ point: CGPoint) -> Int {
+        min(63, max(0, Int((point.x - region.minX) * 64 / region.width)))
+    }
+    var occupied = [Bool](repeating: false, count: 64)
+    for p in points { occupied[bin(p)] = true }
+    var group = [Int](repeating: 0, count: 64)
+    var last = -1, index = 0
+    for i in occupied.indices where occupied[i] {
+        if last >= 0 && i - last >= 9 { index += 1 }
+        group[i] = index
+        last = i
+    }
+    if index == 0 { return [points] }
+    var groups = [[CGPoint]](repeating: [], count: index + 1)
+    for p in points { groups[group[bin(p)]].append(p) }
+    let substantial = groups.filter { $0.count >= 12 && Set($0.map(bin)).count >= 3 }
+    return substantial.count > 1 ? substantial : [points]
+}
+
+private func lineRect(_ line: Line) -> CGRect? {
+    guard let b = line.box, b.count == 4, b[0] >= 0, b[1] >= 0, b[2] <= 1, b[3] <= 1, b[2] > b[0], b[3] > b[1],
+        !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else { return nil }
+    return CGRect(x: b[0], y: b[1], width: b[2] - b[0], height: b[3] - b[1])
+}
+
+// 保留原始绘制见证，不能因一次区域提取失败就把目标从待核清单里删除。
+private func pdfLines(
+    _ image: CGImage, drawings: [CGRect], unknown: Bool, text: [Line], evidence: (CGRect, CGImage) -> [CGPoint]?,
+    full: (CGImage) -> [Line]?
+) -> ([Line], Bool) {
+    let electronic = text.compactMap(lineRect)
+    var comparisons = 2_000_000
+    func sample(_ ink: [CGPoint]) -> [CGPoint] {
+        // 限制复杂页的抽样总量，保留小图，不按面积一刀切。
+        let count = min(128, ink.count)
+        return (0..<count).map { ink[$0 * ink.count / count] }
+    }
+    // 同一次绘制中，明显分离的墨迹需要各自的定位证据。分界取完整墨迹间隙的中点，
+    // 仅约束覆盖投票，原始返回行仍可发布，不能用一条跨区大框证明两侧都已识别。
+    typealias Target = (region: CGRect, points: [CGPoint], lower: CGFloat, upper: CGFloat)
+    func groups(_ region: CGRect, _ ink: [CGPoint]) -> [Target] {
+        let parts = inkGroups(ink, region)
+        var cuts = [-CGFloat.infinity]
+        for (a, b) in zip(parts, parts.dropFirst()) {
+            if let end = a.map(\.x).max(), let start = b.map(\.x).min() {
+                cuts.append((end + start) / 2)
+            }
+        }
+        cuts.append(.infinity)
+        return parts.indices.map { (region, sample(parts[$0]), cuts[$0], cuts[$0 + 1]) }
+    }
+    var targets = [Target]()
+    for region in drawings {
+        guard let ink = evidence(region, image) else {
+            targets.append((region, [], -.infinity, .infinity))
+            continue
+        }
+        if !ink.isEmpty { targets += groups(region, ink) }
+    }
+    func belongs(_ line: Line, _ region: CGRect) -> Bool {
+        guard let b = lineRect(line) else { return false }
+        let i = region.intersection(b)
+        guard !i.isEmpty else { return false }
+        if i.width * i.height >= b.width * b.height * 0.65 { return true }
+        // 小字框的上下留白可占数个像素。只在短边很小、中心在区内且几乎包住
+        // 整幅绘制时反向核验；不能把邻栏或包住多区的大框算作本区文字。
+        guard min(region.width * CGFloat(image.width), region.height * CGFloat(image.height)) <= 32,
+              region.contains(CGPoint(x: b.midX, y: b.midY)),
+              b.width <= region.width * 1.6, b.height <= region.height * 1.6,
+              i.width * i.height >= region.width * region.height * 0.9,
+              comparisons >= drawings.count else { return false }
+        comparisons -= drawings.count
+        return !drawings.contains { other in
+            other != region && b.contains(CGPoint(x: other.midX, y: other.midY))
+        }
+    }
+    func covered(_ target: Target, by rows: [Line]) -> Bool {
+        let (region, points, lower, upper) = target
+        func independent(_ box: CGRect) -> Bool { box.minX >= lower && box.maxX <= upper }
+        // 对异常密集页设上限，耗尽时不冒充覆盖成功。
+        comparisons -= rows.count + electronic.count
+        guard comparisons >= 0 else { return false }
+        let boxes = rows.filter { belongs($0, region) }.compactMap(lineRect)
+        // 电子文字和它自己的 OCR 回声不能单独证明扫描正文已识别。
+        let local = electronic.filter { $0.intersects(region) }
+        let cost = boxes.count * local.count + points.count * (boxes.count + local.count)
+        guard cost <= comparisons else {
+            comparisons = 0
+            return false
+        }
+        comparisons -= cost
+        let scan = boxes.filter { b in !local.contains { e in e.contains(CGPoint(x: b.midX, y: b.midY)) } }
+        if points.isEmpty { return false }
+        // 密集电子文字层也可能覆盖扫描件；单行标题或零散页码不计作正文。
+        let candidates = (local.count >= 3 ? scan + local : scan).filter(independent)
+        let count = points.filter { p in candidates.contains { $0.contains(p) } }.count
+        return count * 2 >= points.count
+    }
+    // 首轮保持原长边和整页上下文；原始区域丢失或仍缺笔画时只追加一次不同尺度的整页。
+    let primary = full(image)
+    var lines = primary ?? []
+    var gaps = targets.filter { !covered($0, by: lines) }
+    if !gaps.isEmpty || unknown || primary == nil {
+        let w = max(1, image.width * 3 / 4)
+        let h = max(1, image.height * 3 / 4)
+        guard
+            let ctx = CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return (lines, true) }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let resized = ctx.makeImage(), let extra = full(resized) else { return (lines, true) }
+        // 提取丢失时按原绘制位置在补识别位图上重新核验，不能只靠一个词判整区成功。
+        gaps = gaps.flatMap { target -> [Target] in
+            guard target.points.isEmpty, let ink = scanInk(target.region, resized) else { return [target] }
+            return groups(target.region, ink)
+        }
+        if lines.isEmpty {
+            lines = extra
+        } else {
+            // 坐标未知时不能截掉补回的有效行。两轮重复在统一显示坐标后由分块层判断。
+            // 只有含定位锚点且整批逐项完全重复才可略过回放。无框单行不能凭同词推定同一处。
+            let replay = lines.count == extra.count && lines.contains { lineRect($0) != nil }
+                && zip(lines, extra).allSatisfy { $0.text == $1.text && $0.box == $1.box }
+            for row in extra where !replay {
+                if row.box == nil {
+                    lines.append(row)
+                } else if unknown || gaps.contains(where: { belongs(row, $0.region) }) {
+                    lines.append(row)
+                }
+            }
+        }
+    }
+    let missing = unknown || gaps.contains(where: { !covered($0, by: lines) })
+    return (lines, missing || (lines.isEmpty && text.isEmpty))
+}
+
+// PDFKit 会把同一基线的独立栏拼成一行。只按可核的电子空白宽度拆分，
+// 不从 OCR 反推文字或切割框；索引不一致、竖排或预算不足时保留原选区。
+private func fragments(_ line: PDFSelection, on page: PDFPage, placements: [PDFDrawings.Placement], budget: inout Int) -> [PDFSelection] {
+    let bounds = line.bounds(for: page)
+    guard budget > 0, bounds.height > 0, bounds.width > 3 * bounds.height,
+          line.numberOfTextRanges(on: page) == 1, let string = line.string else { return [line] }
+    let range = line.range(at: 0, on: page)
+    let text = string as NSString
+    guard range.location != NSNotFound, text.length <= range.length,
+          NSMaxRange(range) <= page.numberOfCharacters else { return [line] }
+
+    var start = 0, i = 0, visible = 0
+    var spans = [NSRange]()
+    while i < text.length {
+        let space = text.rangeOfCharacter(from: .whitespaces, options: [], range: NSRange(location: i, length: text.length - i))
+        if space.location == NSNotFound { break }
+        visible += space.location - i
+        i = NSMaxRange(space)
+        while i < text.length, let u = UnicodeScalar(text.character(at: i)), CharacterSet.whitespaces.contains(u) { i += 1 }
+        if space.location == 0 || i == text.length { continue }
+        guard budget > 0 else { return [line] }
+        budget -= 1
+        let gap = NSRange(location: range.location + space.location, length: i - space.location)
+        guard let selection = page.selection(for: gap),
+              selection.string?.trimmingCharacters(in: .whitespaces).isEmpty == true,
+              selection.bounds(for: page).width >= 3 * bounds.height else { continue }
+        // 大空白还须有右侧的独立绘制，或同一行内与实测空白宽度吻合的 TJ 位移。
+        let blank = selection.bounds(for: page)
+        let tolerance = bounds.height * 0.1
+        guard placements.contains(where: { mark in
+            let p = mark.origin
+            guard p.y >= bounds.minY, p.y <= bounds.maxY else { return false }
+            if mark.advance == 0 { return abs(p.x - blank.maxX) <= tolerance }
+            guard p.x >= bounds.minX - tolerance, p.x < blank.minX else { return false }
+            // 同行可能有多个等宽空隙，不能把后一个 TJ 位移借给前面的普通词距。
+            let aligned = abs(p.x - bounds.minX) <= tolerance
+            if aligned, let after = mark.after, after != visible { return false }
+            if abs(mark.advance - blank.width) <= tolerance { return true }
+            // 显式空格本身也占宽。只有位移本身已达分栏尺度、前缀与行首对应，
+            // 且空白容得下该位移时才拆；普通微调不能借单串宽词距越过阈值。
+            return mark.spaced && aligned && mark.after == visible
+                && mark.advance >= 3 * bounds.height && mark.advance <= blank.width + tolerance
+        }) else { continue }
+        spans.append(NSRange(location: start, length: space.location - start))
+        start = i
+    }
+    guard !spans.isEmpty else { return [line] }
+    spans.append(NSRange(location: start, length: text.length - start))
+    var result = [PDFSelection]()
+    for span in spans {
+        let piece = NSRange(location: range.location + span.location, length: span.length)
+        guard let part = page.selection(for: piece), part.string == text.substring(with: span),
+              !part.bounds(for: page).isEmpty else { return [line] }
+        result.append(part)
+    }
+    return result
+}
+
 func fail(_ code: Int32) -> Never { exit(code) }
 
 // 将竖排方向交给文字框检测器，原字形保持直立，避免直接旋转后无法识别汉字。
@@ -296,13 +929,20 @@ if url.pathExtension.lowercased() == "pdf" {
             let rotated = page.rotation % 180 != 0
             let size = rotated ? CGSize(width: crop.height, height: crop.width) : crop.size
             let transform = ref.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: size), rotate: 0, preserveAspectRatio: true)
+            let drawings = PDFDrawings(crop)
+            let stream = CGPDFContentStreamCreateWithPage(ref)
+            drawings.scan(stream)
+            CGPDFContentStreamRelease(stream)
             var electronic = [Line]()
             if page.numberOfCharacters > 0, let selection = page.selection(for: NSRange(location: 0, length: page.numberOfCharacters)) {
-                for line in selection.selectionsByLine() {
-                    guard let text = line.string, !text.isEmpty else { continue }
-                    let rect = line.bounds(for: page).applying(transform)
-                    let box = displayBox(CGRect(x: rect.minX/size.width, y: rect.minY/size.height, width: rect.width/size.width, height: rect.height/size.height))
-                    electronic.append(Line(text: text, box: box))
+                var budget = 2048
+                for selectionLine in selection.selectionsByLine() {
+                    for line in fragments(selectionLine, on: page, placements: drawings.placements, budget: &budget) {
+                        guard let text = line.string, !text.isEmpty else { continue }
+                        let rect = line.bounds(for: page).applying(transform)
+                        let box = displayBox(CGRect(x: rect.minX/size.width, y: rect.minY/size.height, width: rect.width/size.width, height: rect.height/size.height))
+                        electronic.append(Line(text: text, box: box))
+                    }
                 }
             }
             // 文字层可能仅有页码或水印，整页补识别才能覆盖内联图像与嵌套表单。
@@ -320,16 +960,16 @@ if url.pathExtension.lowercased() == "pdf" {
             for line in electronic {
                 add(loc, line.text, "text", index+1, inkBox(line.box, image: bitmap, rotation: rotation), line.box == nil)
             }
-            guard let observed = recognize(bitmap, pdf: true) else { missing(); return }
-            var resources: CGPDFDictionaryRef?, objects: CGPDFDictionaryRef?
-            let embedded = ref.dictionary.map { CGPDFDictionaryGetDictionary($0, "Resources", &resources) } == true &&
-                resources.map { CGPDFDictionaryGetDictionary($0, "XObject", &objects) } == true &&
-                objects.map { CGPDFDictionaryGetCount($0) > 0 } == true
-            if (embedded || electronic.isEmpty) && observed.allSatisfy({ row in
-                electronic.contains(where: { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == row.text })
-            }) { missing() }
+            // 位图已临时归零旋转。先按原裁剪原点计覆盖，只有发布行框时才旋转回显示页。
+            let normalize = CGAffineTransform(a: 1/crop.width, b: 0, c: 0, d: -1/crop.height,
+                                              tx: -crop.minX/crop.width, ty: crop.maxY/crop.height)
+            let regions = drawings.regions.map { $0.applying(normalize) }
+            let text = electronic.map { Line(text: $0.text, box: rotatedBox($0.box, -rotation)) }
+            let (observed, partial) = pdfLines(bitmap, drawings: regions, unknown: drawings.unknown,
+                                               text: text, evidence: scanInk, full: { recognize($0, pdf: true) })
+            if partial || drawings.textLimit { missing() }
             for line in observed {
-                add(loc + " · OCR", line.text, "ocr", index+1, rotatedBox(inkBox(line.box, image: bitmap, rotation: 0), rotation))
+                add(loc + " · OCR", line.text, "ocr", index+1, rotatedBox(inkBox(line.box, image: bitmap, rotation: 0), rotation), line.box == nil)
             }
         }
     }

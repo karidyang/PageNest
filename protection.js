@@ -81,25 +81,168 @@ async function unchanged(p, expected, root, db) {
   );
   trustedTarget(data, db, root, expected.target);
 }
+// 在排空让出执行权前固定内存版本，取锁后再固定根和清单，不能把后读到的替身当作基线。
+function captureBinding(lib) {
+  const { root, db, secret } = lib, { id, rev } = db, checksum = digest(db);
+  const current = () => ensure(lib.root === root && lib.db === db &&
+    lib.secret === secret && db.id === id && db.rev === rev && digest(db) === checksum,
+    "登记期间资料库已变化");
+  return async () => {
+    current();
+    const target = await rootId(root), file = join(root, "library.json");
+    const manifest = await identity(file);
+    let bytes;
+    const verify = async () => {
+      const proof = { identity: manifest };
+      const disk = await read(root, "library.json", proof);
+      ensure((await rootId(root)) === target && disk.id === id && disk.rev === rev &&
+        digest(disk) === checksum && (bytes === undefined || proof.hash === bytes),
+        "登记期间目标或清单已变化");
+      bytes = proof.hash;
+      current();
+    };
+    await verify();
+    return { current, verify, target };
+  };
+}
 // 主窗口已有忙状态；同进程其他调用也不能同时提交同一份登记。
+// 只有原创建对象能证明出生。退出后不重造出生，须另核本次完整清理的独立事实。
+const newborn = new WeakMap(), virgin = new WeakMap(), claims = new WeakMap();
+async function create(root) {
+  const lib = await Library.create(root);
+  newborn.set(lib, { root: lib.root, db: lib.db, secret: lib.secret, digest: digest(lib.db) });
+  return lib;
+}
+function takeFirst(token, profile) {
+  const evidence = claims.get(token);
+  claims.delete(token);
+  ensure(evidence && evidence.profile === profile, "首次登记未确认");
+  return evidence;
+}
+function firstClear(index, lib) {
+  const guard = require("./guard"), profile = index.profile, db = lib.db, root = lib.root, secret = lib.secret;
+  const scope = index.localScope(lib), first = virgin.get(lib);
+  const current = () => index.lib === lib && lib.db === db && lib.root === root && lib.secret === secret &&
+    !db.stage && !db.garbage && index.profile === profile &&
+    index.publicationSession === scope.session && scope.session?.(lib) === true;
+  if (!current()) return;
+  const plan = guard.local.first(scope, lib, first?.profile === profile ? first : null);
+  if (!plan) return;
+  // 先核原问题与确认时的登记根。只能消费一次，不能从重开时的旧问题补办。
+  let used = false;
+  return (question, bound) => {
+    ensure(!used && current() && virgin.get(lib) === first, "初建会话已变化");
+    used = true;
+    virgin.delete(lib);
+    ensure(question?.created === true && question.identity && question.folder, "缺本次清理问题");
+    const { identity, folder } = question;
+    const check = () => {
+      ensure(current() && question.identity === identity && question.folder === folder, "清理会话已变化");
+      index.checkQuestion(lib, question);
+    };
+    const finish = plan(bound, current, check, identity, question);
+    let finished = false;
+    return () => {
+      ensure(!finished, "清理已消费");
+      finished = true;
+      const marker = index.takeClearOrigin(lib, question);
+      ensure(current() && marker && question.identity === identity && question.folder === folder &&
+        index.stopState(lib) === "paused" && !index.stopping && !index.closing && !index.live &&
+        !index.worker && !index.temporaryJobs.size, "本次停建落点未确认");
+      // 新建、原职责独立沿革与本次完整清理都只可证明阻断零态，不能据此签发重建。
+      finish(marker, (row, origin) => {
+        const token = Object.freeze({});
+        claims.set(token, Object.freeze({ profile, row, marker, origin,
+          request: origin === "birth" ? first.request : require("node:crypto").randomUUID() }));
+        return token;
+      });
+      // 只沿原清理栈回传刚消费的实体，禁止凭稍后读到的同名文件补认。
+      return marker;
+    };
+  };
+}
+// 只从原普通编辑入口取得旧版。没有原证时主库仍可按原规则登记，绝不补接旧授权。
+function update(index, lib, current) {
+  const guard = require("./guard"), p = index.profile, db = lib.db, root = lib.root;
+  const scope = index.localScope(lib), secret = lib.secret;
+  const same = () => current() && index.lib === lib && lib.root === root && lib.secret === secret &&
+    index.publicationSession === scope.session && scope.session?.(lib) === true;
+  if (!same() || db.stage || db.garbage) return;
+  let history;
+  try { history = guard.local.history(scope, lib); }
+  catch {
+    // 未能取得前证不能续签。派生索引缺证不应阻止原资料编辑，失锁隔离仍由原预检拒写。
+    guard.requireOrder(p);
+    return;
+  }
+  if (!history) return;
+  let used = false;
+  return () => {
+    ensure(!used, "登记沿革已消费");
+    used = true;
+    const next = lib.db;
+    const valid = () => same() && next === lib.db && db !== next && next.id === db.id &&
+      digest(db) === scope.digest && Number.isSafeInteger(next.rev) && next.rev > db.rev &&
+      !next.stage && !next.garbage && digest(next.migration ?? null) === digest(db.migration ?? null);
+    return bindScoped(p, lib, null, false, atomic, guard.bindingScope(registry(p)),
+      { history, valid, scope: index.localScope(lib) });
+  };
+}
 const writing = new Set();
-async function bind(p, lib, receipt, approval = false, save = atomic) {
+function bind(p, lib, receipt, approval = false, save = atomic) {
+  return bindScoped(p, lib, receipt, approval, save,
+    save === atomic && require("./guard").bindingScope(registry(p)));
+}
+async function bindScoped(p, lib, receipt, approval, save, scope, change) {
+  const birth = newborn.get(lib), previous = virgin.get(lib);
+  newborn.delete(lib);
+  virgin.delete(lib);
   const path = registry(p);
+  const ordinary = save === atomic;
+  if (ordinary && writing.has(path)) require("./guard").bindingFailed(path, false, scope);
   ensure(!writing.has(path), "登记正在更新，请重试");
   writing.add(path);
+  let release, pinned;
   try {
-    await commitBinding(p, lib, receipt, approval, save);
+    const capture = ordinary && captureBinding(lib);
+    // 仅串行本进程参与的索引读写，登记内容、归属核验与原子替换仍走原实现。
+    release = await require("./guard").beforeBinding(path);
+    // 普通登记必须持有到目录刷盘、落点与目标回读全部完成。
+    const leave = ordinary ? require("./guard").publicationOrder(p) : null;
+    try {
+      pinned = capture && await capture();
+      await commitBinding(p, lib, receipt, approval, save, pinned, leave, change, birth, previous);
+      if (pinned) pinned.current();
+    } catch (error) {
+      // 离锁仍须完成独立后检；两处都失败时不能让关错吞掉登记原错。
+      try {
+        leave?.();
+      } catch (failure) {
+        throw new AggregateError([error, failure], failure.message, { cause: error });
+      }
+      throw error;
+    }
+    leave?.();
+    // 目录离锁未确认时，不能因持有期间曾核准就交出首建依据。
+    if (pinned?.first) virgin.set(lib, pinned.first);
+  } catch (error) {
+    // 内部重新登记也走这里。先让离锁核验结束，再同步撤票，不能等主侧接到拒绝。
+    if (ordinary) require("./guard").bindingFailed(path, pinned?.saving === true, scope);
+    throw error;
   } finally {
+    release?.();
     writing.delete(path);
   }
 }
-async function commitBinding(p, lib, receipt, approval, save) {
+async function commitBinding(p, lib, receipt, approval, save, pinned, leave, change, birth, previous) {
   const proof = {};
   const data = await load(p, proof),
     { db, root, secret } = lib,
     old = data.roots[db.id],
     identity = await rootId(root);
   const relocate = approval && !!old;
+  const selected = data.id === db.id;
+  const prior = old && digest([db.id, old]);
   const baseline = approval || {
     registry: proof.identity,
     digest: digest(data),
@@ -121,6 +264,13 @@ async function commitBinding(p, lib, receipt, approval, save) {
   }
   const retired = receipt || old?.retired;
   ensure(!db.migration || retired?.id === db.migration.id, "缺少迁移退役凭据");
+  // 只对显式迁址换控制实例。业务 UUID 及旧根实体留在退役沿革，新实例绝不复用旧分区。
+  const instance = relocate ? require("node:crypto").randomUUID() : old?.instance;
+  if (relocate) {
+    ensure(approval.confirmed && approval.state !== "clearing" && approval.state !== "question" &&
+      !(old.priorRoots || []).includes(root) && old.rev === db.rev && old.checksum === digest(db), "迁址前序未核实");
+    lib.instance = instance;
+  } else ensure((lib.instance ?? null) === (old?.instance ?? null), "控制实例不符");
   data.roots[db.id] = {
     root,
     identity,
@@ -133,32 +283,105 @@ async function commitBinding(p, lib, receipt, approval, save) {
     rev: db.rev,
     checksum: digest(db),
     retired,
+    ...(instance ? { instance, priorInstances:relocate ? [...(old.priorInstances || []),old.instance ?? null] : old.priorInstances } : {}),
   };
   data.id = db.id;
   const record = { data, checksum: digest(data) };
   // 迁移使用持锁助手核验原登记和目标；普通登记由 atomic 在临时件刷盘后核验。
-  if (save !== atomic) return save(registry(p), record);
+  if (save !== atomic) {
+    ensure(!old && !approval && receipt && db.migration?.protocol === 4 &&
+      receipt.id === db.migration.id && !instance, "仅接受持锁的首次升级");
+    return save(registry(p), record, proof.identity ? baseline.digest : null);
+  }
+  pinned.current();
+  ensure(identity === pinned.target, "登记目标已变化");
   const recheck = async () => {
     if (relocate) {
       await checkMissing(old, db);
       for (const previous of old.priorRoots || [])
         ensure(!(await exists(previous)), "原登记根已重新出现，请核对副本冲突");
     }
-    if (approval)
-      ensure(digest(await read(root)) === digest(db), "提交前清单已变化");
+    await pinned.verify();
     await unchanged(p, baseline, root, db);
+    pinned.current();
   };
-  await save(registry(p), record, async () => {
+  const fresh = birth && !old && !approval && !receipt && !db.migration &&
+    birth.db === db && birth.secret === secret && birth.root === root && birth.digest === digest(db);
+  const step = change?.history;
+  const guard = require("./guard");
+  const priorValid = () => change.valid() && selected && !approval && !receipt &&
+    old?.root === root && old.identity === identity && old.secret === secret &&
+    (!old.retired || db.migration?.id === old.retired.id) && prior === step.old.row && old.rev === step.old.rev && old.checksum === step.old.digest;
+  const beforeRename = async () => {
     await recheck();
-    // 拒绝之前不动新分区；一旦登记改名成功，禁读标记必须已刷盘。
-    if (relocate)
-      await approval.index.inheritStop(
-        { root: old.root, db },
-        lib,
-        approval.state,
-        recheck,
-      );
-  });
+    // 旧根的暂停或缓存不复制。新域由宿主在提交前独占建立禁读件。
+    if (relocate) ensure(approval.index.stopState({root:old.root,db,instance:old.instance}) === approval.state,
+      "迁址期间原状态变化");
+    pinned.current();
+  };
+  // 原子写内部无法从抛错推断改名与刷盘进度，从调用前起保守处理。
+  pinned.saving = true;
+  // 临时件、关闭前后原核验仍由 atomic 完成。另把持柄时观察到的最终登记固定到接续点。
+  let published, stamp;
+  let carry = step && !step.finish && previous?.profile === p && previous.row === prior &&
+    previous.stamp === step.old.stamp && priorValid();
+  const verify = async () => {
+    await pinned.verify();
+    // 所有切库都沿用持柄时的最终指纹，关闭后不能重新认领同内容的另一件。
+    const seen = guard.registrationStamp(p);
+    ensure(!stamp || stamp === seen, "登记关闭期间变化");
+    stamp = seen;
+    if (!step?.finish) return;
+    const now = guard.registration(p, lib);
+    ensure(priorValid() && now.row === digest([db.id, data.roots[db.id]]) &&
+      (!published || published.stamp === now.stamp), "登记交接已变化");
+    published = now;
+  };
+  let commitRegistry;
+  if (relocate) {
+    // 先把冲突检查和旧实例排空核验放在临时件创建前，避免失败时已改动派生分区。
+    await beforeRename();
+    approval.index.checkTransfer({root:old.root,db,instance:old.instance},lib,approval.state);
+    commitRegistry = guard.registrationTransition(p,leave,baseline.digest,record,"relocate",approval);
+  }
+  verify.beforeReplace = () => {
+    pinned.current();
+    // 同字节替换也会切断首次身份。仅舍弃资格，不借派生记录回滚原资料。
+    if (carry) carry = priorValid() && guard.registrationStamp(p) === previous.stamp;
+    if (step?.before) {
+      ensure(priorValid(), "普通登记前序不明");
+      step.before(leave, change.scope, priorValid, Object.freeze({
+        row: digest([db.id, data.roots[db.id]]), rev: db.rev, digest: digest(db),
+      }));
+    }
+    // 在已核过临时件的最后同步段占住代际。迁址或恢复不能沿用现有索引身份。
+    if (relocate) {
+      ensure(commitRegistry && !step && !receipt && approval.confirmed, "迁址凭据不完整");
+      return;
+    }
+    if (db.migration) {
+      // 仅承接已经提交的升级代。原来源、退役及激活序列还须由独立宿主逐项复核。
+      ensure(!commitRegistry && old?.retired?.id === db.migration.id && !receipt && !approval &&
+        db.migration.protocol === 4 && old.retired.proof, "未核实升级沿革");
+      commitRegistry = guard.registrationTransition(p,leave,baseline.digest,record,
+        step?.before ? "ordinary-binding" : "select");
+      return;
+    }
+    ensure(!commitRegistry && !relocate && !receipt && !db.migration, "需独立登记");
+    commitRegistry = guard.registrationTransition(p, leave, proof.identity ? baseline.digest : null,
+      record, step?.before ? "ordinary-binding" : old ? "select" : "create");
+  };
+  await save(registry(p), record, beforeRename, undefined, undefined, undefined, verify);
+  pinned.current();
+  // 原发布已完成目录刷盘、句柄关闭和落点回读，才可条件提交。失败保留未完。
+  commitRegistry(stamp);
+  if (step?.finish) {
+    ensure(published && priorValid(), "登记后序不明");
+    step.finish(leave, change.scope, priorValid, published);
+  } else if ((fresh || (carry && priorValid())) && stamp && guard.registrationStamp(p) === stamp) {
+    pinned.first = { profile: p, stamp, row: digest([db.id, data.roots[db.id]]),
+      request: previous?.request || require("node:crypto").randomUUID() };
+  }
 }
 async function verified(file, f) {
   const before = await identity(file);
@@ -368,6 +591,8 @@ async function checkMissing(old, db) {
   ensure(!(await exists(old.root)), "原登记根已重新出现，请核对副本冲突");
 }
 async function registered(p, root, confirm, protect = (run) => run()) {
+  // 重新定位可能跨越用户确认，失败只能暂停发起时的旧会话。
+  const scope = require("./guard").bindingScope(registry(p));
   const proofBefore = {};
   const data = await load(p, proofBefore);
   root ||= data.roots[data.id]?.root;
@@ -385,7 +610,11 @@ async function registered(p, root, confirm, protect = (run) => run()) {
       /^[a-f0-9-]{36}$/.test(id) &&
       (await exists(join(p, id + ".intent")))
     )
-      return protect(() => require("./migration").resume(p, root, db));
+    {
+      const resumed=await protect(() => require("./migration").resume(p, root, db));
+      upgraded.add(resumed);
+      return resumed;
+    }
     ensure(
       typeof id === "string" &&
         /^[a-f0-9-]{36}$/.test(id) &&
@@ -452,7 +681,7 @@ async function registered(p, root, confirm, protect = (run) => run()) {
       await checkMissing(old, db);
       const { ContentIndex } = require("./content");
       approval.index = new ContentIndex(p);
-      approval.state = approval.index.stopState({ root: old.root, db });
+      approval.state = approval.index.stopState({ root: old.root, db, instance:old.instance });
       ensure(
         approval.state !== "question",
         "清理待确认，请将资料库放回原位置后重新确认或取消",
@@ -473,8 +702,19 @@ async function registered(p, root, confirm, protect = (run) => run()) {
         (!moving || !(await exists(old.root))),
       "确认期间位置或清单已变化",
     );
-    await bind(p, new Library(root, db), null, approval);
-    return registered(p, root);
+    let target;
+    try {
+      require("./guard").requireOrder(p);
+      target = new Library(root, db);
+    } catch (error) {
+      require("./guard").bindingFailed(registry(p), false, scope);
+      throw error;
+    }
+    if (moving) approval.confirmed = require("node:crypto").randomUUID();
+    await bindScoped(p, target, null, Object.freeze(approval), atomic, scope);
+    const opened=await registered(p,root);
+    if (moving) relocated.add(opened);
+    return opened;
   }
   ensure(
     rid === old.identity &&
@@ -489,6 +729,10 @@ async function registered(p, root, confirm, protect = (run) => run()) {
     digest(actual.db) === digest(db) && (await rootId(root)) === rid,
     "核验期间清单或目录变化",
   );
+  // 打开可能先恢复清单再登记。无须恢复的等值库仍可查看已有资料。
+  if (data.id !== db.id || db.rev !== old.rev || db.stage || db.garbage ||
+      allFiles(db).some(f => f.pending))
+    require("./guard").requireOrder(p);
   const lib = await Library.open(root, old.secret, db.id);
   // 自动重开 A 不能用等值改写破坏 B 的恢复基线。恢复动作若真正更新了清单，仍须登记。
   const proofAfter = {};
@@ -506,6 +750,8 @@ async function registered(p, root, confirm, protect = (run) => run()) {
     digest(lib.db) === old.checksum
   )
     lib.bound = true;
+  lib.instance = old.instance;
+  lib.priorInstances = old.priorInstances || [];
   lib.priorRoots = old.priorRoots || [];
   return lib;
 }
@@ -547,6 +793,10 @@ function checkPools(stages, volumes, pools) {
     }
   }
 }
+// 迁址的初建资格只随同一次登记返回的原库对象，不根据缺件或路径猜测。
+const relocated=new WeakSet(), upgraded=new WeakSet();
+function takeUpgrade(lib) { return upgraded.delete(lib); }
+function takeRelocation(lib) { return relocated.delete(lib); }
 async function upgrade(source, parent, p, authorize, witness) {
   await load(p);
   await local(source);
@@ -579,7 +829,8 @@ async function exportFile(source, target, expected) {
   );
 }
 Object.assign(module.exports, {
-  registered,
+  registered, takeRelocation, takeUpgrade,
+  create, firstClear, takeFirst, update,
   rootId,
   checkPools,
   exportFile,

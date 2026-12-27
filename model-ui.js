@@ -303,6 +303,19 @@ function stopAnalysis() {
     modelCall("cancel");
   }
 }
+// 两种本地回执的分隔符不同。仅解释整条失败原因，不改发送内容、模型输出或其他错误。
+function attachmentNotice(text, usage = false) {
+  const prefix = usage
+    ? /^已使用附件(?:正文(?:及OCR)?|OCR) · [1-8]\/\d+ · (?:已截断 · )?/
+    : /^未能读取附件文字，本次未发送。/;
+  const header = typeof text === "string" && text.match(prefix)?.[0];
+  if (!header) return text;
+  const sep = usage ? " · " : "；";
+  return header + text.slice(header.length).split(sep).map((note) => {
+    const reason = /^附件 [1-8] 失败：(.+)$/.exec(note)?.[1];
+    return note + (extractionHints.get(reason) || "");
+  }).join(sep);
+}
 function modelButtons(v, x = "") {
   if (modelSettings.mode === "off") return "";
   const pending = analysisJob?.target === v && !!analysisJob;
@@ -323,11 +336,11 @@ function modelButtons(v, x = "") {
           "analyze" + (x === "" ? "" : ":" + x),
           "用 " + providerLabel() + " 分析",
         ) +
-        (v?.error ? "<p>" + esc(v.error) + " · 已回退到离线匹配</p>" : "") +
+        (v?.error ? "<p>" + esc(attachmentNotice(v.error)) + " · 已回退到离线匹配</p>" : "") +
         (v?.result
           ? "<p>" +
             esc(
-              [v.result.usage, v.result.network].filter(Boolean).join(" · "),
+              [attachmentNotice(v.result.usage, true), v.result.network].filter(Boolean).join(" · "),
             ) +
             '</p><p class="modelTags">' +
             esc(v.result.tags.map((t) => "#" + t).join(" ")) +

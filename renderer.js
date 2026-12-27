@@ -247,13 +247,21 @@ function msg(t, command, execute) {
   }
   notice.timeout = setTimeout(
     () => {
-      if (timer === notice) clearNotice();
+      if (timer !== notice) return;
+      const back = notice.recycle && $("toast").contains(document.activeElement);
+      clearNotice();
+      if (back && !modal) $("head").querySelector('[data-a="search"]')?.focus();
     },
     command ? 10000 : 2600,
   );
 }
 function clearNotice() {
   clearTimeout(timer?.timeout);
+  if (timer?.rebuild) $("toast").classList.remove("aboveRebuild");
+  if (timer?.recycle) {
+    $("toast").classList.remove("recycle");
+    $("toast").removeAttribute("tabindex");
+  }
   if (timer) timer.run = null;
   timer = null;
   $("toast").textContent = "";
@@ -818,12 +826,26 @@ function guard() {
     }
     discarding = true;
     $("guard").innerHTML =
-      '<div class="cover"><section class="dialog confirm" role="alertdialog" aria-label="放弃更改"><h2>放弃这次更改？</h2><p>未保存的正文、附件和备注将丢失。原文件不会被移动。</p><div class="row"><button class="outline danger" data-a="discard">放弃更改</button><div class="grow"></div><button class="primary" id="stay" data-a="stay">继续编辑</button></div></section></div>';
+      '<div class="cover"><section class="dialog confirm" role="alertdialog" aria-label="放弃更改"><h2>放弃这次更改？</h2><p>' + ($("saveStatus")?.dataset.blocked ? "关闭将丢失当前草稿，不会撤销已经提交的操作。请先复制需要保留的内容。" : "未保存的正文、附件和备注将丢失。原文件不会被移动。") + '</p><div class="row"><button class="outline danger" data-a="discard">放弃更改</button><div class="grow"></div><button class="primary" id="stay" data-a="stay">继续编辑</button></div></section></div>';
     $("overlay").inert = true;
     $("stay").focus();
     return;
   }
+  // 关闭搜索或核对提示后只回到仍在本页的入口，避免换库后借旧入口抢焦点。
+  const back = modal === "search" && !switching ? searchOpener :
+    (modal === "delete" || $("moveWarning")) && !switching ? $("body").querySelector('[data-a="detail:' + selected + '"]') ||
+      $("head").querySelector('[data-a="search"]') : null;
+  // 搜索可能已让给其他弹窗或焦点。关闭前保存归属，关闭后再确认没有新的返回目标。
+  const origin = modal === "search" && rollbackSearch;
+  const inside = origin && origin.input === $("q") && !discarding && !$("guard").firstElementChild &&
+    $("overlay").contains(document.activeElement);
   closeDialog();
+  if (document.activeElement !== document.body) return;
+  if (origin && (!inside || !back || !settingsForeground() || !settingsView?.current() ||
+      origin.status !== $("privacyStatus") || origin.session !== accessToken ||
+      origin.root !== device.lib?.path || origin.id !== settings.id)) return;
+  if (back?.isConnected) back.focus({ preventScroll: true });
+  else if (origin) focusSettingsStatus(origin.status);
 }
 function continueEdit() {
   purgeIds = null;
@@ -1648,6 +1670,52 @@ function viewToggle() {
   );
 }
 
+// 搜索框可以覆盖设置页，两个按钮各自关联就近的说明，避免读到被遮住的提示。
+function rebuildControl(id, cls) {
+  return (
+    '<div class="row rebuild-control"><small class="grow" id="' +
+    id +
+    '">选择重建仅授权建立本库的本地索引。授权保存后，即使退出，重开本库并通过复核也会自动续建。向模型发送内容仍须逐次授权。</small><button class="' +
+    cls +
+    '" data-a="rebuildIndex" aria-describedby="' +
+    id +
+    '">重建索引</button></div>'
+  );
+}
+
+// 页面只负责沿用原来的忙态和提示。真正发送的函数由隔离预加载仅在本次原生分发栈内给出。
+function bindRebuildControl(entry) {
+  const session = accessToken, fromSearch = entry === "searchRebuild";
+  // 回包很快时新准备可能已就绪。连击的后半次不能换焦点或再投，独立按下仍交预加载核验。
+  const button = $(entry).nextElementSibling;
+  let followUp = false;
+  button.onmousedown = e => {
+    followUp = e.button === 0 && e.detail > 1;
+    if (followUp) e.preventDefault();
+  };
+  button.onkeydown = () => { followUp = false; };
+  desktop.bindRebuild(entry, session, (submit, retryPrepare) => {
+    if (followUp) return;
+    if (session !== accessToken || switching || saving || discarding ||
+        (fromSearch ? modal !== "search" :
+          modal || !settingsView?.current() ||
+          (innerWidth <= 740 && !$("demo").classList.contains("compact")))) return;
+    if (!submit) {
+      if (retryPrepare === true) bindRebuildControl(entry);
+      clearRebuildMessage();
+      return showRebuildMessage(rebuildRound,"请确认完整说明可见并核对本库状态，重建未发出");
+    }
+    act("rebuildIndex", submit);
+  });
+}
+
+// 键盘进入或状态迟到重新换行时，只跟随仍持有焦点的入口，不能把按下中的指针目标移走。
+function revealRebuild(button) {
+  if (button?.matches(".rebuild-control button:focus-visible"))
+    button.parentElement.scrollIntoView({ block: "nearest" });
+}
+document.addEventListener("focusin", (event) => revealRebuild(event.target));
+
 function settingsPage() {
   const m = machine(),
     lib = m.lib || {},
@@ -1656,8 +1724,11 @@ function settingsPage() {
     '<div class="settings"><h2>设置</h2><p class="small">' +
     m.label +
     " 本机设置，不影响另一台电脑的资料库。</p>" +
+    '<section class="setcard"><h3>隐私与索引缓存</h3><p class="small" id="privacyStatus">正在核对…</p><p class="small">本机明文索引仅用于检索。清空成功后保持停建，重启也不会自行恢复。清空保留原件和备份，不擦除系统快照。旧 DOC、XLS 仅按文件名搜索，请用可信软件另存为 DOCX、XLSX。图片仅 PNG、JPEG 支持识别，其他格式可保存，预览取决于系统。</p><div class="row index-cleanup"><button class="outline" data-a="pauseIndex">暂停并清理</button><button class="outline" data-a="clearIndex">清空缓存或重试清理</button><button hidden id="cancelPending" class="outline" data-a="cancelPending">取消待确认清理</button></div>' +
+    rebuildControl("settingsRebuild", "primary") +
+    '</section>' +
+    // 先完整呈现本地索引说明，避免模型卡换行把授权条件挤出首屏。
     modelCard() +
-    '<section class="setcard"><h3>隐私与索引缓存</h3><p class="small" id="privacyStatus">正在核对…</p><p class="small">本机明文索引仅用于检索。模型摘录须逐次授权。清空保留原件和备份，不擦除系统快照。旧 DOC、XLS 仅按文件名搜索，请用可信软件另存为 DOCX、XLSX。图片仅 PNG、JPEG 支持识别，其他格式可保存，预览取决于系统。</p><div class="row"><button class="outline" data-a="pauseIndex">暂停并清理</button><button class="outline" data-a="clearIndex">清空缓存或重试清理</button><button hidden id="cancelPending" class="outline" data-a="cancelPending">取消待确认清理</button><button class="primary" data-a="rebuildIndex">重建索引</button></div></section>' +
     '<section class="setcard" id="setLib"><div class="row"><span class="symbol">' +
     i("folder") +
     '</span><div class="grow"><h3>资料库位置</h3><div class="libpath">' +
@@ -1693,11 +1764,7 @@ function settingsPage() {
     i("trash") +
     '</span><div class="grow"><h3>回收站</h3><small>资料和附件一直保留，只有手动永久删除或清空后才会从磁盘移除。</small></div><button class="outline" data-a="go:trash">打开回收站</button></div></section>' +
     '<section class="setcard"><h3>本地备份与恢复</h3><p class="small">包含项目、资料、附件、收藏和回收站。请选择库外空目录，建议使用其他磁盘。</p><div class="row"><button class="primary" data-a="backup">完整备份</button><button class="outline" data-a="recover">恢复备份</button><button class="outline" data-a="open">打开已有库</button>' +
-    (device.lib?.snapshotTime
-      ? '<button class="outline" data-a="rollbackCopy">准备独立回退</button></div><p class="small">封存时间 ' +
-        esc(device.lib.snapshotTime) +
-        "，旧版不会带回后续修改。请先核对差异并保留新版备份。</p>"
-      : "</div>") +
+    '<span id="rollbackButton" hidden></span></div><p class="small" id="snapshotTime" hidden></p>' +
     "</section></div>"
   );
 }
@@ -1728,60 +1795,20 @@ async function makeDir() {
   go("p" + p, folders.at(-1).id);
 }
 
-function render(reset = false) {
+function render(reset = false, afterRecycle = false) {
   let y = reset ? 0 : $("body").scrollTop;
+  settingsView = undefined;
   sidebar();
-  head();
+  // 同库回收和恢复不改标题栏。保留后继搜索的返回焦点，并在同步后按当前输入撤换旧名单。
+  if (!afterRecycle) head();
+  else if (modal === "search") {
+    if ($("indexState").contains(document.activeElement) || $("matches").contains(document.activeElement))
+      $("q").focus();
+    lookup();
+  }
   if (page === "settings") {
     $("body").innerHTML = settingsPage();
-    const status = $("privacyStatus");
-    const cancelPending = $("cancelPending");
-    call("indexStatus")
-      .then((r) => {
-        cancelPending.hidden = !r.awaiting;
-        return r;
-      })
-      .then(
-        (r) =>
-          (status.textContent = [
-            r.residual ||
-              (r.paused
-                ? "已停建"
-                : r.failed
-                  ? "不可用"
-                  : r.done +
-                    "/" +
-                    r.total +
-                    " · " +
-                    r.errors.length +
-                    " 项异常"),
-            r.cache,
-            r.size + " 字节",
-            r.snapshot &&
-              "升级快照 " +
-                (r.time || "时间未知") +
-                " " +
-                r.snapshot +
-                " · " +
-                ([
-                  r.snapshotBytes,
-                  r.snapshotUsage?.logical,
-                  r.snapshotUsage?.total,
-                ].every((n) => Number.isSafeInteger(n) && n >= 0)
-                  ? "附件分配 " +
-                    r.snapshotBytes +
-                    " 字节 · 附件逻辑 " +
-                    r.snapshotUsage.logical +
-                    " 字节 · 快照总分配 " +
-                    r.snapshotUsage.total +
-                    " 字节（含清单和目录，不含外部日志。克隆块可能共享，分配量不代表可回收空间）"
-                  : "占用未知") +
-                "。降级前请另存新增及变更资料，使用独立旧版配置恢复至空目录。",
-          ]
-            .filter(Boolean)
-            .join(" · ")),
-      )
-      .catch(() => (status.textContent = "状态不可用"));
+    refreshSettingsStatus();
     $("body").scrollTop = y;
     persist();
     return;
@@ -1876,6 +1903,140 @@ function render(reset = false) {
   persist();
 }
 
+function settingsForeground() {
+  return !modal && !saving && !discarding && document.hasFocus() &&
+    document.visibilityState === "visible" &&
+    (innerWidth > 740 || $("demo").classList.contains("compact"));
+}
+
+const checkingRollback = "正在核对索引状态和回退条件…";
+function focusSettingsStatus(status) {
+  // 关闭搜索时核对可能已经结束。只扩写等待提示，不能把已到的结果改回等待。
+  if (status.textContent === "正在核对…") status.textContent = checkingRollback;
+  status.tabIndex = -1;
+  status.setAttribute("aria-live", "polite");
+  status.addEventListener("blur", () => status.removeAttribute("aria-live"), { once: true });
+  status.focus({ preventScroll: true });
+  if (document.activeElement === status) status.scrollIntoView({ block: "start" });
+}
+
+function refreshSettingsStatus() {
+  settingsView?.clear();
+  const status = $("privacyStatus");
+  const cancelPending = $("cancelPending");
+  const slot = $("rollbackButton"),
+    note = $("snapshotTime");
+  const session = accessToken,
+    generation = indexGeneration,
+    db = settings,
+    root = device.lib?.path,
+    id = db.id,
+    rev = db.rev;
+  // 打开库时的登记可能已失效。时间、统计和回退入口须来自同一份当前应答。
+  const view = {
+    current: () =>
+      !view.invalid &&
+      generation === indexGeneration &&
+      settings === db &&
+      settings.rev === rev &&
+      view.attached(),
+    attached: () =>
+      settingsView === view &&
+      page === "settings" &&
+      !switching &&
+      accessToken === session &&
+      device.lib?.path === root &&
+      settings.id === id &&
+      status.isConnected !== false &&
+      status === $("privacyStatus"),
+    async onSync() {
+      if (view.invalid || (settings === db && settings.rev === rev)) return;
+      view.clear();
+      // 直接同步及 await change 后的重绘都可接管。仅原页仍保留时补查一次。
+      await Promise.resolve();
+      await Promise.resolve();
+      if (view.attached()) refreshSettingsStatus();
+    },
+    clear() {
+      // 停发已经推进代次，旧答失效仍可能是原设置页。只接住前景即将消失的回退焦点。
+      const follow = view.available && view.attached() && settingsForeground() &&
+        document.activeElement === slot.querySelector('button[data-a="rollbackCopy"]');
+      view.invalid = true;
+      view.available = false;
+      status.textContent = "";
+      cancelPending.hidden = true;
+      slot.innerHTML = "";
+      note.textContent = "";
+      slot.hidden = note.hidden = true;
+      if (follow) focusSettingsStatus(status);
+    },
+  };
+  settingsView = view;
+  bindRebuildControl("settingsRebuild");
+  status.textContent = status.hasAttribute("aria-live") ? checkingRollback : "正在核对…";
+  return call("indexStatus")
+    .then((r) => {
+      if (!view.current()) return;
+      cancelPending.hidden = r.awaiting !== true;
+      const migration = settings.migration;
+      const snapshot =
+        migration?.rule === 3 &&
+        migration.id &&
+        typeof r.snapshot === "string" &&
+        r.snapshot.startsWith("/") &&
+        r.snapshot.endsWith("/snapshot-" + migration.id);
+      // 搜索结束不会改写这次快照，返回设置时仍要说清如何得到新进度。
+      status.textContent = [
+        "上次查看时的状态（重新进入设置查看最新进度）",
+        r.residual ||
+          (r.awaiting ? "清理待确认" :
+            r.paused ? "已停建" :
+            r.failed || !validProgress(r) ? "不可用" :
+            // 仍在工作或有内容未计入时，空列表不能证明本轮没有异常。
+            indexProgress(r, "当时") + (!r.errors.length && (r.working === true || r.done < r.total)
+              ? "" : " · " + (indexIssues(r.errors).summary || "0 项异常"))),
+        r.cache,
+        r.size + " B",
+        snapshot &&
+          "升级快照 " +
+            (r.time || "时间未知") +
+            " " +
+            r.snapshot +
+            " · " +
+            ([
+              r.snapshotBytes,
+              r.snapshotUsage?.logical,
+              r.snapshotUsage?.total,
+            ].every((n) => Number.isSafeInteger(n) && n >= 0)
+              ? "附件分配 " +
+                r.snapshotBytes +
+                " 字节 · 附件逻辑 " +
+                r.snapshotUsage.logical +
+                " 字节 · 快照总分配 " +
+                r.snapshotUsage.total +
+                " 字节（含清单和目录，不含外部日志。克隆块可能共享，分配量不代表可回收空间）"
+              : "占用未知") +
+            "。降级前请另存新增及变更资料，使用独立旧版配置恢复至空目录。",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      if (snapshot) {
+        slot.innerHTML = btn("rollbackCopy", "准备独立回退");
+        note.textContent =
+          "封存时间 " +
+          (r.time || "时间未知") +
+          "，旧版不会带回后续修改。请先核对差异并保留新版备份。";
+        slot.hidden = note.hidden = false;
+        view.available = true;
+      }
+      if (!modal && document.activeElement === $("settingsRebuild")?.nextElementSibling)
+        revealRebuild(document.activeElement);
+    })
+    .catch(() => {
+      if (view.current()) status.textContent = "状态不可用";
+    });
+}
+
 function go(v, h = 0) {
   picks = null;
   closeDialog();
@@ -1886,12 +2047,15 @@ function go(v, h = 0) {
   if (innerWidth <= 740) $("demo").classList.add("compact");
   render(true);
 }
+let dialogRound = 0;
 function openDialog(kind, title, html, wide = false) {
+  dialogRound++;
   if (picks && kind !== "merge") {
     picks = null;
     render();
   }
   modal = kind;
+  clearRebuildMessage();
   clearNotice();
   $("body").parentNode && ($("body").parentNode.inert = true);
   $("side").inert = true;
@@ -1914,6 +2078,11 @@ function openDialog(kind, title, html, wide = false) {
   $("overlay").querySelector?.("button")?.focus({ preventScroll: true });
 }
 function closeDialog() {
+  if (modal === "search") clearTimeout(lookupTimer);
+  searchOpener = rollbackSearch = null;
+  clearRebuildMessage();
+  // 收集框被替换后，旧答复不能撤下后继的保存遮罩。
+  if (modal === "capture" && $("saveStatus")?.dataset.waiting) saving = false;
   stopAnalysis();
   draftResult = null;
   if (modal === "models") stopProbe();
@@ -2058,7 +2227,7 @@ function capture(
         .join("") +
       '</select></div></div><label for="text">正文</label><textarea id="text" placeholder="粘贴聊天记录，或写下临时想法…"></textarea><button class="collect" data-a="pick">' +
       i("clip") +
-      '拖入或选择附件，可添加多个</button><div id="files"></div><div id="multiBox"></div><label for="src">来源</label><input id="src" placeholder="未知"><label for="note">备注</label><input id="note" placeholder="补充说明或下一步安排"><details id="metadata"><summary>标签与摘要</summary><label for="tags">标签</label><input id="tags" maxlength="200"><label for="summary">摘要</label><textarea id="summary" maxlength="400"></textarea></details></div><div id="importOptions"></div><div id="moveNote" aria-live="polite"></div><div class="row actions"><small class="grow">仅保存在本机</small><button class="outline" data-a="cancel">取消</button><button class="primary" id="saveBtn" data-a="save">' +
+      '拖入或选择附件，可添加多个</button><div id="files"></div><div id="multiBox"></div><label for="src">来源</label><input id="src" placeholder="未知"><label for="note">备注</label><input id="note" placeholder="补充说明或下一步安排"><details id="metadata"><summary>标签与摘要</summary><label for="tags">标签</label><input id="tags" maxlength="200"><label for="summary">摘要</label><textarea id="summary" maxlength="400"></textarea></details></div><div id="importOptions"></div><div id="moveNote" aria-live="polite"></div><div id="saveStatus" role="alert" tabindex="-1" style="max-height:25vh;overflow:auto;overflow-wrap:anywhere"></div><div class="row actions"><small class="grow">仅保存在本机</small><button class="outline" data-a="cancel">取消</button><button class="primary" id="saveBtn" data-a="save">' +
       (r ? "保存修改" : "保存资料") +
       "</button></div>",
   );
@@ -2200,7 +2369,7 @@ async function showDetail(id, attach = -1, occurrence = 0) {
       ? $("matches").querySelector('.contentHit[data-a^="hit:' + id + ':"]')
       : null;
   if (attach < 0 && matched) attach = Number(matched.dataset.a.split(":")[2]);
-  let snippet =
+  const snippet =
     modal === "search"
       ? $("matches").querySelector(
           '.contentHit[data-a="hit:' +
@@ -2211,27 +2380,54 @@ async function showDetail(id, attach = -1, occurrence = 0) {
             '"]',
         )
       : null;
+  let label, origin;
   if (snippet) {
-    const token = lookupToken;
+    const input = $("q"),
+      file = get(id)?.files[attach];
+    if (!file) return;
+    const { key, hash } = file,
+      { chunk, start } = snippet.dataset;
+    const current = () => {
+      const active = get(id)?.files[attach];
+      return active?.key === key && active.hash === hash;
+    };
+    const matches = (h) =>
+      h.key === key && h.chunk_id === chunk && String(h.range[0]) === start;
+    const accept = beginSearchRead(input);
     let result;
     try {
-      result = await call("contentQuery", $("q").value);
-    } catch (error) {
-      if (switching || lookupToken !== token) return;
-      throw error;
-    }
-    if (switching || lookupToken !== token) return;
-    if (
-      !snippet.isConnected ||
-      !result.hits.some(
-        (h) =>
-          h.chunk_id === snippet.dataset.chunk &&
-          String(h.range[0]) === snippet.dataset.start,
-      )
-    ) {
-      if (modal === "search") lookup();
+      result = await call("contentQuery", input.value);
+    } catch {
+      if (current()) accept();
       return;
     }
+    if (!current() || !accept(result)) return;
+    const blocked = blockedQuery(result);
+    const group = blocked ? [] : result.hits.filter((h) => h.key === key);
+    const k = group.findIndex(matches);
+    if (k < 0) {
+      // 原片段尚在时保留一次重绘。若早已换过列表，仅按这次有效工作位延迟回查。
+      if (!blocked && snippet.isConnected) lookup();
+      else if (queryWorking(result)) lookup(false, "", true);
+      else clearFailedSearch();
+      renderLookup(input.value.trim().toLowerCase(), result);
+      return;
+    }
+    if (
+      !snippet.isConnected ||
+      snippet.dataset.chunk !== chunk ||
+      snippet.dataset.start !== start
+    )
+      return;
+    origin = { input, key, hit: group[k] };
+    // 原块和起点不变时，附件的其他区域也可能已补齐，不能照搬初查状态。
+    label = hitLabel(
+      file,
+      group[k],
+      k,
+      group,
+      indexIssues(result.errors).partial,
+    );
   }
   const r = get(id);
   working = r.id;
@@ -2257,28 +2453,95 @@ async function showDetail(id, attach = -1, occurrence = 0) {
       if (snippet) {
         const context = document.createElement("div");
         context.className = "hitContext";
-        for (const node of snippet.children)
-          context.append(node.cloneNode(true));
+        const [title, excerpt] = snippet.children;
+        const heading = title.cloneNode(true);
+        heading.textContent = label;
+        context.append(heading);
+        // 旧按钮只提供节点类型，片段必须来自本次复核且仍定位到原块的命中。
+        const currentExcerpt = excerpt.cloneNode(false);
+        currentExcerpt.innerHTML = highlight(origin.hit);
+        context.append(currentExcerpt);
         el.querySelector("summary").after(context);
+        // 按当次建卡的节点和附件身份撤回，不能仅按键找到后来重建的预览。
+        const cards = new Map();
+        r.files.forEach((file, index) => {
+          const body = $("file-" + file.key);
+          cards.set(file.key, {
+            file,
+            index,
+            hash: file.hash,
+            body,
+            panel: body?.isConnected ? body.closest("details") : null,
+          });
+        });
+        lookupDetails.set(origin.input, {
+          key: origin.key,
+          record: r,
+          rev: settings.rev,
+          cards,
+          context,
+          panel: el,
+        });
       }
       el.scrollIntoView({ block: "center" });
     }
   }
 }
+// 搜索可以盖住设置页。关闭、换词或另起一次操作后，旧答复和定时器都不能借用新一轮的提示区。
+let rebuildRound = 0;
+function clearRebuildMessage() {
+  rebuildRound++;
+  if (timer?.rebuild) clearNotice();
+  const status = $("searchRebuildStatus");
+  if (status?.textContent) status.textContent = "";
+}
+function showRebuildMessage(round, text) {
+  if (round !== rebuildRound) return;
+  if (modal === "search") {
+    // 背景提示区在弹窗期间被屏蔽，检索进度则会重绘，只更新弹窗内独立的状态区。
+    const status = $("searchRebuildStatus");
+    if (!status || $("overlay").inert) return;
+    status.textContent = text;
+    setTimeout(() => {
+      if (round === rebuildRound) status.textContent = "";
+    }, 2600);
+  } else if (!modal && page === "settings") {
+    msg(text);
+    timer.rebuild = true;
+    // 底部提示会穿透指针，命中检查发现不了它遮住大字说明，重叠时让提示避到顶部。
+    const note = $("settingsRebuild"), toast = $("toast");
+    if (note && note.getBoundingClientRect().bottom > toast.getBoundingClientRect().top)
+      toast.classList.add("aboveRebuild");
+  }
+}
+
+let searchOpener, rollbackSearch;
 function search() {
   if (switching || !accessToken) return;
+  searchOpener = document.activeElement;
+  // 同页换轮可替换回退按钮。记住当时的段落与会话，不能按新按钮的同名文案找回。
+  rollbackSearch = settingsView?.available && settingsView.current() &&
+    searchOpener === $("rollbackButton").querySelector('button[data-a="rollbackCopy"]')
+    ? { status: $("privacyStatus"), session: accessToken, root: device.lib?.path, id: settings.id }
+    : null;
   limit = 60;
   openDialog(
     "search",
     "搜索全部资料",
-    '<input id="q" style="margin-top:14px" placeholder="搜索标题、正文、附件全文或备注" maxlength="256"><div id="indexState"></div><div class="results" id="matches"></div>',
+    '<input id="q" style="margin-top:14px" placeholder="搜索标题、正文、附件全文或备注" maxlength="256">' +
+      '<div id="searchRebuildStatus" class="warn" style="line-height:1.55" role="status" aria-atomic="true"></div>' +
+      '<div id="indexState"></div><div class="results" id="matches"></div>',
   );
-  $("q").oninput = lookup;
+  if (rollbackSearch) rollbackSearch.input = $("q");
+  $("q").oninput = () => {
+    clearRebuildMessage();
+    lookup();
+  };
   lookup();
   $("q").focus();
 }
 
-async function act(a) {
+async function act(a, submit) {
   if (switching) return;
   const [cmd, x] = a.split(":"),
     r = get(x),
@@ -2294,25 +2557,131 @@ async function act(a) {
     case "analyze":
     case "adopt":
       return modelAction(cmd, x);
+    case "retrySearch":
+      clearRebuildMessage();
+      if (modal === "search") lookup();
+      break;
     case "cancelPending":
     case "pauseIndex":
     case "clearIndex":
     case "retryIndex":
     case "rebuildIndex": {
+      clearRebuildMessage();
+      const round = rebuildRound;
+      if (cmd === "retryIndex") {
+        const pending = retryingHere.get(accessToken);
+        if (pending) {
+          const wait = modal === "search" && $("retryWait");
+          if (wait?.isConnected && pending.wait !== wait) {
+            pending.wait = wait;
+            wait.textContent = "本窗口仍在等待此前请求的答复。";
+          }
+          return;
+        }
+        // 旧点击可能晚于新提示。只认点击时的完整编号，残缺动作不能降为无参重试。
+        if (a !== cmd) {
+          const manualRetry = Number(rest);
+          if (
+            modal !== "search" ||
+            !Number.isSafeInteger(manualRetry) ||
+            manualRetry <= 0 ||
+            String(manualRetry) !== rest
+          ) return;
+          return retrySearchIndex({ manualRetry });
+        }
+        if (modal === "search") return retrySearchIndex();
+      }
       const session = accessToken,
         started = indexGeneration;
-      if ($("indexState")) $("indexState").textContent = "正在准备索引…";
-      const reply = await desktop.request(cmd, undefined, session);
-      // 即使预置报错也可能已发布保护。必须先撤回旧视图，再把错误交给提示层。
-      const generation =
-        reply.disabled?.generation ?? reply.indexGeneration ?? started;
-      if (session !== accessToken || generation < indexGeneration) return;
-      if (reply.disabled) disableIndex(reply.disabled);
-      else indexGeneration = generation;
-      if (modal === "search") lookup();
-      else if (page === "settings") render();
-      unwrap(reply);
-      break;
+      // 搜索进度会移焦并销毁按钮，提交前仍须能核实原节点和说明。
+      const origin = cmd === "rebuildIndex" && !modal ? settingsView : null;
+      let rebuild;
+      if (cmd === "rebuildIndex") {
+        if (a !== cmd || typeof submit !== "function") return;
+        try { rebuild = submit(session); } catch { rebuild = undefined; }
+      }
+      // 进度会替换当前按钮，先将键盘焦点留在同一弹窗的输入框内。
+      if (cmd === "rebuildIndex" && modal === "search" && document.activeElement?.dataset?.a === cmd)
+        $("q").focus({ preventScroll: true });
+      const state = $("indexState");
+      let pending;
+      // 快答与下一次查询重画之间也要保留原高度，防止连击落到上移的结果或弹窗空白。
+      const recheck = () => {
+        const keep = pending?.isConnected;
+        lookup();
+        if (keep && !state.hasChildNodes()) {
+          pending.replaceChildren();
+          state.append(pending);
+        }
+      };
+      if (cmd === "rebuildIndex" && modal === "search" && state) {
+        // 保留原高度，避免双击的后半次落到上移的结果。换词或答复重绘会一并移除占位。
+        pending = document.createElement("div");
+        pending.style.minHeight = state.getBoundingClientRect().height + "px";
+        pending.innerHTML = "<span>正在准备索引…</span>";
+        // 快答时第二按可能落在弹窗空白。仅在输入框仍有焦点时挡住这次默认失焦，不重夺焦点。
+        state.parentElement.onmousedown = e => {
+          e.currentTarget.onmousedown = null;
+          if ((e.target === pending || e.target === e.currentTarget) &&
+              e.button === 0 && e.detail > 1 && document.activeElement === $("q")) e.preventDefault();
+        };
+        state.replaceChildren(pending);
+      } else if (state) state.textContent = "正在准备索引…";
+      // 本窗先作废检索和在途点击。预置可能失败，已有详情和分析等主侧确认禁读再撤。
+      const stopping = cmd === "pauseIndex" || cmd === "clearIndex";
+      if (stopping) {
+        if (stoppingHere.has(session)) return;
+        stoppingHere.set(session, null);
+        if (modal === "search") lookup();
+      }
+      try {
+        let reply;
+        try {
+          reply = await (cmd === "rebuildIndex" ? rebuild : desktop.request(cmd, undefined, session));
+        } catch (error) {
+          if (cmd !== "rebuildIndex") throw error;
+        }
+        if (cmd === "rebuildIndex" && !reply) {
+          // 桥失答不能推断是否写入，也不能把旧库的错误送给新会话。
+          if (switching || session !== accessToken || started !== indexGeneration) return;
+          // 搜索开合会换提示轮次，底页已消费的绑定只能由原设置视图补回。
+          if (origin?.current()) bindRebuildControl("settingsRebuild");
+          if (round !== rebuildRound) return;
+          if (modal === "search") recheck();
+          return showRebuildMessage(round, "未收到重建答复，请核对当前库和索引状态");
+        }
+        // 即使预置报错也可能已发布保护。必须先撤回旧视图，再把错误交给提示层。
+        const generation =
+          reply.disabled?.generation ?? reply.indexGeneration ?? started;
+        if (session !== accessToken || generation < indexGeneration) return;
+        if (reply.disabled) disableIndex(reply.disabled);
+        else indexGeneration = generation;
+        if (cmd === "rebuildIndex" && switching) return;
+        // 保护与代次仍优先处理。已离开原入口的普通迟错无需重绘新页面。
+        if (cmd === "rebuildIndex" && round !== rebuildRound &&
+            reply.error && !reply.disabled && generation === started) {
+          if (origin?.current()) bindRebuildControl("settingsRebuild");
+          return;
+        }
+        if (modal === "search") {
+          if (!stopping) recheck();
+          // 搜索框可以覆盖设置页。换代时只更新仍在底页的登记，不重建原搜索框。
+          if (settingsView?.attached()) refreshSettingsStatus();
+        } else if (origin && origin === settingsView && origin.attached() && !modal) {
+          // 同一设置页只需重新核对状态与入口。替换整页会丢失用户刚移走的焦点。
+          refreshSettingsStatus();
+        } else if (page === "settings") render();
+        // 点击调用方不等待 act；重建的明确错误应在本轮复核后直接显示主侧原文。
+        if (cmd === "rebuildIndex" && reply.error) return showRebuildMessage(round, reply.error);
+        unwrap(reply);
+        break;
+      } finally {
+        if (stopping) {
+          const resume = stoppingHere.get(session);
+          stoppingHere.delete(session);
+          resume?.();
+        }
+      }
     }
     case "hit":
       await showDetail(
@@ -2426,6 +2795,13 @@ async function act(a) {
       break;
     case "go":
       go(x);
+      // 从回收提示跳到核对处时仍保留原撤销计时，不把焦点直接送到清理或授权按钮。
+      if (x === "settings" && timer?.recycle) {
+        const status = $("privacyStatus");
+        status.tabIndex = -1;
+        status.focus({ preventScroll: true });
+        status.scrollIntoView({ block: "start" });
+      }
       break;
     case "side":
       $("demo").classList.toggle("compact");
@@ -2549,7 +2925,6 @@ async function act(a) {
       await change("fav", { id: r.id });
       render();
       if (modal === "search") lookup();
-      else if (page === "settings") render();
       if (modal === "detail") showDetail(x);
       break;
     case "del":
@@ -2593,6 +2968,12 @@ document.addEventListener("click", (e) => {
     return;
   }
   const b = e.target.closest("[data-a]");
+  // 设置状态会在原页换轮。拒绝已隐藏的取消入口和旧回退节点。
+  if (b?.dataset.a === "cancelPending" &&
+      (b !== $("cancelPending") || b.hidden || !settingsView?.current())) return;
+  if (b?.dataset.a === "rollbackCopy" && $("rollbackButton")?.contains?.(b) === false)
+    return;
+  if (b?.dataset.a === "rebuildIndex") return;
   if (b?.dataset.notice) return timer?.run?.(b);
   if (b?.isConnected) act(b.dataset.a);
 });
@@ -2683,6 +3064,7 @@ document.addEventListener("keydown", (e) => {
     else if (modal === "new") act("create");
     else if (modal === "capture" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
+      if ($("saveStatus")?.dataset.blocked) return $("saveStatus").focus();
       if (freshFiles().length) {
         $("saveBtn").focus();
         document.querySelector(".form-capture .actions small").textContent =

@@ -2,16 +2,128 @@ const { parentPort, workerData } = require("node:worker_threads");
 const fs = require("node:fs/promises"),
   { SaxesParser } = require("saxes"),
   zip = require("yauzl");
+// 文件读取失效必须跨线程保留，不能与仍有权读取的格式错误合并。
+const unreadable = { sourceFailed: true, error: "附件读取失败" };
+function failure(e) {
+  // yauzl 透传系统调用错误，损坏的压缩流也可能带 errno，不能仅凭数字判断。
+  if (
+    e === unreadable ||
+    e?.syscall ||
+    Object.hasOwn(require("node:os").constants.errno, e?.code)
+  )
+    return unreadable;
+  return { error: e?.reason || "文件损坏、加密或结构不受支持" };
+}
 const limit = "超过解压或正文上限";
 function rejectFile(reason = "文件损坏或结构不受支持") {
   throw { reason };
 }
-async function unpack(file) {
-  const archive = await new Promise((resolve, reject) =>
-    zip.open(file, { lazyEntries: true }, (e, z) =>
-      e ? reject(e) : resolve(z),
-    ),
-  );
+async function unpack(file, expected) {
+  const { Readable } = require("node:stream");
+  const keys = ["dev", "ino", "size", "mtimeNs", "ctimeNs"];
+  // 依据来自独立头读，不能在这里用待验实体补齐。只有非索引摘录可明确没有清单摘要。
+  if (!expected || keys.some(k => typeof expected[k] !== "bigint") ||
+      expected.size < 0n || expected.size > 64000000n ||
+      !(expected.hash === null || (typeof expected.hash === "string" &&
+        /^[a-f0-9]{64}$/.test(expected.hash)))) throw unreadable;
+  const size = Number(expected.size), pending = new Set();
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK, R_OK } = fs.constants;
+  if (!Number.isInteger(O_NOFOLLOW)) throw unreadable;
+  let handle, snapshot, closed = false, failed = false;
+  function same(s) {
+    if (!s.isFile() || s.nlink !== 1n || keys.some(k => s[k] !== expected[k]))
+      throw unreadable;
+  }
+  async function verify() {
+    try {
+      // 路径仍可读不能代替已开句柄的身份。两者都须与同一次头读相合。
+      same(await fs.lstat(file, { bigint: true }));
+      await fs.access(file, R_OK);
+      if (handle) same(await handle.stat({ bigint: true }));
+    } catch {
+      throw unreadable;
+    }
+  }
+  await verify();
+  try {
+    handle = await fs.open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  } catch {
+    throw unreadable;
+  }
+  try {
+    await verify();
+    async function read(buffer, offset, length, position) {
+      try {
+        // 只从这一个描述符分次读取。中途失效不得凭末次状态恢复，也不能交付已读前缀。
+        for (let done = 0; done < length;) {
+          if (closed || failed) throw unreadable;
+          await verify();
+          if (closed || failed) throw unreadable;
+          const n = Math.min(65536, length - done);
+          const { bytesRead } = await handle.read(buffer, offset + done, n, position + done);
+          if (!Number.isInteger(bytesRead) || bytesRead <= 0 || bytesRead > n) throw unreadable;
+          await verify();
+          done += bytesRead;
+        }
+      } catch {
+        failed = true;
+        throw unreadable;
+      }
+    }
+    if (expected.hash !== null) {
+      // 入索引只解析通过原件字节摘要核验的这一份内存，不能另读一遍来替先前的内容背书。
+      const bytes = Buffer.allocUnsafe(size);
+      await read(bytes, 0, size, 0);
+      if (require("node:crypto").createHash("sha256").update(bytes).digest("hex") !== expected.hash)
+        throw unreadable;
+      snapshot = bytes;
+    }
+    const reader = new zip.RandomAccessReader();
+    async function fill(buffer, offset, length, position) {
+      if (closed || failed) throw unreadable;
+      if (!Number.isSafeInteger(position) || position < 0 ||
+          !Number.isSafeInteger(length) || length < 0 || length > size - position)
+        rejectFile();
+      if (snapshot) {
+        if (snapshot.copy(buffer, offset, position, position + length) !== length) throw unreadable;
+        return;
+      }
+      // 票据摘录只按 ZIP 所需区间读，不为没有清单摘要的外部附件另作整读。
+      const task = read(buffer, offset, length, position);
+      pending.add(task);
+      try { await task; } finally { pending.delete(task); }
+    }
+    reader.read = (buffer, offset, length, position, callback) =>
+      fill(buffer, offset, length, position).then(
+        () => callback(null, length, buffer),
+        callback,
+      );
+    reader._readStreamForRange = (start, end) => {
+      async function* chunks() {
+        for (let pos = start; pos < end;) {
+          const chunk = Buffer.allocUnsafe(Math.min(65536, end - pos));
+          await fill(chunk, 0, chunk.length, pos);
+          pos += chunk.length;
+          yield chunk;
+        }
+      }
+      return Readable.from(chunks(), { objectMode: false });
+    };
+    const archive = await zip.fromRandomAccessReaderPromise(reader, size);
+    return await unpackEntries(archive);
+  } finally {
+    // 解压报错可能早于底层读取结束。先停止发起、收齐在途读取，再末检同一描述符并只关一次。
+    closed = true;
+    try {
+      await Promise.allSettled(pending);
+      await verify();
+      if (failed) throw unreadable;
+    } finally {
+      try { await handle.close(); } catch { throw unreadable; }
+    }
+  }
+}
+async function unpackEntries(archive) {
   const xml = new Map();
   let total = 0,
     actual = 0;
@@ -76,18 +188,56 @@ function parse(xml, start, end = () => {}, text = () => {}) {
   parser.on("text", (v) => text(stack.at(-1), v));
   parser.write(xml).close();
 }
-async function extract({ file, ext }) {
+async function textBytes(file, expected) {
+  // 解码成功不代表读完。头读、正文和末检须对应同一实体，不能把合法前缀发布成全文。
+  const handle = await fs.open(file, "r");
+  try {
+    async function verify() {
+      const stat = await handle.stat({ bigint: true });
+      if (
+        !stat.isFile() ||
+        !expected ||
+        ["dev", "ino", "size", "mtimeNs", "ctimeNs"].some(
+          (key) => stat[key] !== expected[key],
+        )
+      )
+        throw unreadable;
+    }
+    await verify();
+    if (expected.size > 6000000n) throw unreadable;
+    const data = Buffer.alloc(Number(expected.size));
+    for (let offset = 0; offset < data.length;) {
+      const length = data.length - offset;
+      const { bytesRead } = await handle.read(data, offset, length, offset);
+      if (!Number.isInteger(bytesRead) || bytesRead <= 0 || bytesRead > length)
+        throw unreadable;
+      offset += bytesRead;
+    }
+    await verify();
+    return data;
+  } finally {
+    await handle.close();
+  }
+}
+async function extract({ file, ext, expected }) {
   const parts = [];
-  let size = 0;
-  const add = (loc, text, position) => {
+  let size = 0, paragraphsOrCells = 0;
+  const add = (loc, text, position, sheetTitle = false) => {
     if (!text.trim()) return;
     if ((size += text.length + loc.length) > 1500000)
       rejectFile("超过正文上限 1500000 单元");
-    if (parts.length >= 50000) rejectFile("超过段落或单元格上限 50000");
+    // 表名要可搜索并计入正文，但不挤占全文件的段格额度。缺少地址的有效格仍要计数。
+    if (!sheetTitle && ++paragraphsOrCells > 50000)
+      rejectFile("超过段落或单元格上限 50000");
     parts.push({ loc, text, source: "text", ...position });
   };
   if (["txt", "md", "markdown"].includes(ext)) {
-    const data = await fs.readFile(file);
+    let data;
+    try {
+      data = await textBytes(file, expected);
+    } catch {
+      throw unreadable;
+    }
     let text;
     try {
       text = new TextDecoder(
@@ -102,7 +252,7 @@ async function extract({ file, ext }) {
       .split(/\r\n?|\n/)
       .forEach((line, i) => add("正文", line, { paragraph: i + 1 }));
   } else {
-    const xml = await unpack(file);
+    const xml = await unpack(file, expected);
     let value = "",
       i = 0;
     if (ext === "docx") {
@@ -153,7 +303,7 @@ async function extract({ file, ext }) {
         );
       for (const [path, sheet] of sheets) {
         const sheetIndex = ++i;
-        add("工作表", sheet, { sheet, sheetIndex });
+        add("工作表", sheet, { sheet, sheetIndex }, true);
         let cell;
         parse(
           xml.get(path),
@@ -184,9 +334,10 @@ async function extract({ file, ext }) {
   return parts;
 }
 extract(workerData)
-  .then((parts) => parentPort.postMessage({ parts }))
-  .catch((e) =>
-    parentPort.postMessage({
-      error: e.reason || "文件损坏、加密或结构不受支持",
-    }),
-  );
+  // 仅供读者拒收不认识此契约的旧包。没有现场授权或对象核验时，协议标记本身不授予任何权限。
+  .then((parts) => parentPort.postMessage(
+    ["docx", "xlsx"].includes(workerData.ext)
+      ? { parts, officeChecked: workerData.expected.hash === null ? "identity" : "sha256" }
+      : { parts },
+  ))
+  .catch((e) => parentPort.postMessage(failure(e)));
