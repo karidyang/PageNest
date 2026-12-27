@@ -107,7 +107,7 @@ async function confirm(message, detail) {
     ).response === 1
   );
 }
-async function activate(next, created, initial) {
+async function activate(next, created, initial, origin) {
   if (protection.takeRelocation(next)) initial="relocate";
   if (protection.takeUpgrade(next)) initial="upgrade";
   let enabled = true;
@@ -161,7 +161,8 @@ async function activate(next, created, initial) {
   if (created || initial) {
     try {
       ensure(enabled && index.publishing && !index.failures.has(index.paths(next).stop),"首库存前序不可用");
-      if (created) managementCall(index,next,"birthLibrary",{created});
+      const genesis = origin && created === next && !initial ? protection.takeCreation(next,config,origin) : undefined;
+      if (created) managementCall(index,next,"birthLibrary",{created,genesis});
       else ensure(next.bound && (initial==="upgrade" ? !!next.db.migration : initial==="relocate" && next.instance),
         "首库存登记未核实");
       // 升级和迁址的 W0/C0 已在登记事务内提交，不能借缺件重复创世。
@@ -383,8 +384,10 @@ async function dispatch(cmd, a, states) {
     }
     case "create":
       guard.requireOrder(config);
-      const created=await protection.create(a ? chosen : defaultPath);
-      await activate(created,created);
+      // 只有本次显式创建向原登记和初始控制行交接同一个来源，绝不从磁盘推测。
+      const origin=Object.freeze({id:randomUUID()});
+      const created=await protection.create(a ? chosen : defaultPath,origin);
+      await activate(created,created,undefined,origin);
       return libraryState();
     case "open": {
       const root = await select("打开已有的拾页资料库");
@@ -1071,7 +1074,7 @@ function managementCall(index,owner,op,details={}) {
   const m={scope,command:details.command,pin,cause,op,owner,index,db:owner.db,secret:owner.secret,token:accessToken,ending,session:ending?prior.session:index.publicationSession,live,released,cleaning};
   if (cause==="birth") {
     ensure(details.created===owner && !owner.instance && !owner.priorRoots?.length && !index.live, "非本次新建");
-    m.event=Object.freeze({fresh:true,noHistory:true});
+    m.event=Object.freeze({fresh:true,noHistory:true,...(details.genesis ? {genesis:details.genesis} : {})});
   } else if (cause==="start") {
     ensure(!index.live && !index.worker && !index.closing && !index.temporaryJobs.size &&
       !switchingLibrary && !closing && !index.stopping && !handoffs.has(index.paths(owner).stop), "已有写者");
@@ -1158,6 +1161,7 @@ async function requestClear(cmd, reply) {
       "窗口已中断，请重开核对待确认清理",
     );
   const bound = await clearBinding(current);
+  await guard.orderTurn(undefined,true);
   ensure(same(), "清理会话已变化");
   const disable = () => {
     models.cancel();
@@ -1196,6 +1200,7 @@ async function requestClear(cmd, reply) {
   let first, enroll, token;
   ensure(cmd==="clearIndex" || cmd==="pauseIndex","清理命令错误");
   ensure(index.priorIntact(current), "历史分区未核清，不接受本次清理");
+  ensure(index.stopState(current) !== "question", "请先取消待确认清理，再重新发起清理并确认");
   first = protection.firstClear(content, current);
   try {
     token = content.prepareClear(current);
@@ -1210,6 +1215,7 @@ async function requestClear(cmd, reply) {
         e.message,
     );
   }
+  ensure(!token || token.created === true, "请先取消待确认清理，再重新发起清理并确认");
   disable();
   await content.drain();
   await clearBinding(current, bound);
@@ -1305,7 +1311,7 @@ let closing = false,
   allowClose = false;
 function closeWithIntent(e) {
   // 无清理意图也可能仍有后台提交。窗口关闭本身不能证明线程或摘录已退。
-  if (allowClose || (!handoffs.size && !content.live && !content.closing &&
+  if (allowClose || (!content.closeFailure && !handoffs.size && !content.live && !content.closing &&
       !content.temporaryJobs.size)) return;
   e.preventDefault();
   if (closing || busy) return;
@@ -1313,13 +1319,13 @@ function closeWithIntent(e) {
   models.cancel();
   finishClears()
     .catch((error) => {
-      dialog.showErrorBox(
-        "清理未完成，缓存可能残留",
-        "请重开原库核对待确认状态并重试清理。" + error.message,
-      );
+      // 原租约仍在时不伪造成功退出。异步告警不能封死窗口事件循环。
+      closing = busy = false;
+      void dialog.showMessageBox({type:"error",message:"索引收尾未完成，已隔离",
+        detail:"请保留现场，核对原库和残留状态。" + error.message,buttons:["知道了"]}).catch(()=>{});
     })
     .finally(() => {
-      if (content.live || content.closing || content.temporaryJobs.size) return;
+      if (!closing || content.closeFailure || content.live || content.closing || content.temporaryJobs.size) return;
       allowClose = true;
       if (win.isDestroyed()) app.quit();
       else win.close();
@@ -1337,7 +1343,7 @@ function inShell(e, frame) {
     e.senderFrame === frame && !frame.isDestroyed() && !frame.detached &&
     frame.processId === e.processId && frame.url === shellURL;
 }
-ipcMain.handle("local-rebuild-prepare", (e, entry, session) => {
+ipcMain.handle("local-rebuild-prepare", async (e, entry, session) => {
   try {
     const frame = e.senderFrame;
     if (!inShell(e, frame) || !currentSession(session) || busy ||
@@ -1349,6 +1355,7 @@ ipcMain.handle("local-rebuild-prepare", (e, entry, session) => {
       lib === owner && owner.db === db && db.rev === rev && content === index &&
       index.lib === owner && config === index.profile && index.publicationSession === publish &&
       publish?.(owner) === true && !handoffs.has(index.paths(owner).stop);
+    await guard.orderTurn();
     if (!present()) return null;
     const { mode, proof } = guard.local.prepareAction(index.localScope(owner));
     return userRebuild.prepare(entry,session,frame,present,mode,proof);
@@ -1408,11 +1415,27 @@ async function libraryRequest(e, cmd, arg, session, action) {
         content.lib === owner &&
         content.paths(owner).id === partition && samePage();
     // 命中、空结果与重试提示都属于原页。保留原结果引用，末检后直接交付。
-    const deliver = (data) => !sameLibrary() ? { error: sessionError } : { data };
+    function deliver(data) {
+      // 只给界面一个提示。禁读结果仍为空，按钮须在原生点击时重新取得独立证明。
+      if (sameLibrary() && !busy && data?.paused && !data.residual && !data.awaiting && !data.manualRetry &&
+          !owner.db.migration && !owner.instance && !owner.priorRoots?.length) {
+        try {
+          if (owner.db.rev===0 && content.foundingRoute(owner)==="found" &&
+              guard.local.canFound(content.localScope(owner))) data={...data,firstIndex:true};
+          else if (owner.db.rev>0 && !content.stopState(owner) && guard.local.untracked(content.localScope(owner)))
+            data={...data,untracked:true};
+        } catch {}
+      }
+      return !sameLibrary() ? { error: sessionError } : { data };
+    }
     if (!sameLibrary()) return { error: sessionError };
+    const queryUntil=round?.until ?? (process.hrtime.bigint()+15000000000n);
+    await guard.orderTurn(queryUntil);
+    if (!sameLibrary()) return {error:sessionError};
     // 先固定会话和逻辑轮，旧句柄退出后才知道本轮实际线程。
     if (round && !content.blocked(owner)) {
       const ready = await round.promise;
+      await guard.orderTurn(queryUntil);
       if (!sameLibrary()) return { error: sessionError };
       if (!ready || !content.ready(round))
         return deliver(content.queryStatus());
@@ -1434,6 +1457,7 @@ async function libraryRequest(e, cmd, arg, session, action) {
     if (cmd === "indexStatus") {
       paused = content.blocked(owner);
       binding = await snapshotBinding(owner, paused);
+      await guard.orderTurn(queryUntil);
       if (!sameLibrary()) return { error: sessionError };
       if (!content.sameQuery(scope) || content.blocked(owner) !== paused)
         return deliver(content.queryStatus());
@@ -1441,13 +1465,15 @@ async function libraryRequest(e, cmd, arg, session, action) {
     // 稳定停建仅允许读取独立登记，绝不向线程请求索引正文。
     const data = paused
       ? null
-      : await content.query(cmd === "indexStatus" ? "" : arg);
+      : await content.query(cmd === "indexStatus" ? "" : arg,queryUntil);
+    await guard.orderTurn(queryUntil);
     if (!sameLibrary()) return { error: sessionError };
     if (!content.sameQuery(scope) || content.blocked(owner) !== !!paused)
       return deliver(content.queryStatus());
     if (cmd === "indexStatus" && !paused && owner.db.migration?.rule === 3) {
       // 查询等待期间可能撤登记或同路径换根。只重取小登记与根身份，清单在返回前核一次。
       const latest = await snapshotBinding(owner);
+      await guard.orderTurn(queryUntil);
       if (!sameLibrary()) return { error: sessionError };
       if (!content.sameQuery(scope) || content.blocked(owner))
         return deliver(content.queryStatus());
@@ -1484,7 +1510,13 @@ async function libraryRequest(e, cmd, arg, session, action) {
     busy = true;
     cancelled = false;
   }
-  if (transition) switchingLibrary = true;
+  const previous = transition && lib && { owner:lib, db:lib.db, secret:lib.secret,
+    index:content, session:content.publicationSession, token:accessToken, root:lib.root,
+    resume:!!content.live && content.publicationSession?.(lib) === true };
+  if (transition) {
+    switchingLibrary = true;
+    invalidateQueryPage();
+  }
   const reply = {};
   const saveOwner = cmd === "save" ? lib : null;
   let states;
@@ -1500,6 +1532,11 @@ async function libraryRequest(e, cmd, arg, session, action) {
   let reconcile = false, skipSync = false, trash;
   try {
     if (transition && content.live) await content.close();
+    const actionUntil = action && (process.hrtime.bigint()+15000000000n);
+    if (!transition && (!action || action.mode==="managed")) {
+      await guard.orderTurn(actionUntil || undefined,["clearIndex","pauseIndex","cancelPending"].includes(cmd));
+      ensure(currentSession(session) || !lib, sessionError);
+    }
     if (cmd === "preview") {
       // 在最终答复层等本次选择。若先从 dispatch 返回正文，外层 await 恢复时可能已撤权。
       const window = win, frame = e.senderFrame, frameToken = frame?.frameToken;
@@ -1665,16 +1702,16 @@ async function libraryRequest(e, cmd, arg, session, action) {
       let reset, submitted = false;
       try {
         const db = owner.db, rev = db.rev;
-        const bound = () => current() && !!frame && index.lib === owner &&
+        const bound = () => current() && process.hrtime.bigint()<actionUntil && !!frame && index.lib === owner &&
           owner.db === db && db.rev === rev && index.publicationSession === activeSession &&
           activeSession(owner) && !handoffs.has(index.paths(owner).stop);
         ensure(arg === undefined && bound(), "重建命令已失效");
-        const until=process.hrtime.bigint()+15000000000n;
-        const route = index.rebuildRoute(owner);
+        const until=actionUntil;
+        const route = action.mode === "found" ? index.foundingRoute(owner) : index.rebuildRoute(owner);
         ensure(route === action.mode, "重建条件已变化");
         if (route !== "ordinary") {
           // 原 P 始终在位。只接收受信宿主对本框架一次真实操作的核验，拒绝从无参 IPC 推断手势。
-          if (route === "cleared") {
+          if (route === "cleared" || route === "found") {
             submitted = true;
             recordDecision(index,owner,{
               kind: "rebuild", notice: "338/e5175", event: e, frame, current: bound, action,
@@ -1683,10 +1720,13 @@ async function libraryRequest(e, cmd, arg, session, action) {
           // 决定落盘与清单维护互不替代。重开和已接管的重建请求都不能借此发送 reset。
           ensure(bound() && index.localMode(owner) === "managed", "授权已失效");
           const pending = index.sync(owner, undefined, true,null,undefined,undefined,until);
-          const scope = index.queryScope();
-          ensure(pending && (await pending) === true && bound() &&
+          const scope = index.queryScope(), managedRound = index.starting;
+          ensure(pending && managedRound && managedRound.promise === pending, "未取得本轮清单");
+          managedRound.explicit = true;
+          ensure((await pending) === true && bound() &&
             index.sameQuery(scope) && index.canPublish() && index.maintained &&
-            !index.blocked(owner) && index.localMode(owner) === "managed" && process.hrtime.bigint()<until, "索引未就绪");
+            !index.blocked(owner) && index.localMode(owner) === "managed" && process.hrtime.bigint()<until &&
+            (!managedRound.ticket || index.allowPublication(managedRound)), "索引未就绪");
           return { data: true, indexGeneration: index.generation };
         }
         reset = index.prepareRebuild(owner, current);
@@ -1743,6 +1783,7 @@ async function libraryRequest(e, cmd, arg, session, action) {
       models.cancel();
       content.suspend();
       await content.drain();
+      await guard.orderTurn();
       // 只有这里能确定本轮还没进 dispatch。排空失败、会话变化都不能据此报未写。
       try {
         guard.requireOrder(config);
@@ -1760,16 +1801,26 @@ async function libraryRequest(e, cmd, arg, session, action) {
     // 只在原编辑调用栈取前证，恢复、清理、迁址和重新激活不能借版号差续签。
     let update;
     if (reconcile && lib && ["save", "fav", "project", "folder", "move", "prefill",
-        "organize", "undo", "merge", "undoMerge", "split", "undoSplit"].includes(cmd)) {
+        "organize", "undo", "merge", "undoMerge", "split", "undoSplit",
+        "del", "restore", "reattach", "purge", "retry"].includes(cmd)) {
       const index = content;
+      if (cmd === "del" || cmd === "restore") {
+        const row = lib.db.items.find(x => x.id === arg.id);
+        ensure(row && !!row.deleted === (cmd === "restore") && !lib.db.stage && !lib.db.garbage &&
+          !handoffs.has(index.paths(lib).stop) && !index.closing && !index.stopping, "回收关联或清理状态待核");
+        models.cancel();
+      }
+      // 先撤旧选择，等原临时读取退件后再固定当前清单的唯一登记路径。
+      if (index.live?.parsing.size || index.temporaryJobs.size) await index.close();
       update = protection.update(index, lib, () => lib === currentLib && content === index &&
         currentSender(e, session) && !closing);
+      ensure(typeof update === "function", "未取得本次改版的登记前证");
     }
     const data = await dispatch(cmd, arg, states);
     if (lib && lib === currentLib && before !== lib.db) {
       try {
         if (update) await update();
-        else await protection.bind(config, lib);
+        else throw Error("没有本次改版的登记前证");
       } catch (error) {
         // 主库可能已经落盘。只计逐项明确返回的成功，不重放，也不为未确认版本续投。
         skipSync = true;
@@ -1819,6 +1870,18 @@ async function libraryRequest(e, cmd, arg, session, action) {
         return { ...reply, error: "本批已确认入库 " + error.savedCount + " 项。请先重新打开资料库核对本批其余保存结果，不要重复提交" };
       return { ...reply, error: "保存结果未确认，请先重新打开资料库核对，不要重复提交" };
     }
+    // 只有仍能独立核到原登记和原窗口时，才能向该窗口承认未交接。
+    if (transition && previous && lib === previous.owner && lib.db === previous.db &&
+        content === previous.index && content.publicationSession === previous.session &&
+        session === previous.token && session === accessToken && !closing &&
+        !content.closeFailure && !content.live && !content.closing && lib.secret===previous.secret) {
+      try {
+        guard.requireOrder(config);
+        const prior = guard.registration(config,lib);
+        if (prior.rev===lib.db.rev && prior.digest===hash(lib.db) && inShell(e,e.senderFrame))
+          reply.retainedSession = session;
+      } catch {}
+    }
     return { ...reply, error: message(error) };
   } finally {
     if (!readOnly) {
@@ -1829,7 +1892,11 @@ async function libraryRequest(e, cmd, arg, session, action) {
         if (
           !skipSync && content.publishing && content.publicationSession?.(lib) &&
           cmd !== "retryIndex" && cmd !== "rebuildIndex" &&
-          (!transition || (lib && session !== accessToken))
+          (!transition || (lib && session !== accessToken) ||
+            (previous?.resume && previous.owner === lib && previous.db === lib.db &&
+             previous.root === lib.root && previous.secret === lib.secret && previous.index === content &&
+             previous.token === accessToken && previous.session === content.publicationSession &&
+             currentSender(e, session) && !closing && !content.live && !content.closing))
         ) {
           // 等值打开不需改登记，但缺件时连首次建表也不应发生。
           if (lib) {
@@ -1843,8 +1910,11 @@ async function libraryRequest(e, cmd, arg, session, action) {
           // 重开只准按当前证据补缺，不得从旧回执恢复重置或重试参数。
           if (!skipSync && transition && !content.coldReady(lib)) skipSync = true;
           if (!skipSync) {
+            // 取消仅触发当代重新取证。不能将旧票或旧请求带过选择器。
+            if (transition && previous?.owner === lib && previous.token === accessToken)
+              reconcile = true;
             const prior = content.starting;
-            const pending = content.sync(lib, cmd === "relink" ? "refresh" : undefined, reconcile);
+            const pending = content.sync(lib, cmd === "relink" ? "refresh" : undefined, true);
             const round = content.starting;
             const ready = await pending;
             // false 也可能来自预检或撤代。只用本动作独有的轮次和收尾证据，不从通知猜资料结果。

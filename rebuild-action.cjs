@@ -10,20 +10,22 @@ const id = x => typeof x === "string" && x.length && x.trim() === x;
 const fields = ["profile", "library", "root", "entity", "partition", "lineage"];
 
 // 只拼接本次原职责已验证的事实。未取得清后顺位时，绝不能从按钮反推 cleared。
-function basis(scope, owner, publisher, facts, marker, observed) {
+function basis(scope, owner, publisher, facts, marker, observed, genesis) {
   const s = facts;
   check(typeof owner === "symbol" && typeof publisher === "symbol" &&
     Symbol.keyFor(owner) === undefined && Symbol.keyFor(publisher) === undefined);
-  check(Number.isSafeInteger(observed) && observed > 0 && id(marker) &&
-    s.stop?.value === "paused" && s.stop.entity === marker &&
-    s.library === scope.library && s.partition === scope.partition &&
+  if (genesis !== undefined) check(/^[a-f0-9]{64}$/.test(genesis) && s.rev === 0 &&
+    s.stop === null && marker === null && observed === 0);
+  else check(Number.isSafeInteger(observed) && observed > 0 && id(marker) &&
+    s.stop?.value === "paused" && s.stop.entity === marker);
+  check(s.library === scope.library && s.partition === scope.partition &&
     s.currentId === s.library && s.manifest === scope.digest &&
     Number.isSafeInteger(s.rev) && s.rev >= 0 &&
     [...fields,"registration","access","cache","manifest","session"].every(k => id(s[k])) &&
     Array.isArray(s.localReaders) && s.localReaders.includes(s.profile) &&
     ["question","clear","cancel","quarantine","handoff","conflict","oldRoots"].every(k => s.blocks[k] === null));
   const proof = freeze({
-    owner, publisher, session: s.session, marker, observed,
+    owner, publisher, session: s.session, marker, observed, genesis,
     key: encode([s.profile,s.library]),
     scope: freeze(Object.fromEntries(fields.map(k => [k,s[k]]))),
     binding: encode([s.registration,s.rev,s.manifest]), access: s.access, cache: s.cache,
@@ -39,7 +41,7 @@ function create() {
   function invalidate() { page = {}; prepared.clear(); }
   function prepare(entry, session, frame, present, mode, proof) {
     check(entries.has(entry) && id(session) && frame && present() === true);
-    check(mode === "cleared" ? unused.delete(proof) :
+    check(mode === "cleared" || mode === "found" ? unused.delete(proof) && !!proof.genesis === (mode === "found") :
       (mode === "ordinary" || mode === "managed") && proof === undefined);
     const request = randomUUID(), document = page;
     prepared.set(entry, { request, session, frame, present, mode, proof, document });
@@ -65,7 +67,7 @@ function create() {
 
 function active(intent, phase) {
   const x = live.get(intent.action);
-  check(x && x.phase === phase && intent.action.mode === "cleared" && x.proof && x.event === intent.event &&
+  check(x && x.phase === phase && ["cleared","found"].includes(intent.action.mode) && x.proof && x.event === intent.event &&
     x.frame === intent.frame && intent.kind === "rebuild" && intent.notice === notice &&
     x.current() === true && intent.current() === true);
   return x;
@@ -90,7 +92,7 @@ function provider(scope) {
     x.phase = "taken";
     const { owner,key,observed,scope: fixed,binding,access,cache,marker } = x.proof;
     const a = freeze({ kind:"rebuild", notice, owner, key, observed, scope:fixed,
-      binding, access, cache, marker, request:x.request });
+      binding, access, cache, marker, genesis:x.proof.genesis, request:x.request });
     taken.set(a, { original, scope });
     return a;
   }
@@ -101,7 +103,7 @@ function recheck(a, owner, publisher, start) {
   const t = taken.get(a);
   check(t);
   const x = active(t.original, "taken");
-  const next = basis(t.scope, owner, publisher, start, a.marker, a.observed);
+  const next = basis(t.scope, owner, publisher, start, a.marker, a.observed, a.genesis);
   check(a.request === x.request && x.proof.owner === owner && x.proof.publisher === publisher &&
     encode(next) === encode(x.proof));
 }

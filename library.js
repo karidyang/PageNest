@@ -703,7 +703,7 @@ class Library {
     this.secret = secret || uuid();
     this.warnings = [];
   }
-  static async create(root, secret) {
+  static async create(root, secret, born) {
     root = await empty(root);
     const db = {
       version: 2,
@@ -717,8 +717,14 @@ class Library {
       prefill: true,
       undo: null,
     };
+    const P = require("./private.cjs"), base = born && P.directory(root);
     await fs.mkdir(join(root, "files"));
-    await atomic(join(root, "library.json"), envelope(db));
+    const folder = born && P.directory(join(root,"files"));
+    const verify = born && (() => {
+      ensure(P.directory(root) === base && P.directory(join(root,"files")) === folder, "新建目录已变化");
+      born(require("./records.cjs").emptyLibrary(root,db.id,base));
+    });
+    await atomic(join(root, "library.json"), envelope(db), undefined, undefined, undefined, undefined, verify);
     return new Library(root, db, secret);
   }
   static async open(root, secret, expectedId) {

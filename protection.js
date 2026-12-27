@@ -108,10 +108,24 @@ function captureBinding(lib) {
 // 主窗口已有忙状态；同进程其他调用也不能同时提交同一份登记。
 // 只有原创建对象能证明出生。退出后不重造出生，须另核本次完整清理的独立事实。
 const newborn = new WeakMap(), virgin = new WeakMap(), claims = new WeakMap();
-async function create(root) {
-  const lib = await Library.create(root);
-  newborn.set(lib, { root: lib.root, db: lib.db, secret: lib.secret, digest: digest(lib.db) });
+const registeredBirth = new WeakMap();
+async function create(root, origin) {
+  let disk;
+  const lib = await Library.create(root, undefined, origin && (value => {
+    ensure(!disk || disk === value, "初始清单已变化");
+    disk = value;
+  }));
+  newborn.set(lib, { root: lib.root, db: lib.db, secret: lib.secret, digest: digest(lib.db), origin, disk });
   return lib;
+}
+// 只在原对象首次完整离锁后交付一次，恢复、旧库重选和手工接管均无此来源。
+function takeCreation(lib, profile, origin) {
+  const x = registeredBirth.get(lib);
+  registeredBirth.delete(lib);
+  ensure(origin && x?.birth.origin === origin && x.birth.db === lib.db && x.birth.secret === lib.secret &&
+    x.birth.root === lib.root && x.first.profile === profile && virgin.get(lib) === x.first &&
+    x.first.stamp === require("./guard").registrationStamp(profile), "创世来源未核回");
+  return Object.freeze({request:origin.id,disk:x.birth.disk,stamp:x.first.stamp,row:x.first.row});
 }
 function takeFirst(token, profile) {
   const evidence = claims.get(token);
@@ -167,15 +181,20 @@ function update(index, lib, current) {
   const scope = index.localScope(lib), secret = lib.secret;
   const same = () => current() && index.lib === lib && lib.root === root && lib.secret === secret &&
     index.publicationSession === scope.session && scope.session?.(lib) === true;
-  if (!same() || db.stage || db.garbage) return;
+  ensure(same() && !db.stage && !db.garbage, "资料库状态待核");
   let history;
   try { history = guard.local.history(scope, lib); }
-  catch {
-    // 未能取得前证不能续签。派生索引缺证不应阻止原资料编辑，失锁隔离仍由原预检拒写。
+  catch (error) {
+    if (guard.orderBusy?.(error)) throw error;
     guard.requireOrder(p);
-    return;
+    // 只有独立核到负向前序才可走资料专用改登。取证异常本身没有放行含义。
+    if (!guard.local.untracked(scope) || index.stopState(lib) || index.live) throw error;
   }
-  if (!history) return;
+  if (!history?.before) {
+    const old = guard.registration(p,lib);
+    ensure(same() && old.digest === scope.digest && old.rev === db.rev, "原登记已变化");
+    history = {old, restricted:true};
+  }
   let used = false;
   return () => {
     ensure(!used, "登记沿革已消费");
@@ -224,7 +243,10 @@ async function bindScoped(p, lib, receipt, approval, save, scope, change) {
     }
     leave?.();
     // 目录离锁未确认时，不能因持有期间曾核准就交出首建依据。
-    if (pinned?.first) virgin.set(lib, pinned.first);
+    if (pinned?.first) {
+      virgin.set(lib, pinned.first);
+      if (birth?.origin && pinned.founding) registeredBirth.set(lib, {birth,first:pinned.first});
+    }
   } catch (error) {
     // 内部重新登记也走这里。先让离锁核验结束，再同步撤票，不能等主侧接到拒绝。
     if (ordinary) require("./guard").bindingFailed(path, pinned?.saving === true, scope);
@@ -323,7 +345,7 @@ async function commitBinding(p, lib, receipt, approval, save, pinned, leave, cha
   pinned.saving = true;
   // 临时件、关闭前后原核验仍由 atomic 完成。另把持柄时观察到的最终登记固定到接续点。
   let published, stamp;
-  let carry = step && !step.finish && previous?.profile === p && previous.row === prior &&
+  let carry = step && !step.restricted && !step.finish && previous?.profile === p && previous.row === prior &&
     previous.stamp === step.old.stamp && priorValid();
   const verify = async () => {
     await pinned.verify();
@@ -348,6 +370,8 @@ async function commitBinding(p, lib, receipt, approval, save, pinned, leave, cha
     pinned.current();
     // 同字节替换也会切断首次身份。仅舍弃资格，不借派生记录回滚原资料。
     if (carry) carry = priorValid() && guard.registrationStamp(p) === previous.stamp;
+    if (step?.restricted)
+      ensure(priorValid() && guard.registrationStamp(p) === step.old.stamp, "资料专用登记前序不明");
     if (step?.before) {
       ensure(priorValid(), "普通登记前序不明");
       step.before(leave, change.scope, priorValid, Object.freeze({
@@ -364,12 +388,16 @@ async function commitBinding(p, lib, receipt, approval, save, pinned, leave, cha
       ensure(!commitRegistry && old?.retired?.id === db.migration.id && !receipt && !approval &&
         db.migration.protocol === 4 && old.retired.proof, "未核实升级沿革");
       commitRegistry = guard.registrationTransition(p,leave,baseline.digest,record,
-        step?.before ? "ordinary-binding" : "select");
+        step?.before ? "ordinary-binding" : step?.restricted ? "restricted-binding" : "select");
       return;
     }
     ensure(!commitRegistry && !relocate && !receipt && !db.migration, "需独立登记");
+    if (fresh && birth.origin) {
+      ensure(!step && birth.disk === require("./records.cjs").emptyLibrary(root,db.id,identity), "原新建实体不符");
+      pinned.founding = birth.origin;
+    }
     commitRegistry = guard.registrationTransition(p, leave, proof.identity ? baseline.digest : null,
-      record, step?.before ? "ordinary-binding" : old ? "select" : "create");
+      record, step?.before ? "ordinary-binding" : step?.restricted ? "restricted-binding" : old ? "select" : "create", pinned.founding);
   };
   await save(registry(p), record, beforeRename, undefined, undefined, undefined, verify);
   pinned.current();
@@ -830,7 +858,7 @@ async function exportFile(source, target, expected) {
 }
 Object.assign(module.exports, {
   registered, takeRelocation, takeUpgrade,
-  create, firstClear, takeFirst, update,
+  create, takeCreation, firstClear, takeFirst, update,
   rootId,
   checkPools,
   exportFile,

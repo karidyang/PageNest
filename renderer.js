@@ -230,11 +230,14 @@ function msg(t, command, execute) {
     const button = toast.lastElementChild,
       session = accessToken;
     // 提示区不随页面重绘，旧按钮不能借用新库的同号记录或归档历史。
+    notice.button = button;
+    notice.expires = Date.now() + 10000;
     button.dataset.notice = "1";
     notice.run = (target) => {
       if (
         switching ||
         timer !== notice ||
+        (notice.recycle && (!notice.current?.() || button.disabled || Date.now() >= notice.expires)) ||
         session !== accessToken ||
         target !== button ||
         !button.isConnected ||
@@ -1724,7 +1727,7 @@ function settingsPage() {
     '<div class="settings"><h2>设置</h2><p class="small">' +
     m.label +
     " 本机设置，不影响另一台电脑的资料库。</p>" +
-    '<section class="setcard"><h3>隐私与索引缓存</h3><p class="small" id="privacyStatus">正在核对…</p><p class="small">本机明文索引仅用于检索。清空成功后保持停建，重启也不会自行恢复。清空保留原件和备份，不擦除系统快照。旧 DOC、XLS 仅按文件名搜索，请用可信软件另存为 DOCX、XLSX。图片仅 PNG、JPEG 支持识别，其他格式可保存，预览取决于系统。</p><div class="row index-cleanup"><button class="outline" data-a="pauseIndex">暂停并清理</button><button class="outline" data-a="clearIndex">清空缓存或重试清理</button><button hidden id="cancelPending" class="outline" data-a="cancelPending">取消待确认清理</button></div>' +
+    '<section class="setcard"><h3>隐私与索引缓存</h3><p class="small" id="privacyStatus">正在核对…</p><p class="small">本机明文索引仅用于检索。清空成功后保持停建，重启也不会自行恢复。清空保留原件和备份，不擦除系统快照。旧 DOC、XLS 仅按文件名搜索，请用可信软件另存为 DOCX、XLSX。图片仅 PNG、JPEG 支持识别，其他格式可保存，预览取决于系统。</p><div class="row index-cleanup"><button class="outline" data-a="pauseIndex">暂停并清理</button><button class="outline" data-a="clearIndex">清空本库缓存</button><button hidden id="cancelPending" class="outline" data-a="cancelPending">取消待确认清理</button></div>' +
     rebuildControl("settingsRebuild", "primary") +
     '</section>' +
     // 先完整呈现本地索引说明，避免模型卡换行把授权条件挤出首屏。
@@ -1978,6 +1981,9 @@ function refreshSettingsStatus() {
     .then((r) => {
       if (!view.current()) return;
       cancelPending.hidden = r.awaiting !== true;
+      // 旧问题只能先核销，不能当成新询问的确认令牌。
+      for (const button of cancelPending.parentElement?.querySelectorAll?.('[data-a="pauseIndex"],[data-a="clearIndex"]') || [])
+        button.hidden = r.awaiting === true;
       const migration = settings.migration;
       const snapshot =
         migration?.rule === 3 &&
@@ -1989,7 +1995,9 @@ function refreshSettingsStatus() {
       status.textContent = [
         "上次查看时的状态（重新进入设置查看最新进度）",
         r.residual ||
-          (r.awaiting ? "清理待确认" :
+          (r.awaiting ? "请先取消待确认清理，再重新发起清理并确认" :
+            r.firstIndex ? "新库尚未开启本机索引。首次保存资料前，可直接选择重建索引。" :
+            r.untracked ? "本库已有资料或改动，不能直接首次建档。请核对来源，确认清空本库缓存后再选择重建索引。" :
             r.paused ? "已停建" :
             r.failed || !validProgress(r) ? "不可用" :
             // 仍在工作或有内容未计入时，空列表不能证明本轮没有异常。

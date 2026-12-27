@@ -259,7 +259,7 @@ function factory(options){
             const o=R.original(f,s);
             need(o.session===f.session && o.id===w.operation.origin && o.request===w.operation.request);
             R.question(f,o.question);
-          } else need(w.stage==="finish" && ["rebuild","ordinary-binding"].includes(w.operation?.kind) &&
+          } else need(w.stage==="finish" && ["rebuild","found","ordinary-binding"].includes(w.operation?.kind) &&
             R.pair(f,w,digest)?.op==="local" && !f.blocks.handoff);
         } else need(!f.blocks.handoff && R.latest(f,s,digest)==="managed");
         if(op==="retireTemporary")need(f.released===true&&R.uuid(f.temporaryId)&&id(f.temporaryEntity));
@@ -337,6 +337,14 @@ function factory(options){
         const entry={event,old:s.stock,body};
         s=db.advance(f.library,s,"control","stock-"+event,live,(state,n,add)=>{
           need(!n.revoked&&state.stock===entry.old);
+          if(first&&state.w.genesis){
+            // 控制链同时核回登记、原 W0/C0 和初次空库存。缺一项即不能取得首建资格。
+            need(event==="birth"&&state.control.version===0&&state.w.version===0&&
+              state.control.creation===hash(json([w.key,w.genesis,w.binding,f.dirId]))&&
+              R.foundingSite(f,w,state.reg)===hash(state.reg.raw)&&!state.otherGeneration&&
+              item.version===0&&!item.items.length&&!item.pending);
+            n.genesis=hash(json([w.key,w.genesis,w.binding,f.dirId,indexId]));
+          }
           if(writer)return;
           quiescent();
           const o=R.original(f,state);
@@ -380,6 +388,11 @@ function factory(options){
       if(method==="birth"){
         need(f.fresh===true&&f.permission===true&&f.noHistory===true&&R.barriers.every(n=>f.blocks[n]===null));
         const w={binding:R.bind(f)};
+        if(f.genesis){
+          keys(f.genesis,"request disk stamp row");
+          need(f.closed&&f.genesis.stamp===f.registry&&R.uuid(f.genesis.request)&&hex(f.genesis.disk));
+          w.genesis=f.genesis;
+        }
         need(R.pair(f,{key:json([f.installation,f.library]),head:null,copy:null,seq:0,history:"untracked"},digest)===null);
         need(P.absent(P.path.join(f.dir,"paused-"+f.partition)));
         inspect(f.dir,f.partitions,[]);
@@ -427,7 +440,7 @@ function factory(options){
     return call("localEvidence",q,undefined,({f,pin,read,deny})=>{
       const s=read(),w=s.w,op=w.operation,probe=f.purpose==="probe";
       const ordinary=probe||f.purpose==="publish"||!main;
-      need(["publish","probe","first","negative","enroll","cleared","update"].includes(f.purpose));
+      need(["publish","probe","first","negative","enroll","cleared","update","found"].includes(f.purpose));
       // 仅主侧独立分类段允许询问未知前序。它不接受交接、动作、写请求或调用方自报的目的。
       if(probe)need(main&&f.writer&&q.purpose==="probe"&&q.pending===null&&!q.stop&&!f.ongoing);
       else need(q.purpose===undefined&&q.pending===w.pending);
@@ -457,7 +470,14 @@ function factory(options){
           R.barriers.some(k=>f.blocks[k]!==null)||
           ((w.stage==="settled"||op?.kind==="cleared")&&remains(f)))return deny(s,"blocked");
       }
-      let route="hold";
+      let route="hold",genesis;
+      if(f.purpose==="found"){
+        need(main&&f.writer&&!q.stop&&!probe);
+        if(!w.pending&&w.stage==="birth"){
+          // 缺少创世正证只拒绝此特例，仍保留原清理入口。
+          try{genesis=R.founding(f,s,digest)}catch{genesis=null}
+        }
+      }
       if(w.pending!==null){
         need(main&&op.session===f.session&&(
           (w.stage==="block"&&q.stop?.id===op.id&&q.stop?.request===op.request&&q.stop.question===op.question)||
@@ -468,7 +488,7 @@ function factory(options){
         need(route!=="untracked");
       }else if(!q.stop&&f.purpose!=="negative"){
         need(f.permission===true&&!s.control.revoked&&
-          (f.purpose==="first"||f.purpose==="enroll"||f.purpose==="cleared"||f.purpose==="update"));
+          (f.purpose==="first"||f.purpose==="found"||f.purpose==="enroll"||f.purpose==="cleared"||f.purpose==="update"));
         if(w.stage==="birth")R.pair(f,w,digest);
         else if(op?.kind==="first-stop"||op?.kind==="enroll"||stopKind(op?.kind)){
           need(op.session===f.session&&w.stage==="finish");
@@ -477,7 +497,7 @@ function factory(options){
       }
 
       if(!probe)prior.set(pin,s);
-      return {query:q,writer:f.writer,installation:f.installation,lineage:f.lineage,access:f.access,cache:f.cache,
+      return {query:q,writer:f.writer,...(genesis!==undefined?{genesis}:{}),installation:f.installation,lineage:f.lineage,access:f.access,cache:f.cache,
         readers:f.permission&&!s.control.revoked?[f.installation]:[],blocks:f.blocks,...publicPoint(w)};
     });
   }
@@ -516,7 +536,15 @@ function factory(options){
       origin=a.id;
     }else{
       need(!w.pending&&!s.control.revoked&&f.permission===true&&R.barriers.every(n=>f.blocks[n]===null));
-      if(k==="enroll"||k==="cleared"){
+      if(k==="found"){
+        need(main&&o.observed===0&&o.previous===null&&o.marker===null&&o.notice==="338/e5175"&&
+          f.explicit===true&&f.notice===o.notice&&f.request===o.request&&R.uuid(f.decision)&&
+          ["settingsRebuild","searchRebuild"].includes(f.entry)&&o.genesis===f.founding&&
+          o.genesis===R.founding(f,s,digest)&&o.request!==w.genesis.request);
+        n.grant=2;n.decision=o.request;n.proof=o.genesis;n.admission=f.registry;
+        add("actions",o.request,{kind:k,decision:f.decision,entry:f.entry,session:f.session,
+          notice:o.notice,before:f.before,grant:2,operation:o.id,creation:w.genesis.request,proof:o.genesis});
+      }else if(k==="enroll"||k==="cleared"){
         const r=R.completion(f,s),a=w.origin;
         need(p.session===o.session&&p.origin===a.id&&r.marker===o.marker&&w.stage==="finish");
         if(k==="enroll")need(a.basis==="first"&&p.kind==="first-stop"&&!w.head&&!w.copy);
@@ -539,7 +567,7 @@ function factory(options){
     }
     n.operation={...operation(o),origin,after:o.after??null};
     n.intent=hash(json(o));n.stage="begin";n.pending=o.id;n.cursor=0;n.edge=null;n.row=null;
-    n.targetSeq=k==="enroll"?0:w.seq+1;
+    n.targetSeq=k==="found"?2:k==="enroll"?0:w.seq+1;
     need(Number.isSafeInteger(n.targetSeq));
   }
 
@@ -547,13 +575,17 @@ function factory(options){
     const {op:o,stage,edge:e,cursor}=x,w=s.w,k=o.kind;
     need(o.writer===f.writer&&o.session===f.session&&w.pending===o.id&&f.ongoing===o.id&&
       w.intent===hash(json(o))&&cursor===w.cursor&&o.key===w.key);
-    const plan=R.plans[k],seq=w.targetSeq;
-    if(k==="ordinary-binding"){
+    const initial=k==="found"&&cursor<2,plan=R.plans[k],seq=initial?1:w.targetSeq;
+    if(k==="found"){
+      foundCurrent(f,s,o);
+      R.firstStock(f,s,true);
+    }else if(k==="ordinary-binding"){
       need(o.after===f.before&&f.ordinary===true);n.binding=R.bind(f);
     }
-    if(k==="rebuild"||k==="ordinary-binding"){
+    if(k==="found")need(w.marker&&w.targetSeq===2);
+    else if(k==="rebuild"||k==="ordinary-binding"){
       need(!s.control.revoked&&f.permission===true&&R.barriers.every(key=>f.blocks[key]===null)&&
-        R.marker(f)===w.marker);
+        R.marker(f,k==="ordinary-binding"&&s.rows.actions.get(w.decision)?.kind==="found")===w.marker);
       if(k==="rebuild")need(f.explicit===true&&f.request===o.request&&f.decision===s.rows.actions.get(o.request)?.decision);
     }else if(k==="cleared"||k==="enroll")R.completion(f,s);
     else R.question(f,o.question);
@@ -566,12 +598,13 @@ function factory(options){
         if(k==="cleared")n.marker=b.marker;
       }
       n.stage="finish";n.pending=null;
+      if(k==="found")need(R.latest(f,{...s,w:n},digest)==="managed");
       return;
     }
     need(e&&["pre","landed"].includes(stage)&&plan[cursor]===e.role+"."+e.step&&e.seq===seq);
     const packet=parse(e.data);
     need(packet.length===7&&packet[0]===1&&packet[1]===e.role&&packet[2]===w.key&&packet[3]===seq&&packet[5]===e.step);
-    const positive=k==="rebuild"||k==="ordinary-binding",row=packet[4];
+    const positive=k==="rebuild"||k==="ordinary-binding"||k==="found"&&!initial,row=packet[4];
     if(k==="enroll")need(row===null);
     else{
       const b=parse(row);
@@ -579,6 +612,11 @@ function factory(options){
         b.op===(positive?"local":k)&&same(b.scope,R.site(f))&&id(b.request));
       if(k!=="ordinary-binding")need(b.request===o.request);
       if(positive)need(b.oldMarker===w.marker&&b.grant===w.grant&&b.basis===f.before&&b.access===f.access&&b.cache===f.cache);
+      if(k==="found"){
+        need(b.genesis===w.proof&&b.notice===o.notice);
+        if(initial)need(b.marker===w.marker);
+        else need(b.origin===f.before&&b.grant===2&&b.request===w.decision);
+      }
       if(k==="cleared")need(b.marker===o.marker);
     }
     const {head:h,copy:r}=R.evidenceFiles(f,w,digest,stage==="landed"?e.role:null);
@@ -597,25 +635,55 @@ function factory(options){
       n[e.role]=actual.h;
       if(e.role==="head")n.history="tracked";
       n.cursor++;n.edge=null;n.stage=e.step==="sealed"?"sealed":"landed";
-      if(n.stage==="sealed"){n.seq=seq;R.pair(f,n,digest)}
+      if(n.stage==="sealed"){
+        n.seq=seq;R.pair(f,n,digest);
+        // 第一对只有阻断语义，不能结束或发租。下一步仍须同一原请求和同一持有。
+        if(initial){n.stage="landed";n.row=null;}
+      }
     }
   }
+  function foundCurrent(f,s,o){
+    const w=s.w,a=s.rows.actions.get(o.request);
+    R.clearSite(f);
+    need(main&&f.purpose==="found"&&f.explicit===true&&f.request===o.request&&f.founding===o.genesis&&
+      w.proof===o.genesis&&w.decision===o.request&&w.pending===o.id&&w.operation.kind==="found"&&
+      w.intent===hash(json(o))&&o.writer===f.writer&&o.session===f.session&&o.id===f.ongoing&&
+      a?.operation===o.id&&a.decision===f.decision&&a.entry===f.entry&&a.proof===w.proof&&
+      a.grant===w.grant&&a.notice===f.notice&&w.grant===2&&w.admission===f.registry);
+    R.foundingSite(f,w,s.reg);
+  }
   function localUpdate(x){
-    return call("localUpdate",x,undefined,({f,pin,change})=>{
+    return call("localUpdate",x,undefined,({f,pin,verify,change})=>{
       keys(x,"query op stage cursor previous edge");
       // 普通登记替换允许同一外层持有跨步。只保留原 op 引用，绝不按写者字符串重造。
       if(x.stage!=="begin"&&x.stage!=="block")need(operations.get(pin)===x.op,"操作引用不符");
       else need(!operations.has(pin));
-      const prev=prior.get(pin);
+      let prev=prior.get(pin);
       need(prev&&matches(x.previous,publicPoint(prev.w))&&Object.keys(x.previous).length===5&&
-        ["block","begin","pre","landed","finish"].includes(x.stage)&&
+        ["block","begin","pre","landed","finish","found-marker"].includes(x.stage)&&
         x.op.key===prev.w.key&&x.op.writer===f.writer&&x.op.session===f.session);
+      if(x.stage==="found-marker"){
+        const o=x.op,w=prev.w,t=R.readyStock(prev);
+        foundCurrent(f,prev,o);
+        need(o.kind==="found"&&!w.marker&&w.stage==="begin"&&!x.cursor&&!w.cursor&&
+          prev.control.version===1&&t.version===0&&!t.items.length&&x.edge.stamp===R.marker(f,true));
+        const mark={kind:"marker",name:"",founding:true,parent:f.dirId,writer:f.writer,intent:o.id,
+          entity:x.edge.stamp.split(":").slice(0,3).join(":"),stamp:x.edge.stamp};
+        const entry={event:"found-marker",old:prev.stock,body:json({...t,version:1,items:[mark]})};
+        prev=db.advance(f.library,prev,"control","stock-found-marker",verify,(s)=>{
+          foundCurrent(f,s,o);need(R.marker(f,true)===mark.stamp);
+        },entry);
+      }
       const s=change(prev,"w",x.stage,(s,n,add)=>{
         R.bound(f,s.w,true,s.reg);
         if(["block","begin"].includes(x.stage)){
           need(x.cursor===0&&x.edge===null);
           if(x.stage==="block")block(f,s,x.op,n,add,x.query);
           else begin(f,s,x.op,n,add);
+        }else if(x.stage==="found-marker"){
+          foundCurrent(f,s,x.op);
+          n.marker=x.edge.stamp;
+          R.firstStock(f,{...s,w:n},true);
         }else progress(f,s,x,n);
       });
       if(x.stage==="begin")operations.set(pin,x.op);
@@ -647,7 +715,7 @@ function factory(options){
         return deny(s,"blocked");
       if(w.stage!=="settled"){
         const op=w.operation;
-        if(["ordinary-binding","rebuild","pause"].includes(op.kind)||
+        if(["ordinary-binding","rebuild","found","pause"].includes(op.kind)||
           (op.kind==="cleared"&&w.stage==="finish")||
           (op.kind==="first-stop"&&w.stage!=="finish"))return deny(s,"ineligible-review");
         const origin=R.original(f,s);

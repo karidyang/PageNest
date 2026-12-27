@@ -33,6 +33,73 @@ function connect(stopGuard, subscribed) {
   const pins = new WeakMap(), sources = new WeakMap(), threads = new Map();
   let host, trust, release, stopped = false, stack, entering = false, inFinal = false;
   let toolStamp, entryStamp, own, checking = false;
+  // 只预约本进程的同步段。共享整数不给出放行结论，真实锁、持有及事务照旧各自核验。
+  let turns = main ? null : workerData?.orderTurns, occupant = 0, physical = false;
+  const me = main ? 1 : 2, other = 3 - me, fifo = [];
+  class Deferred extends Error {}
+  function claim(cell, urgent) {
+    if (!cell) return () => {};
+    need(shared(cell,5) && (main || Atomics.load(cell,4) === threadId));
+    if (occupant && Atomics.load(cell,0) === me) {
+      occupant++;
+    } else {
+      if (!urgent && Atomics.load(cell,other) && (Atomics.load(cell,3) === other || Atomics.load(cell,other) === 2))
+        return;
+      if (Atomics.compareExchange(cell,0,0,me) !== 0) return;
+      occupant = 1;
+    }
+    let held = true;
+    return () => {
+      need(held && occupant > 0 && Atomics.load(cell,0) === me);
+      held = false;
+      if (--occupant === 0) {
+        Atomics.store(cell,3,other);
+        need(Atomics.compareExchange(cell,0,me,0) === me);
+        Atomics.notify(cell,0);
+      }
+    };
+  }
+  function enter() {
+    const release = !physical && claim(turns,true);
+    if (!release) throw new Deferred("同进程目录操作尚未退持");
+    physical = true;
+    return () => { physical = false; release(); };
+  }
+  // 每端优先队列内保持先到先取。只在尚未进入同步段时异步让路，绝不等在事务中。
+  function turn(until = process.hrtime.bigint()+15000000000n, urgent = false) {
+    const now = process.hrtime.bigint();
+    if (typeof until !== "bigint" || until <= now || until > now + 15000000000n || fifo.length >= 256)
+      return Promise.reject(new Deferred("目录操作预约超时"));
+    const task = Promise.withResolvers(), row = { ...task, until, urgent };
+    const place = urgent ? fifo.findIndex(x => !x.urgent) : -1;
+    fifo.splice(place < 0 ? fifo.length : place,0,row);
+    if (!running) { running=true; queueMicrotask(drive); }
+    return task.promise;
+  }
+  let delay = 5, running = false;
+  function drive() {
+    if (!fifo.length) return;
+    const row = fifo[0], cell = turns;
+    const left = Number(row.until-process.hrtime.bigint()) / 1e6;
+    if (cell) Atomics.store(cell,me,row.urgent ? 2 : 1);
+    const release = left > 0 && !physical && claim(cell,row.urgent);
+    if (left > 0 && !release) {
+      const ms = Math.max(1,Math.min(Math.ceil(left),delay));
+      delay = Math.min(delay*2,80);
+      const value = cell && Atomics.load(cell,0);
+      if (value) {
+        const w = Atomics.waitAsync(cell,0,value,ms);
+        if (w.async) { w.value.then(drive,stop); return; }
+      }
+      return setTimeout(drive,ms);
+    }
+    fifo.shift();
+    delay = 5;
+    if (cell) Atomics.store(cell,me,0);
+    if (release) row.resolve(); else row.reject(new Deferred("目录操作预约超时"));
+    // 直接 await 的续段到下一次让出执行权即结束。若开了独立目录引用，其计数延续至真实 close。
+    queueMicrotask(() => { if (release) release(); if (fifo.length) drive(); else running=false; });
+  }
   function stop() {
     if (stopped) return;
     stopped = true;
@@ -90,7 +157,10 @@ function connect(stopGuard, subscribed) {
       toolStamp = image(tool,release.helper,true);
       helper(release.profile,tool);
       if (!main) {
-        const { orderLink:b, retire:r, epoch:e } = workerData;
+        const { orderLink:b, retire:r, epoch:e, cancelParse:z } = workerData;
+        need(shared(turns,5) && shared(z,1) && new Set([b.buffer,r.buffer,e.buffer,z.buffer,turns.buffer]).size === 5 &&
+          Atomics.load(turns,4) === threadId && Atomics.load(turns,0) === me && occupant === 1 && !Atomics.load(turns,2) &&
+          Atomics.load(z,0) >= 0);
         need(shared(b,11) && shared(r,2) && shared(e,11) && b.buffer !== r.buffer && b.buffer !== e.buffer &&
           r.buffer !== e.buffer && workerData.registered === true && !Atomics.load(r,0) && !Atomics.load(r,1) &&
           Atomics.load(b,0) === threadId && !Atomics.load(b,1) &&
@@ -108,18 +178,27 @@ function connect(stopGuard, subscribed) {
   function spawn(data) {
     need(main && pairing() && shared(data.epoch,11) && shared(data.retire,2) && data.registered === true &&
       image(entry,release.workerSHA) === entryStamp && !Object.hasOwn(data,"orderLink"));
+    need(!turns && !threads.size && shared(data.cancelParse,1) && !Atomics.load(data.cancelParse,0) &&
+      data.cancelParse.buffer !== data.retire.buffer && data.cancelParse.buffer !== data.epoch.buffer &&
+      !Object.hasOwn(data,"orderTurns"));
+    const cell = new Int32Array(new SharedArrayBuffer(20));
+    need(cell.every(v=>v===0));
     const b = new Int32Array(new SharedArrayBuffer(44));
     Buffer.from(b.buffer,12).set(Buffer.from(release.workerSHA,"hex"));
     // 只有构造器同步抛出才证明没有可等待的线程。构造成功后的故障不能走此分支。
     let worker;
-    try { worker=new Worker(entry,{workerData:{...data,orderLink:b}}); }
+    try { worker=new Worker(entry,{workerData:{...data,orderLink:b,orderTurns:cell}}); }
     catch { return null; }
     const tid = worker.threadId;
+    turns = cell;
+    Atomics.store(cell,4,tid);
     monitor(b,tid);
     worker.once("error",stop);
     worker.once("messageerror",stop);
     worker.once("exit",code=>{
       threads.delete(b);
+      if (turns !== cell || Atomics.load(cell,4) !== tid || Atomics.load(cell,0) === 2) stop();
+      turns = null;
       if (code !== 0 || tid <= 0 || Atomics.load(b,0) !== tid || Atomics.load(b,1) ||
           (Atomics.load(b,2) !== tid && !Atomics.load(data.retire,0)) ||
           Atomics.load(data.retire,0) !== 1 || Atomics.load(data.retire,1) !== 1 ||
@@ -173,7 +252,7 @@ function connect(stopGuard, subscribed) {
     if(method==="catalog")need(main&&c.cause==="catalog"&&x.approved===true&&x.inventoryOp===c.event.op);
     const facts = freeze({...x,...(method==="catalog"?{catalogToken:c.event}:{}),side,installation:release.installation,dir:q.dir,dirId:q.dirId,
       session:q.session,writer:q.writer,held:!c.early,exclusive:!c.early,early:!!c.early,
-      purpose:c.purpose,ongoing:c.ongoing,reviewing:!!c.reviewing,cause:c.cause});
+      purpose:c.purpose,founding:c.action?.genesis,ongoing:c.ongoing,reviewing:!!c.reviewing,cause:c.cause});
     verify(s);
     return s.frame = plain(Object.freeze({method,input,facts,pin:s.pin}));
   }
@@ -237,7 +316,7 @@ function connect(stopGuard, subscribed) {
     } catch (e) { stop(); throw e; }
     finally { inFinal = false; }
   }
-  return Object.freeze({subscribe,pairing,authority:Object.freeze(authority),heldProof,bind,spawn,publish,
+  return Object.freeze({subscribe,pairing,turn,enter,deferred:e=>e instanceof Deferred,authority:Object.freeze(authority),heldProof,bind,spawn,publish,
     manage:(target,method)=>invoke(target,method,target)});
 }
 module.exports = Object.freeze({connect:Object.freeze(connect)});

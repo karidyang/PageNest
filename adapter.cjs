@@ -22,7 +22,7 @@ function parse(proof,role,k) {
     need(row?.v===1&&row.key===k&&row.seq===seq&&row.id===identity(k,seq)&&
       row.previous===identity(k,seq-1)&&id(row.request)&&enc(row)===bytes&&
       enc([row.scope.profile,row.scope.library])===k);
-    need(veto.has(row.op)||row.op==="cleared"||row.op==="local");
+    need(veto.has(row.op)||row.op==="cleared"||row.op==="local"||row.op==="found"&&seq===1);
   }
   if (role==="head") {
     if (row?.op==="local") {

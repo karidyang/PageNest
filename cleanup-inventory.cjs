@@ -200,7 +200,8 @@ function run(scope,op,work){
         const found=[];
         for(const [f,x] of expected){
           let body;
-          if(x.kind==="marker")body=marker||x.initial?"paused":"clearing";
+          // 首建保护件只参与核验。真实停建完成时仍须由完整清理链另写新件。
+          if(x.kind==="marker")body=x.founding===true?"found-v1":marker||x.initial?"paused":"clearing";
           if(x.kind.endsWith(".pending")){
             const file=list.find(y=>y.kind===x.kind.split(".")[0]&&y.instance===x.instance&&y.writer===x.writer);
             need(file,"临时件未配对");body=json({name:file.name,id:file.entity,instance:file.instance});

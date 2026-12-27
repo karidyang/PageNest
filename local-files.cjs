@@ -111,7 +111,7 @@ function files(held, key) {
     }
     const current=read(join(dir,"paused-"+partition));
     need(before===entity(verify(fs.lstatSync(folder,big),true)));
-    need(current.data==="paused");
+    need(current.data==="paused" || current.data==="found-v1");
     return {value:current.data,entity:current.stamp};
   }
   return Object.freeze({head,copy,read,stable,publish,marker});

@@ -576,6 +576,7 @@ function libraryDenied(a, query) {
       (query.purpose === "probe" && query.side === "main" && query.pending === null)));
   return true;
 }
+const creationBasis = new WeakMap();
 const proofHash = proof => proof ? hash([proof.stamp,proof.data]) : null;
 function localPolicy(target, negative, asking, pending, refresh = false) {
   // 同一持有内也可能撤权。每次复核都用新请求，旧回答不能重复交回。
@@ -596,6 +597,11 @@ function localPolicy(target, negative, asking, pending, refresh = false) {
   check(a.history === "tracked" ? label(a.head) && /^[a-f0-9]{64}$/.test(a.head) :
     (a.history === "never-stopped" || a.history === "untracked" || a.history === "never-enrolled") &&
       a.head === null && a.copy === null);
+  if (a.genesis !== undefined) {
+    check(query.side==="main" && a.history==="untracked" && a.pending===null);
+    if (!refresh) creationBasis.set(target,a.genesis);
+    else check(creationBasis.get(target)===a.genesis);
+  }
   return { installation: a.installation, lineage: a.lineage, access: a.access, cache: a.cache,
     readers: [...a.readers], blocks: Object.fromEntries(barriers.map(k => [k, a.blocks[k]])),
     history: a.history, head: a.head, copy: a.copy, version: a.version, pending: a.pending };
@@ -659,7 +665,8 @@ function registrationTransition(profile, leave, previous, record, mode, source, 
   const prevStamp = previous === null ? null : registryStamp(file);
   const op = transitions.get(leave)?.op;
   check(mode === "ordinary-binding" ? op?.kind === mode : !op);
-  const intent = Object.freeze({ dir:profile, dirId:pin.identity, writer:pin.writer, request:randomUUID(),
+  const intent = Object.freeze({ dir:profile, dirId:pin.identity, writer:pin.writer,
+    request:mode==="create" && source ? source.id : randomUUID(),
     activeId:data.id, kind:mode, mode, operation:op?.id ?? null, prevStamp, prevChecksum:previous, checksum, rows });
   function send(stage, stamp) {
     held();
@@ -743,7 +750,7 @@ function prepareStop(scope, intent) {
 function localIndex(scope, { existing, acquire }, phase, probe) {
   const role = localRole(), borrowed = existing !== undefined;
   check(borrowed ? !acquire && typeof existing === "function" : typeof acquire === "function");
-  if (phase) check(role.main && (borrowed ? ["before","advance"] : ["question","enroll","first"]).includes(phase.kind));
+  if (phase) check(role.main && (borrowed ? ["before","advance"] : ["question","enroll","first","found"]).includes(phase.kind));
   let intent, token, offer, entered = false;
   function claim(value) {
     check(role.main && !entered && !intent && !borrowed && !phase && Object.isFrozen(value) &&
@@ -817,7 +824,9 @@ function localIndex(scope, { existing, acquire }, phase, probe) {
       const bridge = transitions.get(order);
       check(!!bridge === (phase?.kind === "advance"));
       let op = bridge?.op;
-      const purpose = probe ? "probe" : negative ? "negative" : asking || phase?.kind === "first" ? "first" :
+      const founding = phase?.kind==="found" || !!action?.genesis;
+      if (founding) check(role.main && !borrowed && !intent && !probe && !scope.ticket && !bridge);
+      const purpose = founding ? "found" : probe ? "probe" : negative ? "negative" : asking || phase?.kind === "first" ? "first" :
         phase?.kind === "enroll" ? "enroll" : intent?.kind === "cleared" ? "cleared" :
         action || phase ? "update" : "publish";
       wiring.bind(query,pin,() => !closed && !isolated && localHolder === lease &&
@@ -829,7 +838,10 @@ function localIndex(scope, { existing, acquire }, phase, probe) {
         check(probe && role.main && !action && !intent && !borrowed && !phase && !bridge && !pending);
         // 仅允许原 visit 做持有末检和 leave。拒绝时不能调用读写、补签或移交方法。
         return Object.freeze({ dir, dirId, library, instance:now.lib?.instance, partition, owner, publisher, order, lease,
-          assertHeld:locked, classify() { throw Error("本库暂不可用"); },
+          assertHeld:locked, classify() {
+            if (probe.untracked && position.reason === "untracked" && position.pending === null) throw probe.untracked;
+            throw Error("本库暂不可用");
+          },
           leave() { try { return locked(); } finally { release(); } } });
       }
       if (early) check(Object.keys(early.position).every(k => position[k] === early.position[k]) &&
@@ -846,7 +858,7 @@ function localIndex(scope, { existing, acquire }, phase, probe) {
       const f = require("./local-files.cjs").files({ dir, dirId, lease, assertHeld: fileHeld },key);
       const path = join(dir,"index-" + partition);
       const before = encode(row);
-      let bound, initialFacts, enrollmentTaken = false;
+      let bound, initialFacts, creationStart, enrollmentTaken = false;
       let refused = false;
       const unavailable = new Error("本库已停止取证");
       function checkCurrent(physical=false) {
@@ -892,6 +904,7 @@ function localIndex(scope, { existing, acquire }, phase, probe) {
       }
       let cursor = 0, proposed, ended = false;
       const plans = {
+        found:require("./records.cjs").plans.found,
         "first-stop": [], enroll: ["head.blocked","copy.sealed"],
         clear: ["head.blocked","copy.sealed"], pause: ["head.blocked","copy.sealed"],
         cleared: ["head.blocked","copy.sealed"],
@@ -907,7 +920,7 @@ function localIndex(scope, { existing, acquire }, phase, probe) {
           pending:p.pending, head:p.head, copy:p.copy });
         const command = Object.freeze({ query, op, stage, cursor, previous, edge });
         if (action?.kind === "rebuild")
-          require("./rebuild-action.cjs").recheck(action,owner,publisher,JSON.parse(initialFacts));
+          require("./rebuild-action.cjs").recheck(action,owner,publisher,JSON.parse(creationStart || initialFacts));
         const answer = orderAuthority.localUpdate(query,command);
         const next = { ...previous, ...patch, version, pending:stage === "finish" ? null : op.id };
         check(fixedData(answer,["command",...Object.keys(next)]) && !answer.then &&
@@ -917,13 +930,15 @@ function localIndex(scope, { existing, acquire }, phase, probe) {
       }
       function begin(a) {
         check(!op && !ended && role.main && label(a.request) && Object.hasOwn(plans,a.kind));
-        const kind = a.kind;
+        const kind = a.genesis ? "found" : a.kind;
         if (asking) check(kind === "first-stop" && position.head === null && !position.copy);
         else if (phase?.kind === "enroll") check(kind === "enroll" && !position.head && !position.copy);
         else if (old) check(kind === "ordinary-binding" && borrowed && label(a.after) && label(a.before));
         else if (intent) check(a.request === intent.request && kind === intent.kind);
-        else check(action === a && kind === "rebuild");
+        else check(action === a && a.kind==="rebuild" && (kind==="rebuild" ||
+          kind==="found" && founding && a.genesis===creationBasis.get(query) && a.observed===0 && !position.version));
         op = Object.freeze({ id:randomUUID(), writer:pin.writer, session, key, kind,
+          ...(kind==="found"?{genesis:a.genesis}:{}),
           request:asking && early ? stop.request : a.request,
           previous:a.previous ?? null, observed:a.observed ?? null, marker:a.marker ?? null,
           notice:a.notice ?? null, before:a.before ?? encode([row.row,row.rev,row.digest]),
@@ -931,6 +946,19 @@ function localIndex(scope, { existing, acquire }, phase, probe) {
           question:intent?.token?.identity ?? a.question ?? null });
         move("begin");
         if (old) transitions.set(order,Object.freeze({ op, position:encode(position) }));
+      }
+      function foundMarker(a) {
+        check(founding && a===action && op?.kind==="found" && !creationStart && !cursor &&
+          !position.head && !position.copy && !JSON.parse(initialFacts).stop);
+        creationStart = initialFacts;
+        const path = join(dir,"paused-"+partition);
+        // 阻断意图先提交。专有保护件独占创建，绝不把它当作停建完成的凭据。
+        const proof = f.publish(path,null,"found-v1");
+        f.stable(path,proof);
+        move("found-marker",Object.freeze({stamp:proof.stamp}));
+        initialFacts = encode({...JSON.parse(creationStart),stop:{value:"found-v1",entity:proof.stamp}});
+        observe(false);
+        return proof.stamp;
       }
       function pre(roleName, prior, data) {
         check(op && !proposed && !old && !asking && proofHash(prior) === position[roleName]);
@@ -1008,7 +1036,13 @@ function localIndex(scope, { existing, acquire }, phase, probe) {
       }
       return Object.freeze({
         dir, dirId, profile, library, instance:now.lib?.instance, partition, owner, publisher, order, lease, classify, bindClear, recheck,
-        begin, pre, landed, finish, version:() => checkCurrent().version,
+        begin, pre, landed, finish, foundMarker,
+        creation() {
+          check(founding && !op && !action && !position.version && !position.pending);
+          const proof = creationBasis.get(query);
+          check(proof && !observe(true).facts.stop);
+          return proof;
+        }, version:() => checkCurrent().version,
         // 首次资格只比对询问前的顺位，当前版本另由每次 checkCurrent 和条件写核实。
         questionVersion() { check(asking && !op); return early?.previous.version ?? checkCurrent().version; },
         fileHeld, assertHeld() { checkCurrent(); return lease; },
@@ -1099,7 +1133,21 @@ const boundLocal = require("./index-resume.cjs").bind({
   isolate: stopOrder,
 });
 // 只有分类入口能标记探路。复用相同参数的 use、记录动作和借用段不能自报该身份。
-const local = Object.freeze({ ...boundLocal, route(scope) {
+const local = Object.freeze({ ...boundLocal,
+  prepareAction(scope) {
+    // 仅明确的 birth 拒绝可转向主侧创世核查。异常、争议及失答不作为重试依据。
+    if (localRole().main && !scope.ticket && !fs.lstatSync(join(scope.profile,"paused-"+scope.partition),{throwIfNoEntry:false}) &&
+        local.untracked(scope)) return boundLocal.prepareFound(scope);
+    return boundLocal.prepareAction(scope);
+  },
+  untracked(scope) {
+    const target = Object.freeze({ ...scope }), refusal = Object.freeze({});
+    probes.set(target,{denied:false,untracked:refusal});
+    try { boundLocal.route(target); return false; }
+    catch (error) { return error === refusal && !isolated; }
+    finally { probes.delete(target); }
+  },
+  route(scope) {
   const target = Object.freeze({ ...scope });
   const probe = { denied:false };
   probes.set(target,probe);
@@ -1339,6 +1387,7 @@ function indexCurrent(profile, root, ticket) {
 module.exports = {
   bindMain, bindWorker, local, prepareStop, settleClear, registrationTransition,
   spawnIndex: wiring.spawn,
+  orderTurn:wiring.turn, localYield:wiring.deferred,
   publishIndex(ticket, commit) {
     const p = publication;
     check(p && localHolder === p.lease && ticket === p.ticket && !isolated);
@@ -1438,6 +1487,11 @@ module.exports.requireOrder = (profile) => {
 };
 
 module.exports.publicationOrder = function publicationOrder(profile) {
+  const release = wiring.enter();
+  try { return acquirePhysical(profile, release); }
+  catch (error) { release(); throw error; }
+};
+function acquirePhysical(profile, release) {
   // 排空承诺交回登记方时让过一次执行权，取锁前不能沿用先前的观察。
   observePublisher();
   const proof = orderProof(profile);
@@ -1495,6 +1549,9 @@ module.exports.publicationOrder = function publicationOrder(profile) {
     if (busy) throw new OrderBusy("配置目录正被占用");
     const leave = () => {
       check(heldOrders.delete(leave));
+      try { finish(); } finally { release(); }
+    };
+    function finish() {
       try {
         verify();
       } catch (cause) {

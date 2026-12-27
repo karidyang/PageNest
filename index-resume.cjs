@@ -112,6 +112,21 @@ function bind({ registration, stamp, source, verify, released, physical, isolate
     const events = action === "rebuild" ? require("./rebuild-action.cjs").provider(scope) : service;
     const token = events.claim(Object.freeze(intent));
     need(token && typeof token === "object" && typeof token.then !== "function");
+    if (action==="rebuild" && intent.action.mode==="found") {
+      const a=events.take(token);
+      need(a.kind==="rebuild" && a.genesis && intent.current()===true);
+      const h=service.enter(a);
+      try {
+        heldNow(scope,{scope,held:h});
+        need(intent.current()===true);
+        found(h,a,intent.current);
+        need(intent.current()===true);
+      } finally {
+        try { need(h.leave()===h.lease); released(h.order); }
+        catch (error) { try { service.isolate(h); } finally { isolate(); } throw error; }
+      }
+      return;
+    }
     let order;
     const api = adapter(connect, {
       take(x) {
@@ -177,6 +192,49 @@ function bind({ registration, stamp, source, verify, released, physical, isolate
     need(kind(t) === mode);
     return { mode, proof };
   });
+  function canFound(scope) {
+    return visit(scope,t=>!!t.held.creation(),{kind:"found"});
+  }
+  function prepareFound(scope) {
+    return visit(scope,t=>{
+      const h=t.held,{p,present}=classification(t);
+      need(!present && p.kind==="untracked" && p.history==="untracked" && h.version()===0);
+      empty(h);
+      const proof=require("./rebuild-action.cjs").basis(scope,h.owner,h.publisher,h.sample().facts,null,0,h.creation());
+      need(h.version()===0);
+      return {mode:"found",proof};
+    },{kind:"found"});
+  }
+  // 同一次点击占两步顺位。第一对明确阻断，第二对完全封口且库存核回后才能发租。
+  function found(h,a,current) {
+    const f=slot(h),k=enc([h.profile,h.library]);
+    const check=()=>need(current()===true && h.assertHeld()===h.lease);
+    check();empty(h);
+    need(a.owner===h.owner && a.key===k && a.observed===0 && a.notice==="338/e5175");
+    h.begin(a);
+    const marker=h.foundMarker(a);
+    const body=(seq,fields)=>enc({v:1,key:k,seq,id:enc([k,seq]),previous:enc([k,seq-1]),
+      ...fields,scope:a.scope,request:a.request,notice:a.notice,genesis:a.genesis});
+    const block=body(1,{op:"found",marker});
+    const local=body(2,{op:"local",oldMarker:marker,grant:2,origin:a.binding,basis:a.binding,access:a.access,cache:a.cache});
+    function land(role,prior,n,bytes,step,link=null) {
+      check();
+      const data=enc([1,role,k,n,bytes,step,link]);
+      h.pre(role,prior,data);
+      const result=f.publish(f[role],prior,data,check);
+      f.stable(f[role],result);
+      h.landed(role,result);
+      return result;
+    }
+    const blocked=land("head",null,1,block,"blocked");
+    const mirror=land("copy",null,1,block,"sealed",blocked.stamp);
+    const candidate=land("copy",mirror,2,local,"candidate");
+    const prepared=land("head",blocked,2,local,"prepared");
+    const adopted=land("head",prepared,2,local,"adopted",enc([marker,enc([k,2])]));
+    const sealed=land("copy",candidate,2,local,"sealed",adopted.stamp);
+    f.stable(f.head,adopted);f.stable(f.copy,sealed);
+    check();h.finish();check();
+  }
   // 登记只携带值快照，不携带跨 await 的持有或可复用的发布许可。
   const enc = JSON.stringify;
   function facts(t, expected, transition = false) {
@@ -356,6 +414,6 @@ function bind({ registration, stamp, source, verify, released, physical, isolate
     heldNow(scope, active);
     return active.held.revision();
   }
-  return Object.freeze({ use, item, flight, record, during, route, prepareAction, first, history, revision });
+  return Object.freeze({ use, item, flight, record, during, route, prepareAction, prepareFound, canFound, first, history, revision });
 }
 module.exports = Object.freeze({ bind });

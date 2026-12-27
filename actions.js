@@ -47,7 +47,10 @@ async function switchLibrary(cmd, arg) {
   if (modal === "capture") return msg("请先保存或取消当前收集");
   switching = true;
   recycling = null;
-  if (timer?.recycle) clearNotice();
+  // 等真实交接结果再决定撤销提示的归属，原十秒计时不暂停。
+  const frozen = timer?.recycle ? timer : null;
+  const original = settings, token = accessToken, rev = settings.rev;
+  if (frozen?.button) frozen.button.disabled = true;
   settingsView?.clear();
   settingsView = undefined;
   lookupToken++;
@@ -65,8 +68,18 @@ async function switchLibrary(cmd, arg) {
     throw Error("资料库切换结果未收到，请退出后重新打开核对");
   }
   switching = false;
+  if (frozen && timer === frozen) {
+    if (reply.data || (reply.error && reply.retainedSession !== token) || accessToken !== token || settings !== original || settings.rev !== rev ||
+        !frozen.current?.() || !frozen.button?.isConnected || Date.now() >= frozen.expires) clearNotice();
+    else frozen.button.disabled = false;
+  }
   if (!reply.data && modal === "search") lookup();
   if (!reply.data && page === "settings") render();
+  if (reply.error && frozen && timer === frozen && !frozen.button.disabled) {
+    // 原记录仍有效时让失败原因与撤销按钮共存，不经通用报错替换整条提示。
+    $("toast").prepend(reply.error + " · ");
+    return;
+  }
   ready(unwrap(reply));
 }
 let migrationToken;
@@ -533,6 +546,8 @@ async function extra(cmd, x) {
         },
       );
       timer.recycle = true;
+      timer.current = () => settings === db && settings.rev === version + 1 &&
+        get(id) === r && r.deleted === deleted && r.moveRev === moveRev;
       $("toast").classList.add("recycle");
       if (warning) $("toast").insertAdjacentHTML("beforeend", btn("go:settings", "到设置核对"));
       // 先落在无动作的状态上，松开或继续按确认键都不会误撤销。再按一次 Tab 才到撤销。
@@ -1861,11 +1876,19 @@ function renderLookup(q, result, retryNotice = "") {
     ? '<div id="retryWait" role="status"></div>'
     : "";
   if (blockedQuery(result)) {
+    if (result.firstIndex===true && result.paused && !result.awaiting && !result.residual && !manual) {
+      state.innerHTML = "<small>新库尚未开启本机索引。可在首次保存资料前选择重建。</small>" +
+        rebuildControl("searchRebuild","indexAction");
+      bindRebuildControl("searchRebuild");
+      renderMatches(q,new Map(),"可继续搜索资料和附件名。");
+      $("matches").setAttribute("aria-busy","false");
+      return;
+    }
     // 禁读原因可能是失答或隔离。主侧原文留给设置页核对，不能据此建议清空或重建。
     const notice = manual
       ? "上次重试未发出，全文检索暂不可用"
       : result.awaiting === true
-        ? "清理待确认，全文检索暂不可用。请在设置中重新确认或取消待确认清理。"
+        ? "清理待确认，全文检索暂不可用。请先到设置取消待确认清理，再重新发起清理并确认。"
         : "全文索引不可用，请在设置的「隐私与索引缓存」中核对详情。";
     if (focused) $("q").focus();
     state.innerHTML =

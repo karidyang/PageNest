@@ -132,12 +132,13 @@ async function fresh(lib, ref, signal, index, permit) {
   let task, cancelled = false;
   try {
     permit(() => {
-      task = index.temporary(lib, ref.name, ref.bytes, (p, verify) =>
-        readText({ name: ref.name, size: ref.bytes.length }, () => p, signal,
+      task = index.temporary(lib, ref.name, ref.bytes, (p, verify, closing) =>
+        readText({ name: ref.name, size: ref.bytes.length }, () => p,
+          signal ? AbortSignal.any([signal,closing]) : closing,
           start => permit(() => {
             verify();
             if (!cancelled) start();
-          })),
+          }),require("./guard").orderTurn),
       );
     });
     return await task;

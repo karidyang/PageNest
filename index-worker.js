@@ -1,6 +1,6 @@
 const {
   parentPort,
-  workerData: { root, cache, partition, epoch, registered, retire },
+  workerData: { root, cache, partition, epoch, registered, retire, cancelParse },
 } = require("node:worker_threads");
 const fs = require("node:fs"),
   { join } = require("node:path"),
@@ -27,7 +27,7 @@ function shared(view, type, length) {
     view.length === length && !view.byteOffset && view.byteLength === view.buffer.byteLength;
 }
 if (!parentPort || registered !== true || !shared(epoch, Int32Array, 11) ||
-    !shared(retire, Int32Array, 2)) throw Error("缺少独立退出槽或登记会话");
+    !shared(retire, Int32Array, 2) || !shared(cancelParse,Int32Array,1) || cancelParse.buffer === epoch.buffer || cancelParse.buffer === retire.buffer) throw Error("缺少独立退出槽或登记会话");
 
 let ending = false, closingPort = false, portClosed = false, pumping, waitingStart, round, linked;
 // 单调期限只约束当前同步请求及其提交，不把已完成维护的期限套给后续后台提取。
@@ -721,14 +721,25 @@ async function extract(f, live) {
   // 异步取票前退出原持有。主侧只接受本线程的专用一次性回复端口。
   return parseTemporary(f,data,live,async (path,verify)=>{
     if (!same()) return withdrawn;
-    const result = await readText(f, () => path, undefined, start => {
-      if (owner !== ticket || !live()) return false;
+    // 每个任务只接受自己这代的取消。退件端口仍由原线程持有，不能借撤代提前宣告关库。
+    const control = new AbortController(), generation=f.generation;
+    const cancel = () => control.abort();
+    let finished=false;
+    const observe=()=>{
+      if (finished) return;
+      if (!fresh(generation) || Atomics.load(cancelParse,0)!==generation) return cancel();
+      const wait=Atomics.waitAsync(cancelParse,0,generation);
+      if (wait.async) wait.value.then(observe,cancel); else cancel();
+    };
+    observe();
+    const result = await readText(f, () => path, control.signal, start => {
+      if (control.signal.aborted || Atomics.load(cancelParse,0)!==generation || owner !== ticket || !live()) return false;
       const use = () => piece(f, "build", () => {
         verify();
         if (same()) start();
       });
       return Atomics.load(owner.gate, 1) ? use() : protectedRun(use);
-    });
+    },guard.orderTurn).finally(()=>{finished=true; Atomics.notify(cancelParse,0);});
     return result.authorizationLost ? readRevoked : result;
   });
 }
@@ -742,7 +753,7 @@ function askInventory(message) {
   }).finally(()=>port1.close());
 }
 async function parseTemporary(f,bytes,live,use) {
-  await Promise.resolve();
+  await guard.orderTurn();
   if (!live() || !current()) return withdrawn;
   const reply=await askInventory({bytes,generation:round,extension:require("node:path").extname(f.name).slice(1)});
   if (!reply) return withdrawn;
@@ -751,18 +762,36 @@ async function parseTemporary(f,bytes,live,use) {
     if (guard.owned(path)!==ref.id || P.stamp(P.check(P.stat(path),false))!==initial)
       throw Error("解析临时件换件");
   };
-  try { verify(); const result=await use(path,verify); verify(); return result; }
+  try {
+    await guard.orderTurn();
+    verify(); const result=await use(path,verify); verify(); return result;
+  }
   finally { if (await askInventory({retireParse:ref.instance})!==true) throw Error("临时件未退役"); }
 }
 function runPump() {
   pumping = pump().catch(fault).finally(() => {
     pumping = undefined;
     // 旧轮已退循环但承诺尚未结算时，后继清单可能已经替换队列。
-    if (!ending && queue.length && fresh(round)) runPump();
+    if (!ending && queue.length && !ticket?.invalid && fresh(round)) runPump();
   });
 }
 async function pump() {
   while (!ending && queue.length && !Atomics.load(retire, 0)) {
+    // 未取得本地轮次前保留队首。换代时只能处理新清单，不能消费旧键。
+    const first=queue[0], currentTicket=ticket;
+    try { await guard.orderTurn(); }
+    catch (error) {
+      if (!guard.localYield(error)) throw error;
+      if (currentTicket === ticket && queue[0] === first) {
+        ticket.invalid=true;
+        parentPort.postMessage({ unavailable:true, generation:round });
+      }
+      return;
+    }
+    if (ending || first !== queue[0] || ticket !== currentTicket || !fresh(first.generation)) {
+      if (first === queue[0] && currentTicket === ticket) queue.shift();
+      continue;
+    }
     const f = queue.shift(),
       key = f.key,
       owner = ticket;
@@ -770,7 +799,7 @@ async function pump() {
     // 同件、同印记也可能属于后继轮次。旧异步操作只能收尾，不能修改新票。
     let cancelled = false;
     const live = () => !cancelled && owner === ticket && fresh(f.generation) && permitted();
-    if (!live()) continue;
+    if (!fresh(f.generation)) continue;
     const start = owner.start;
     if (start) {
       inFlight = f;
@@ -788,6 +817,8 @@ async function pump() {
           owner.invalid = true;
           continue;
         }
+        // 交接到下一同步段之前，最后一个键也必须始终可见，不能提前报告队列空闲。
+        await guard.orderTurn();
       } finally {
         inFlight = undefined;
         waitingStart = undefined;
@@ -810,6 +841,7 @@ async function pump() {
     inFlight = f;
     try {
       parsed = await task;
+      await guard.orderTurn();
     } finally {
       // 超时保旧也会结束在途状态。原任务迟退时，不能撤销已经换入的后继票。
       expireReceipts(owner);
@@ -1309,7 +1341,15 @@ parentPort.on("messageerror", fault);
 parentPort.ref();
 if (Atomics.load(retire, 1) !== 0) fault();
 else watchStop().catch(fault);
-if (!ending) parentPort.on("message", (packet) => {
+if (!ending) parentPort.on("message", async (packet) => {
+  // 同一端的入场请求按消息顺序排队，真实的读写占用在入场以后才设置。
+  if (typeof packet?.until !== "bigint") return fault();
+  try { await guard.orderTurn(packet.until); }
+  catch (error) {
+    if (!guard.localYield(error)) return fault();
+    if (packet.id) parentPort.postMessage({id:packet.id,result:{failed:true,hits:[],errors:[]}});
+    return;
+  }
   if (ending) return;
   const request = Atomics.load(retire, 0);
   if (request === 1) return stop();

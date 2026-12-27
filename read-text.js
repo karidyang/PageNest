@@ -8,7 +8,7 @@ const lost = Object.freeze({
 });
 
 // 只在持有内同步发起。后检失败时仍要接回已经打开的句柄、已经启动的任务，再丢弃结果。
-function reader(permit, signal) {
+function reader(permit, signal, turn) {
   let revoked = false, file, identity;
   const tag = s => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs, s.mode, s.uid, s.gid].join(":");
   function verify(s) {
@@ -17,7 +17,8 @@ function reader(permit, signal) {
   }
   function begin(fn) {
     let entered = false, value, failure;
-    if (revoked) throw lost;
+    // 中止通知也可能来自异步 close 回调。已知失效时绝不再进持有，避免在已记脏的使用段抛出撤销。
+    if (revoked || signal?.aborted) { revoked=true; throw lost; }
     try {
       const ok = permit(() => {
         if (entered || revoked || signal?.aborted) throw lost;
@@ -41,7 +42,13 @@ function reader(permit, signal) {
     if (revoked) throw lost;
   }
   return {
-    begin, check, verify,
+    begin, check, verify, turn,
+    // 回调只交还原结果，重新核权前必须等本地同步段退持。让路超时也须排空真实退出通知。
+    later(fn) {
+      if (signal?.aborted) revoked=true;
+      if (!turn || revoked) return fn();
+      turn().then(fn, () => { revoked=true; fn(); });
+    },
     bind(path) { file = path; },
     current() {
       try { check(); return true; } catch { return false; }
@@ -66,18 +73,33 @@ async function native(file, signal, access) {
       const timeout = bounded ? Math.min(15000, remaining) : remaining;
       const reply = Promise.withResolvers(), closed = Promise.withResolvers(),
         exited = Promise.withResolvers();
-      const child = execFile(tool, [file],
+      // 此宿主的 execFile 在 signal 中止时可能只发送 TERM。先向原子进程发 KILL，
+      // 仍分别等回调、exit 和 close。已退出的句柄不能按旧编号重发信号。
+      let child;
+      const interrupt = () => {
+        if (child?.pid && child.exitCode === null && child.signalCode === null)
+          try { child.kill("SIGKILL"); } catch { /* 退出无法确认时由外层总期限保全现场。 */ }
+      };
+      signal?.addEventListener("abort",interrupt,{once:true});
+      try {
+        child = execFile(tool, [file],
         { signal, timeout, killSignal: "SIGKILL", maxBuffer: 8000000 },
-        (err, out) => reply.resolve({ err, out, at: performance.now(), valid: access.current() }),
-      );
+        (err, out) => {
+          const at=performance.now();
+          access.later(() => reply.resolve({ err, out, at, valid: access.current() }));
+        },
+        );
+      } catch (error) {
+        signal?.removeEventListener("abort",interrupt);
+        throw error;
+      }
       // 取消可能先走 error 回调。未取得 PID 的启动失败只能报错，绝不能当成可重试的退出。
       child.once("exit", (code, reason) => {
-        access.current();
-        exited.resolve({ code, reason });
+        access.later(() => { access.current(); exited.resolve({ code, reason }); });
       });
       child.once("close", () => {
-        access.current();
-        closed.resolve();
+        signal?.removeEventListener("abort",interrupt);
+        access.later(() => { access.current(); closed.resolve(); });
       });
       return { start, timeout, reply: reply.promise, closed: closed.promise,
         exited: child.pid ? exited.promise : null };
@@ -86,6 +108,7 @@ async function native(file, signal, access) {
     const [{ err, out, at, valid }, exit] = await Promise.all([
       attempt.reply, attempt.exited, attempt.closed,
     ]);
+    if (access.turn) await access.turn();
     if (!valid || !access.current()) return lost;
     if (at >= deadline) return { error: "识别超时" };
     if (bounded && err?.killed && err.signal === "SIGKILL" &&
@@ -148,7 +171,7 @@ function documentText(file, ext, signal, expected, access) {
         stop();
       };
       function arm(delay) {
-        const pending = setTimeout(() => {
+        const pending = setTimeout(() => access.later(() => {
           // 已撤销或替换的回调不能再停止任务，核权期间也可能同步取消。
           if (timer !== pending) return;
           if (answer) return stop();
@@ -159,13 +182,15 @@ function documentText(file, ext, signal, expected, access) {
           if (current && left > 0) return arm(left);
           answer = current ? timeout : lost;
           stop();
-        }, Math.max(1, Math.ceil(delay)));
+        }), Math.max(1, Math.ceil(delay)));
         timer = pending;
       }
       arm(deadline - performance.now());
       worker.on("message", result => {
         if (answer) return;
         const at = performance.now();
+        access.later(() => {
+        if (answer) return;
         if (!access.current()) {
           answer = lost;
           stop();
@@ -176,21 +201,26 @@ function documentText(file, ext, signal, expected, access) {
           disarm();
           answer = result || failed;
         }
+        });
       });
       const fail = () => {
         broken = true;
-        if (!access.current()) answer = lost;
-        answer ??= failed;
+        access.later(() => {
+          if (!access.current()) answer = lost;
+          answer ??= failed;
+        });
       };
       worker.on("error", fail);
       worker.on("messageerror", () => { fail(); stop(); });
       worker.once("exit", code => {
         disarm();
         signal?.removeEventListener("abort", abort);
+        access.later(() => {
         if (!access.current()) answer = lost;
         if (!answer || ((code !== 0 || broken) && !answer.sourceUnknown && !answer.sourceFailed))
           answer = failed;
         resolve(answer);
+        });
       });
       signal?.addEventListener("abort", abort, { once: true });
       if (signal?.aborted) abort();
@@ -198,23 +228,25 @@ function documentText(file, ext, signal, expected, access) {
   });
 }
 
-async function readText(f, resolveFile, signal, permit) {
+async function readText(f, resolveFile, signal, permit, turn) {
   const ext = extname(f.name).slice(1).toLowerCase();
   if (f.size > 64000000 || (["txt", "md", "markdown"].includes(ext) && f.size > 6000000))
     return { error: f.size > 64000000 ? "文件超过 64 MB，请拆分" : "文本超过 6 MB，请拆分" };
   if (!/^(pdf|jpe?g|png|docx?|xlsx?|txt|md|markdown)$/.test(ext))
     return { error: "暂不支持该格式" };
 
-  const access = reader(permit, signal);
+  const access = reader(permit, signal, turn);
   let closing = false;
   try {
     // 只解析一次路径，解析器可能负责创建副本。路径本身不携带下次使用资格。
     const file = await access.begin(() => resolveFile(f));
+    if (turn) await turn();
     access.bind(file);
     const handle = await access.begin(() =>
       fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0)));
     let header, expected, short = false;
     try {
+      if (turn) await turn();
       const stat = await access.begin(() => handle.stat({ bigint: true }));
       access.verify(stat);
       const { dev, ino, size, mtimeNs, ctimeNs } = stat;
@@ -230,6 +262,7 @@ async function readText(f, resolveFile, signal, permit) {
       header = Buffer.alloc(Number(size < 8n ? size : 8n));
       for (let offset = 0; offset < header.length;) {
         const length = header.length - offset;
+        if (turn) await turn();
         const { bytesRead } = await access.begin(() => handle.read(header, offset, length, offset));
         if (!Number.isInteger(bytesRead) || bytesRead <= 0 || bytesRead > length) {
           short = true;
@@ -243,6 +276,7 @@ async function readText(f, resolveFile, signal, permit) {
       await handle.close();
       closing = false;
     }
+    if (turn) await turn();
     access.check();
     if (short) return { sourceFailed: true, error: "附件读取失败" };
     const old = header.toString("hex") === "d0cf11e0a1b11ae1";
@@ -253,6 +287,7 @@ async function readText(f, resolveFile, signal, permit) {
     const result = await (/^(pdf|jpe?g|png)$/.test(ext)
       ? native(file, signal, access)
       : documentText(file, ext, signal, expected, access));
+    if (turn) await turn();
     access.check();
     if (ext === "docx" || ext === "xlsx") {
       // 旧 bundle 忽略 Office 的 expected，不能把旧成功答复当作已核对象。失效件不可参与选代。

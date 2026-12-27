@@ -2,6 +2,7 @@
 const {fs,path,json,hash,need,same,id,hex,parse,entity,check,stat,absent,directory,file,inspect}=require("./private.cjs");
 const barriers=["clear","question","cancel","oldRoots","conflict","quarantine","handoff"];
 const plans=Object.freeze({
+ found:["head.blocked","copy.sealed","copy.candidate","head.prepared","head.adopted","copy.sealed"],
  "first-stop":[],enroll:["head.blocked","copy.sealed"],
  clear:["head.blocked","copy.sealed"],pause:["head.blocked","copy.sealed"],
  cleared:["head.blocked","copy.sealed"],
@@ -119,6 +120,11 @@ function target(prev,intent){
       same(now.retired,[...old.retired,[old.rootHash,old.instance]])&&
       !now.retired.some(([root,inst])=>root===now.rootHash||inst===now.instance));
   }
+  else if(mode==="restricted-binding"){
+    // 仅替换已激活的同一实体的资料版本，不把等值重选扩展为写操作。
+    need(prev.activeId===activeId&&operation===null&&old.rev<now.rev&&old.manifest!==now.manifest&&
+      old.row!==now.row&&same({...old,rev:now.rev,row:now.row,manifest:now.manifest},now));
+  }
   else if(mode==="ordinary-binding"){
     need(prev.activeId===activeId&&id(operation)&&old.rev<now.rev&&old.row!==now.row&&
       old.rootHash===now.rootHash&&old.entity===now.entity&&old.fixed===now.fixed&&old.instance===now.instance&&same(old.upgrade,now.upgrade)&&same(old.retired,now.retired));
@@ -157,12 +163,67 @@ function clearSite(f){
     barriers.every(n=>f.blocks[n]===null));
 }
 const folder=f=>path.join(f.dir,"index-"+f.partition);
-function marker(f){
+// 只核对本程序的初始输出。形状只可否决，不能替代原创建者的登记和控制链。
+function emptyLibrary(root,library,object){
+  const P=require("./private.cjs"),folder=path.join(root,"files"),manifest=path.join(root,"library.json");
+  const db={version:2,mapping:{},id:library,rev:0,seq:0,projects:[],folders:[],items:[],prefill:true,undo:null};
+  function sample(){
+    need(uuid(library)&&directory(root)===object&&same(fs.readdirSync(root).sort(),["files","library.json"]));
+    const files=directory(folder),m=file(manifest);
+    need(!fs.readdirSync(folder).length&&m.data===json({db,checksum:hash(json(db))}));
+    return hash(json([P.stamp(stat(root)),files,P.stamp(stat(folder)),m.stamp,hash(m.data)]));
+  }
+  const value=sample();
+  need(sample()===value);
+  return value;
+}
+function foundingSite(f,w,reg){
+  const g=w.genesis,b=w.binding,i=reg.commits.findIndex(x=>x.stamp===g.stamp),first=reg.commits[i];
+  const row=rowOf(first,f.library);
+  need(i>=0&&first.request===g.request&&uuid(g.request)&&first.activeId===f.library&&!first.operation&&
+    !reg.commits.slice(0,i).some(x=>x.rows.some(y=>y.library===f.library||y.rootHash===b.root||y.entity===b.entity))&&
+    row.row===g.row&&row.rev===0&&!row.instance&&!row.upgrade&&!row.retired.length&&
+    b.registry===g.stamp&&b.before===summary(row)&&!f.instance&&same({...b,registry:f.registry},bind(f))&&
+    g.disk===emptyLibrary(f.root,f.library,f.entity)&&same(f.partitions,[f.partition]));
+  continuity(f,reg,g.stamp);
+  const {writer,operation,request,...now}=first;
+  return hash(json({key:reg.last.key,version:2*(i+1),now,pending:null}));
+}
+function firstStock(f,s,hasMarker){
+  const w=s.w,a=s.control,t=readyStock(s),folderId=directory(folder(f));
+  const key=[f.installation,f.library,hash(f.root),f.entity,f.dirId,folderId,f.partition,f.lineage,f.cache,1];
+  need(!a.revoked&&!a.generation&&!a.active.length&&!a.fence&&!a.inventory&&!a.completion&&
+    a.genesis===hash(json([w.key,w.genesis,w.binding,f.dirId,folderId]))&&
+    a.version===(hasMarker?2:1)&&a.stock.event===(hasMarker?"found-marker":"birth")&&
+    same(t,{v:1,key,version:hasMarker?1:0,phase:"open",items:hasMarker?[t.items[0]]:[],removed:[],pending:null}));
+  if(hasMarker){
+    const m=t.items[0];
+    need(m.kind==="marker"&&m.founding===true&&m.intent===w.operation.id&&m.writer===w.operation.writer&&
+      m.parent===f.dirId&&m.name===""&&m.stamp===w.marker&&m.entity===w.marker.split(":").slice(0,3).join(":")&&
+      marker(f,true)===w.marker);
+  }
+  inspect(f.dir,f.partitions,[]);
+  const names=fs.readdirSync(f.dir);
+  need(!names.some(n=>n.startsWith(".resume-new-")||["index-","paused-",".paused-","content-v1-"].some(p=>
+    n.startsWith(p+f.partition)&&n!=="index-"+f.partition&&!(hasMarker&&n==="paused-"+f.partition))));
+  need(directory(folder(f))===folderId);
+}
+function founding(f,s,digest){
+  const w=s.w,a=s.control;
+  clearSite(f);
+  need(f.side==="main"&&f.writer&&f.purpose==="found"&&!s.otherGeneration&&w.stage==="birth"&&
+    w.genesis&&w.version===0&&!w.pending&&w.seq===0&&w.history==="untracked"&&!w.head&&!w.copy&&!w.operation&&
+    Object.values(s.rows).every(m=>!m.size)&&!pair(f,w,digest)&&absent(path.join(f.dir,"paused-"+f.partition)));
+  need(a.stock.g===foundingSite(f,w,s.reg)&&a.stock.w===hash(s.raw));
+  firstStock(f,s,false);
+  return hash(json([s.raw,s.other,s.reg.raw,s.stock,f.session]));
+}
+function marker(f,found=false){
   const dir=folder(f);
   directory(dir);
   for(const n of ["clear.pending","guard.pending","cancel.pending"])need(absent(path.join(dir,n)));
   const p=file(path.join(f.dir,"paused-"+f.partition));
-  need(p.data==="paused");
+  need(p.data===(found?"found-v1":"paused"));
   return p.stamp;
 }
 function question(f,q){
@@ -193,7 +254,8 @@ function pair(f,w,digest){
   need(b.v===1&&b.key===k&&b.id===json([k,n])&&b.previous===json([k,n-1])&&b.seq===n&&
     same(b.scope,site(f))&&id(b.request));
   if(b.op==="local")need(stage==="adopted"&&link===json([b.oldMarker,json([k,b.grant])]));
-  else need(stage==="blocked"&&link===null&&["clear","cleared","pause"].includes(b.op));
+  else need(stage==="blocked"&&link===null&&(["clear","cleared","pause"].includes(b.op)||
+    b.op==="found"&&n===1&&b.request===w.decision&&b.marker===w.marker&&b.genesis===w.proof));
   return b;
 }
 // 票据和临时件必须带同一个实例号。标记独立核验，不得进入删除清单。
@@ -231,10 +293,16 @@ function latest(f,s,digest){
   if(!b){need(!w.head&&w.stage==="birth");return "untracked"}
   if(b.op==="local"){
     // 临时件、换代或删除的未决意图必须先封住发布。不能凭 H/R 仍配对绕过库存。
-    readyStock(s);
-    need(w.stage==="finish"&&["rebuild","ordinary-binding"].includes(w.operation.kind)&&
-      b.oldMarker===marker(f)&&b.basis===f.before&&b.access===f.access&&b.cache===f.cache&&
-      b.grant===w.grant&&s.rows.actions.get(w.decision)?.grant===w.grant);
+    const stock=readyStock(s),action=s.rows.actions.get(w.decision),found=action?.kind==="found";
+    need(w.stage==="finish"&&["rebuild","ordinary-binding","found"].includes(w.operation.kind)&&
+      b.oldMarker===marker(f,found)&&b.oldMarker===w.marker&&b.basis===f.before&&b.access===f.access&&b.cache===f.cache&&
+      b.grant===w.grant&&action?.grant===w.grant&&b.request===w.decision&&b.origin===action.before&&b.notice===action.notice);
+    if(found){
+      const item=stock.items.find(x=>x.kind==="marker");
+      need(w.grant===2&&hex(w.proof)&&w.proof===action.proof&&w.genesis&&action.creation===w.genesis.request&&
+        b.genesis===w.proof&&item?.founding===true&&item.stamp===w.marker&&item.intent===action.operation&&
+        item.parent===f.dirId&&action.notice==="338/e5175"&&["settingsRebuild","searchRebuild"].includes(action.entry));
+    }else need(w.operation.kind!=="found"&&b.genesis===undefined);
     return "managed";
   }
   need(b.op==="cleared"&&b.marker===marker(f)&&w.marker===b.marker&&b.request===w.request&&
@@ -307,4 +375,4 @@ function review(f,s,digest){
   const bytes=json({v:1,key:w.key,seq,id:json([w.key,seq]),previous:json([w.key,seq-1]),op:"cleared",marker:r.marker,scope:site(f),request});
   return {previous,survey,seq,request,bytes,marker:r.marker,sealed,registry};
 }
-module.exports=Object.freeze({projection,readyStock,uuid,domain,part,describe,registration,registryStamp,target,rowOf,summary,continuity,here,bind,bound,fields,site,barriers,plans,folder,marker,question,evidenceFiles,pair,latest,clearSite,original,completion,review});
+module.exports=Object.freeze({emptyLibrary,foundingSite,firstStock,founding,projection,readyStock,uuid,domain,part,describe,registration,registryStamp,target,rowOf,summary,continuity,here,bind,bound,fields,site,barriers,plans,folder,marker,question,evidenceFiles,pair,latest,clearSite,original,completion,review});

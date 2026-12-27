@@ -25,16 +25,20 @@ function release(index,owner,live,ref) {
 }
 async function excerptTask(index,owner,live,name,bytes,fn) {
   // 原调用方可能仍在同步使用持有，离栈后才另取目录顺序。
-  await Promise.resolve();
+  await guard.orderTurn();
   if (index.live!==live || index.blocked(owner)) throw Error("摘录已撤销");
   const ref=manage(index,owner,"temporary",{live,args:["excerpt",require("node:path").extname(name).slice(1),Buffer.from(bytes)]});
   const {path,verify}=temporaryPath(live.dir,ref);
-  try { const value=await fn(path,verify); verify(); return value; }
-  finally { release(index,owner,live,ref); }
+  try { const value=await fn(path,verify,live.excerpts.signal); verify(); return value; }
+  finally {
+    await guard.orderTurn(live.until,true);
+    release(index,owner,live,ref);
+  }
 }
-function parsePort(index,owner,live,message) {
+async function parsePort(index,owner,live,message) {
   const {port,retireParse,extension,bytes,generation}=message;
   try {
+    await guard.orderTurn(live.until,!!retireParse);
     if (!(port instanceof require("node:worker_threads").MessagePort) || index.live!==live) throw Error();
     if (retireParse) {
       const ref=live.parsing.get(retireParse);
@@ -51,8 +55,11 @@ function parsePort(index,owner,live,message) {
       const {initial}=temporaryPath(live.dir,ref);
       port.postMessage({ref,initial});
     }
-  } catch { port?.postMessage(null); isolate(); }
-  finally { port?.close(); }
+  } catch (error) {
+    try { port?.postMessage(null); } catch {}
+    if (retireParse) live.returned?.reject(error);
+    isolate();
+  } finally { port?.close(); }
 }
 // 仅在保护件退役无法回核时隔离原分区。不能把进程内的复核需求当成新的取消令牌或清理授权。
 const uncertain = new Map();
@@ -397,7 +404,7 @@ class ContentIndex {
       );
     if (warning)
       return (
-        "保护件退役或目录刷盘异常，已复核当前无保护件。请在重启后核对停建状态，若保护件重现请重新确认或取消。" +
+        "保护件退役或目录刷盘异常，已复核当前无保护件。请在重启后核对停建状态，若保护件重现请先取消待确认清理。" +
         warning
       );
   }
@@ -431,7 +438,7 @@ class ContentIndex {
     const s = check(stop);
     if (s.size > 8) throw Error("停建标记异常 " + stop);
     const value = fs.readFileSync(stop, "utf8");
-    if (!["paused", "clearing"].includes(value))
+    if (!["paused", "clearing", "found-v1"].includes(value))
       throw Error("停建标记异常 " + stop);
     return pending || value === "clearing"
       ? "clearing"
@@ -653,14 +660,22 @@ class ContentIndex {
         this.awaitingRetry.has(stop) || (dispute && Atomics.load(dispute, 0)) || this.blocked(lib)) return false;
     return true;
   }
+  foundingRoute(lib) {
+    const {stop}=this.paths(lib);
+    if (this.lib===lib && !this.worker && !this.live && !this.temporaryJobs.size && !this.stopping &&
+        !this.starting && !this.closing && !this.closeFailure && !this.resetting && this.liveCache(stop) &&
+        !this.unavailable.has(stop) && !this.failures.has(stop) && !this.awaitingRetry.has(stop) &&
+        !this.stopState(lib) && this.publicationSession?.(lib) && guard.local.untracked(this.localScope(lib)))
+      return "found";
+  }
   rebuildRoute(lib) {
     const state = this.stopState(lib), { stop } = this.paths(lib);
     if (this.lib !== lib || this.stopping || this.failures.has(stop) ||
         this.starting || this.closing || this.resetting || !this.liveCache(stop) ||
-        !this.publicationSession?.(lib) || (state && state !== "paused")) return;
+        !this.publicationSession?.(lib) || (state && state !== "paused" && state !== "found-v1")) return;
     const route = guard.local.route(this.localScope(lib));
     if (route === "ordinary") return !state ? route : undefined;
-    if (state !== "paused" || this.awaitingRetry.has(stop) || this.unavailable.has(stop) ||
+    if (!(state === "paused" || state === "found-v1" && route === "managed") || this.awaitingRetry.has(stop) || this.unavailable.has(stop) ||
         (route === "cleared" && (this.worker || this.live || this.temporaryJobs.size))) return;
     return route;
   }
@@ -764,6 +779,8 @@ class ContentIndex {
     if (typeof until!=="bigint" || now>=until || until>now+15000000000n) return false;
     if (!lib || !this.publishing || !this.publicationSession?.(lib) ||
         this.resetting || (this.live && !this.worker && !this.closing)) return;
+    // 普通清单也取得代号和维护回执，未核收前不能把相同版本当成已完成。
+    if (!action || action === "refresh") settle = true;
     if (action && action !== "refresh")
       return this.#syncRound(lib, action, settle, continuing, recovery, reset,undefined,until);
 
@@ -888,7 +905,7 @@ class ContentIndex {
       if (!plan) {
         const state = this.stopState(lib);
         if (action === "retry" ? this.blocked(lib) :
-            (state && !(state === "paused" && this.localMode(lib) === "managed"))) return;
+            (state && !(["paused","found-v1"].includes(state) && this.localMode(lib) === "managed"))) return;
       }
       if (reset && !reset.valid(0)) return false;
       if (!this.publishing || !this.publicationSession?.(lib) ||
@@ -896,9 +913,10 @@ class ContentIndex {
       // 退出请求、关库结果与真实 exit 分开，不能占用登记门或复用缓存身份槽。
       const epoch = new Int32Array(new SharedArrayBuffer(12 + 32)),
         retire = new Int32Array(new SharedArrayBuffer(8)),
+        cancelParse = new Int32Array(new SharedArrayBuffer(4)),
         done = Promise.withResolvers();
       const {randomUUID}=require("node:crypto");
-      const live = { stop, dir, cache, epoch, retire, done, owner:lib, parsing:new Map(),
+      const live = { stop, dir, cache, epoch, retire, done, owner:lib, parsing:new Map(), cancelParse, excerpts:new AbortController(),
         lease:randomUUID(),actor:randomUUID() };
       manage(this,lib,"start",{live});
       // 构造期间若发生撤代或关闭，仍由这一次关闭负责等待实际创建的线程。
@@ -914,7 +932,7 @@ class ContentIndex {
             throw Error("构造期间已撤代");
           // 只能由受核入口创建并立即订阅退出，不能把握手当作授权。
           worker = live.worker = guard.spawnIndex({
-            root: lib.root, cache, partition: id, registered: true, epoch, retire, instance:lib.instance,
+            root: lib.root, cache, partition: id, registered: true, epoch, retire, cancelParse, instance:lib.instance,
             lease:live.lease, actor:live.actor, cacheId:live.cacheId,
           });
           if (!worker) { unstarted=true; return; }
@@ -952,6 +970,12 @@ class ContentIndex {
       }
       worker.on("message", (reply) => {
         if (reply?.inventory===true) return parsePort(this,lib,live,reply);
+        if (reply?.unavailable === true && worker === this.worker && this.live === live &&
+            reply.generation === Atomics.load(live.epoch,0)) {
+          this.unavailable.add(stop);
+          this.suspend();
+          return;
+        }
         if (worker !== this.worker || this.live !== live || !this.publishing ||
             !this.liveCache(stop)) return;
         if (!this.pending.has(reply?.id)) return;
@@ -985,7 +1009,7 @@ class ContentIndex {
       // 每张新票独占一格。线程在任何可能写之前推进，旧查询在投递之后也会立即失效。
       ticket.choices = new Int32Array(new SharedArrayBuffer(4));
       // 维护回复不等于可以提取。显式命令须经主侧最终核验才放行，不能只等一个时间窗。
-      if ((action === "retry" || reset) && settle)
+      if (settle)
         ticket.start = new Int32Array(new SharedArrayBuffer(4));
     }
     if (plan && (!plan.valid() || (ticket && !guard.indexCurrent(this.profile, lib.root, ticket))))
@@ -1018,17 +1042,6 @@ class ContentIndex {
     };
     if (!this.publishing || !ticket || !this.canPublish() ||
         (plan ? !plan.valid(!settle) : this.publication !== ticket)) return;
-    if (!settle) {
-      const live = this.live;
-      const delivery = live.delivery;
-      if (plan) plan.sent = true;
-      this.deliver(message, message);
-      if (live.delivery === delivery) live.delivery = Symbol();
-      if (!continuing) return;
-      if (plan && !plan.valid()) return false;
-      continuing.scope = this.queryScope();
-      return this.settle({ q: "" }, continuing, plan);
-    }
     // 生成清单期间也可能撤代，不能用旧命令接管后继的等待或投递。
     if (recovery && !recovery.valid(1)) return;
     if (reset && !reset.valid(1)) return false;
@@ -1043,7 +1056,8 @@ class ContentIndex {
   settle(message, round, plan) {
     // 回执只覆盖本轮清单维护，不等待后台提取完成。
     this.request(message, plan)
-      .then((reply) => {
+      .then(async (reply) => {
+        await guard.orderTurn(round.until);
         if (this.starting !== round) return;
         if (process.hrtime.bigint()>=round.until) return this.failStart(round);
         // 仅本轮明确在登记检查处被挡，且主侧也确认登记过期，才保留连接等待新命令。
@@ -1068,6 +1082,8 @@ class ContentIndex {
         if (message.reset && (!round.sent || Object.keys(reply).length !== 1 ||
             Atomics.load(this.epoch, 2) !== 1)) return this.failStart(round);
         if (process.hrtime.bigint()>=round.until) return this.failStart(round);
+        if (message.files && !message.retry && !message.reset && !round.explicit && !this.allowPublication(round))
+          return this.failStart(round);
         if (!message.reset) this.maintained = true;
         this.finishStart(round, true);
       })
@@ -1125,13 +1141,19 @@ class ContentIndex {
     this.syncedDb = null;
     this.maintained = false;
     this.generation++;
-    if (this.epoch) Atomics.add(this.epoch, 0, 1);
+    if (this.epoch) {
+      const generation = Atomics.add(this.epoch, 0, 1)+1;
+      if (this.live?.epoch === this.epoch) {
+        Atomics.store(this.live.cancelParse,0,generation);
+        Atomics.notify(this.live.cancelParse,0);
+      }
+    }
     for (const resolve of this.pending.values()) resolve(offline);
     this.pending.clear();
   }
   blocked(lib, explicit = false, reset) {
     if (
-      !lib || !this.publishing || !this.publicationSession?.(lib) ||
+      this.closing || this.closeFailure || !lib || !this.publishing || !this.publicationSession?.(lib) ||
       !this.liveCache(this.paths(lib).stop) ||
       this.stopping ||
       (this.epoch?.length > 1 && Atomics.load(this.epoch, 1) < 0)
@@ -1304,14 +1326,15 @@ class ContentIndex {
       return false;
     }
   }
-  async query(q) {
+  async query(q, deadline) {
     if (this.starting) {
       const round = this.starting;
       if (!(await round.promise) || !this.ready(round))
         return this.queryStatus(round.scope);
     }
     const scope = this.queryScope();
-    const result = await this.request({ q: String(q).trim().slice(0, 256) });
+    const result = await this.request({ q: String(q).trim().slice(0, 256) },undefined,undefined,deadline);
+    await guard.orderTurn(deadline);
     const status = this.queryStatus(scope, result);
     if (status.failed) return status;
     receipts.set(status, receipts.get(result));
@@ -1485,7 +1508,7 @@ class ContentIndex {
         this.failures.get(stop) ||
         (lifecycle.isIsolated(publisher) ? notice : !linked ? "索引停发接口未接入" : null) ||
         (awaiting
-          ? "清理待确认，已禁读停建。请在设置重新确认或取消待确认清理。"
+          ? "清理待确认，已禁读停建。请先在设置取消待确认清理，再重新发起清理并确认。"
           : null) ||
         (this.unavailable.has(stop)
           ? "索引或空间回收失败，请核对空间后重建或清理 " + cache
@@ -1510,7 +1533,7 @@ class ContentIndex {
     }
     return offline;
   }
-  request(message, plan, signal) {
+  request(message, plan, signal, deadline) {
     // 编号分配期间也可能撤代。此后不能从 starting 重新取得别轮的投递资格。
     const retry = message.retry && this.starting,
       rebuild = message.reset && this.starting;
@@ -1526,7 +1549,7 @@ class ContentIndex {
     )
       return Promise.resolve(offline);
     const connection = this.live, round = this.starting;
-    const until=round?.until??(process.hrtime.bigint()+15000000000n);
+    const until=round?.until??deadline??(process.hrtime.bigint()+15000000000n);
     const id = ++this.seq,
       nonce = require("node:crypto").randomUUID();
     // 取号期间可能已经换轮，旧请求不能往新连接的 pending 登记。
@@ -1555,7 +1578,7 @@ class ContentIndex {
                 this.pending.delete(id);
                 finish(offline);
               }
-            })
+            },15000,until)
           : null;
       // 等首答时还没有轮询计时器。只退订本次摘录，迟答不能签凭，也不能中断别的查询。
       const abort = () => {
@@ -1663,57 +1686,74 @@ class ContentIndex {
       }
     });
   }
-  async #retireWorker(live) {
-    if (!live?.worker || live.exited) return;
-    try {
-      await this.drain(live.epoch);
-    } catch {
-      // 槽失败后仍须等本人退出。只请求协作收尾，不能按超时结束线程。
-      isolate();
-    }
-    if (live.exited) return;
-    live.requested = true;
-    Atomics.store(live.retire, 0, 1);
-    Atomics.notify(live.retire, 0);
-    const cancel = this.deadline(isolate);
-    try {
-      await live.done.promise;
-    } finally {
-      cancel();
-    }
-  }
   close() {
-    this.invalidate();
     if (this.closing) return this.closing;
-    const live = this.live;
-    this.publication = null;
-    this.epoch = null;
-    this.worker = null;
-    this.rev = null;
-    if (live) this.liveCache(live.stop, live);
-    // 在异步排空可能触发隔离之前固定交接承诺。只有本人 exit 和摘录收尾允许脱离。
-    const pending = Promise.resolve().then(async () => {
-      // 取消时仍允许原端口退票。未收到退件前不能先要求线程退出，也不能推断它已退。
-      const jobs=await Promise.allSettled(this.temporaryJobs);
-      if (live?.parsing.size) {
-        live.returned=Promise.withResolvers();
-        const cancel=this.deadline(()=>live.returned.reject(Error("临时票尚未归还")));
-        try { await Promise.race([live.returned.promise,live.done.promise]); }
-        finally { cancel(); }
-        if (live.parsing.size) throw Error("临时票未销账");
-      }
-      await this.#retireWorker(live);
-      // 收尽只证明等待结束。不能将拒绝的收尾当作一次正常交接。
-      if (this === publisher && jobs.some((job) => job.status === "rejected")) isolate();
+    if (this.closeFailure) return this.closeFailure;
+    const live=this.live, until=process.hrtime.bigint()+15000000000n;
+    const closed=Promise.withResolvers(), pending=closed.promise;
+    this.closing=pending;
+    // 任何阶段失败都只能隔离并保留本人现场，不能从“等完了”反推真实退场。
+    const fail = error => {
+      if (this.closing!==pending) return;
+      this.closeFailure=pending;
+      this.closing=null;
+      closed.reject(error);
+      if (this===publisher) isolate();
+    };
+    pending.catch(()=>{});
+    let cancel;
+    const checkTime=()=>{
+      if (this.closing!==pending || process.hrtime.bigint()>=until) throw Error("索引退场超时，已保留现场");
+    };
+    const end = async () => {
       if (live) {
-        this.liveCache(live.stop, live);
-        manage(this,live.owner,"retire",{live});
-        if (this.live === live) this.live = null;
+        live.until=until;
+        live.excerpts.abort();
+        // 已封主侧入口。先唤醒异步解析，再在原同步持有退毕后撤代，避免打断离锁核验。
+        Atomics.store(live.cancelParse,0,Atomics.load(live.epoch,0)+1);
+        Atomics.notify(live.cancelParse,0);
+        await guard.orderTurn(until,true);
+        checkTime();
       }
-      if (this.closing === pending) this.closing = null;
-    });
-    this.closing = pending;
-    pending.catch(isolate);
+      this.invalidate();
+      this.publication=null;
+      this.epoch=null;
+      this.worker=null;
+      this.rev=null;
+      if (live) this.liveCache(live.stop,live);
+      const jobs=await Promise.race([Promise.allSettled(this.temporaryJobs),pending]);
+      checkTime();
+      if (jobs.some(job=>job.status==="rejected") || this.temporaryJobs.size)
+        throw Error("摘录收尾未确认");
+      if (live) {
+        if (live.parsing.size) {
+          live.returned=Promise.withResolvers();
+          await Promise.race([live.returned.promise,live.done.promise,pending]);
+          checkTime();
+          if (live.parsing.size) throw Error("临时票未销账");
+        }
+        await this.drain(live.epoch,15000,until);
+        checkTime();
+        if (live.exited || Atomics.load(live.retire,1)!==0) throw Error("索引写者异常退出");
+        live.requested=true;
+        Atomics.store(live.retire,0,1);
+        Atomics.notify(live.retire,0);
+        await Promise.race([live.done.promise,pending]);
+        checkTime();
+        if (!live.exited || live.exitCode!==0 || Atomics.load(live.retire,1)!==1 ||
+            Atomics.load(live.epoch,1)!==0 || this.live!==live || live.parsing.size ||
+            (live.dispute && Atomics.load(live.dispute,0))) throw Error("索引写者退场未确认");
+        this.liveCache(live.stop,live);
+        manage(this,live.owner,"retire",{live});
+        checkTime();
+        this.live=null;
+      }
+      this.closing=null;
+      closed.resolve();
+    };
+    cancel=this.deadline(()=>fail(Error("索引退场超时，已保留现场")),15000,until);
+    pending.then(cancel,cancel);
+    end().catch(fail);
     return pending;
   }
 }

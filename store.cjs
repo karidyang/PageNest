@@ -256,7 +256,7 @@ function initialState(db,reg,profile,x,prior,f,prev,target){
     for(const n of ["guard.pending","clear.pending","cancel.pending"])need(absent(path.join(index,n)));
     const oldMarker=path.join(profile,"paused-"+w.binding.partition);
     const m=absent(oldMarker)?null:file(oldMarker);
-    need(!m||m.data==="paused");
+    need(!m||m.data==="paused"||m.data==="found-v1"&&w.marker===m.stamp&&R.readyStock(s).items.some(x=>x.founding&&x.stamp===m.stamp));
     const prevRow={...w.binding,library,root:x.previousRoot,dir:profile,installation:parse(wk)[0]};
     R.pair(prevRow,w,v=>hash(json(v)));
     const stock=R.readyStock(s);
@@ -312,6 +312,23 @@ function registryChange(db,reg,profile,x,prior,verify,record,f){
       o.writer===intent.writer&&o.before===R.summary(R.rowOf(prev.now,intent.activeId))&&
       o.after===R.summary(R.rowOf(target,intent.activeId)));
   }
+  let advanceRestricted;
+  if(intent.kind==="restricted-binding"){
+    const old=R.rowOf(prev.now,intent.activeId),row=R.rowOf(target,intent.activeId);
+    const [wk,ck]=keysFor(reg,intent.activeId,old),w=load(db,wk),ctrl=load(db,ck);
+    // 正向决定永远不能走无沿革的改登。仅保持原有禁读，禁止据改版新造停建或授权。
+    need(!w.pending && !ctrl.active.length && !ctrl.revoked && w.binding.before===R.summary(old) &&
+      w.binding.entity===row.entity && (w.stage==="birth"&&w.history==="untracked"&&!w.head&&!w.copy ||
+        w.stage==="settled" || w.stage==="finish"&&w.operation?.kind==="cleared"));
+    // 独立锚的写前末检必须在 SQLite 建立回滚日志之前，两个前值随后同事务推进。
+    if(prior)advanceRestricted=()=>{
+      const next={...w,version:w.version+1,binding:{...w.binding,before:R.summary(row),registry:x.stamp}};
+      const body=json(next),before=json(w);
+      need(db.prepare(CAS).run(body,wk,before).changes===1);
+      archive(db,wk,body,"restricted-binding",before);
+      need(same(load(db,wk),next));
+    };
+  }
   const version=prev.version+1,key=prev.key,label=prior?"registry-commit":"registry-prepare";
   need(Number.isSafeInteger(version));
   let next;
@@ -325,6 +342,7 @@ function registryChange(db,reg,profile,x,prior,verify,record,f){
     next={key,version,now:prev.now,pending:intent};
   }
   verify();
+  advanceRestricted?.();
   const body=json(next);
   const {changes}=db.prepare(CAS).run(body,key,before.raw);
   need(changes===1);
@@ -345,7 +363,11 @@ function snapshot(db,k,c,reg,profile,worker=false,changing=false,registered){
     need(hash(json(a))===state.seals[t],"独立凭据缺失或更换");
     rows[t]=new Map(a.map(r=>[r.id,parse(r.body)]));
   }
-  return {w,control,rows,stock:stock(db,w,control),raw:json(w),other:json(control),reg:registered??registry(db,reg,profile,!changing,worker)};
+  // 同一个业务库有过其它控制代，禁止再走空库创世特例。
+  const otherGeneration=!!(w.genesis&&w.stage==="birth"&&db.prepare(
+    "SELECT 1 FROM authority WHERE k<>? AND json_array_length(k)=2 AND json_extract(k,'$[1]')=?"
+  ).get(k,parse(k)[1]));
+  return {w,control,rows,otherGeneration,stock:stock(db,w,control),raw:json(w),other:json(control),reg:registered??registry(db,reg,profile,!changing,worker)};
 }
 function storage(root,installation,profile,record,side="main"){
   need(side==="main"||side==="worker");
@@ -435,7 +457,12 @@ function storage(root,installation,profile,record,side="main"){
       seals:{activity:empty,fence:empty,inventory:empty,completion:empty}};
     open(true,db=>{
       verify();
-      R.continuity(f,registry(db,reg,profile),f.registry);
+      const g=registry(db,reg,profile);
+      R.continuity(f,g,f.registry);
+      if(w.genesis){
+        need(R.foundingSite(f,w,g)===hash(g.raw)&&!f.instance);
+        control.creation=hash(json([w.key,w.genesis,w.binding,f.dirId]));
+      }
       // 第二个库 ID 不可占用已有目录实体或规范根。
       for(const old of db.prepare("SELECT body FROM authority").all()){
         const b=parse(old.body).binding;
