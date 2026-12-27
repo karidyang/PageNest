@@ -25,15 +25,20 @@ const { readText } = require(
                 ? "a\n".repeat(n)
                 : "";
         await fs.writeFile(p, value);
+        // 文件限额需要真实大小。空文件谎报长度会在句柄核验被拒，无法触达格式验证。
+        if (name === "file") await fs.truncate(p, n);
         const f = {
           name: name === "file" ? "a.docx" : "a.txt",
-          size: name === "file" ? n : (await fs.stat(p)).size,
+          size: (await fs.stat(p)).size,
         };
+        if (name === "file") assert.equal(f.size,n);
         let accessed = false;
         const r = await readText(f, () => {
           accessed = true;
           return p;
-        });
+        }, ...require("./phase2.cjs").permission(p));
+        assert(!r.authorizationLost && !r.sourceFailed);
+        if (name==="file")assert.equal(r.error,offset>0 ? "文件超过 64 MB，请拆分" : "文件损坏、加密或结构不受支持");
         console.log(
           JSON.stringify({
             name,

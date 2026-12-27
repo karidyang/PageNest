@@ -17,13 +17,16 @@ function load(name, mocks) {
     module,
     require: (k) => {
       if (k in mocks) return mocks[k];
+      // 复用生产生命周期和分区规则，系统边界保留在本案内存中。
+      if (k === "./index-lifecycle") return require("../index-lifecycle");
+      if (k === "./records.cjs") return require("../records.cjs");
       if (["node:path", "node:crypto"].includes(k)) return require(k);
       throw Error(k);
     },
-    process: { getuid: () => 501 },
+    process: { getuid: () => 501, hrtime: process.hrtime },
     __dirname: "/app",
     Buffer,
-    AbortController,
+    AbortController, structuredClone, setTimeout, clearTimeout, Int32Array, SharedArrayBuffer, queueMicrotask,
   });
   return module.exports;
 }
@@ -42,7 +45,9 @@ async function setup(state, disk) {
     ? structuredClone(disk.target)
     : { dev: 3, ino: 9, birthtimeNs: 42 };
   // 每个分支只复制当时可见的持久对象，不共享进程里的登记锁、模块、对象和授权。
-  const snapshot = () => structuredClone({ files, serial, active, target });
+  let current = disk?.current, pending = disk?.pending;
+  const proposed = disk?.proposed || new Map();
+  const snapshot = () => structuredClone({ files, serial, active, target, current, pending, proposed, flushed });
   const hooks = {};
   let checks = 0,
     writes = 0;
@@ -93,6 +98,8 @@ async function setup(state, disk) {
       write(p, null);
     },
     readFileSync: (p) => files.get(p).s,
+    readdirSync: dir => [...files.keys()].filter(p => require("node:path").dirname(p) === dir)
+      .map(p => require("node:path").basename(p)),
     renameSync(p, q) {
       files.set(q, files.get(p));
       files.delete(p);
@@ -105,9 +112,10 @@ async function setup(state, disk) {
     closeSync() {},
   };
   const metadata = {
-    async lstat(p) {
+    async lstat(p, opts) {
+      if (files.has(p) && opts?.bigint) return stat(files.get(p));
       if (p === reg) return fs.lstatSync(p);
-      assert(roots.has(p) || p === active + "/files");
+      assert(roots.has(p) || p === active + "/files" || p === "/other/files");
       return {
         isDirectory: () => true,
         ...target,
@@ -131,19 +139,86 @@ async function setup(state, disk) {
     }
   }
   class Worker {
-    constructor() {
+    constructor({epoch,retire,cache}) {
       starts++;
+      this.exits=[];
+      this.postMessage=({id,files:list,generation,ticket})=>{
+        assert(list && ticket && generation===epoch[0]);
+        const g=mocks["./guard"];
+        Buffer.from(hash([g.owned(require("node:path").dirname(cache)),g.owned(cache)]),"hex")
+          .copy(Buffer.from(epoch.buffer,12));
+        Atomics.store(epoch,2,1);
+        Atomics.add(ticket.choices,0,1);
+        queueMicrotask(()=>this.message({id,result:{generation}}));
+      };
+      Atomics.waitAsync(retire,0,0).value.then(()=>{
+        assert.equal(Atomics.load(retire,0),1);
+        Atomics.store(retire,1,1);
+        Atomics.notify(retire,1);
+        for(const exit of this.exits)exit(0);
+      });
     }
-    on() {}
-    postMessage() {}
-    terminate() {
-      return Promise.resolve();
-    }
+    once(name,fn) { assert.equal(name,"exit");this.exits.push(fn); }
+    on(name,fn) { this[name]=fn; }
   }
+  // 登记桩只管互斥和本轮原子替换。不能授予迁址许可或沿用原分区。
+  let held;
+  const stamp = () => files.has(reg) ? String(files.get(reg).ino) : null;
+  const registration = {
+    bindingScope(path) { assert.equal(path, reg); return { path }; },
+    async beforeBinding(path) { assert.equal(path, reg); assert(!held); return () => assert(!held); },
+    publicationOrder(p) {
+      assert.equal(p, profile);
+      assert(!held);
+      const leave = () => { assert.equal(held, leave); held = null; };
+      return held = leave;
+    },
+    registrationStamp(p) { assert.equal(p, profile); return stamp(); },
+    registrationTransition(p, leave, before, record, kind, approval) {
+      this.requireOrder(p);
+      assert(p === profile && held === leave);
+      const old = stamp(), digest = hash(record);
+      const previous = old && JSON.parse(files.get(reg).s);
+      assert.equal(before, previous && hash(previous.data));
+      assert(!current || current === old);
+      assert.equal(record.checksum, hash(record.data));
+      if (kind === "relocate") {
+        const row = record.data.roots[db.id], prior = previous.data.roots[db.id];
+        assert(approval.confirmed && row.instance !== prior.instance && row.priorRoots.at(-1)===prior.root);
+        assert.equal(row.priorInstances.at(-1),prior.instance ?? null);
+        const src = origin.paths({root:prior.root,db,instance:prior.instance}), dst = paths(row.root);
+        assert.equal(dst.id, origin.paths({root:row.root,db,instance:row.instance}).id);
+        assert.equal(prior.checksum, hash(db));
+        assert.equal(row.checksum, prior.checksum);
+        assert(!origin.live && !origin.closing && !origin.worker && files.has(src.dir));
+        assert(["paused",undefined].includes(files.get(src.stop)?.s));
+        if (!row.instance || row.instance === prior.instance || roots.has(prior.root) ||
+            prior.identity !== row.identity || [...files.keys()].some(p => p.startsWith(src.dir + "/")) ||
+            files.has(dst.stop) || files.has(dst.dir)) throw Error("旧分区未排空或迁址实例不符");
+        pending = { digest, old, partition:dst.id };
+        fs.writeFileSync(dst.stop, "paused", { flag: "wx", flush: true });
+        mocks["./guard"].flush(profile);
+      }
+      if(kind !== "relocate") pending={digest,old};
+      return next => {
+        assert(pending.digest===digest && pending.old===old);
+        assert(held === leave && stamp() === next && old !== next);
+        assert.equal(hash(JSON.parse(files.get(reg).s)), digest);
+        current = next; pending = null;
+      };
+    },
+    bindingFailed(path) { assert.equal(path, reg); },
+    requireOrder(p) {
+      assert.equal(p, profile);
+      if(pending || (current && current !== stamp())) throw Error("登记代际未确认");
+    },
+  };
   const mocks = {
     "node:fs": fs,
     "node:worker_threads": { Worker },
     "./guard": {
+      ...registration, orderTurn: require("../guard").orderTurn, orderBusy: () => false, watchOrderFailure: (fail, scope, healthy) => healthy(),
+      local: { use() { /* 只有登记记录，没有明确的主动重建授权。 */ } },
       clean() {},
       owned: (p) => files.get(p).ino,
       publishRequest(dir, tmp, kind = "clear") {
@@ -157,6 +232,18 @@ async function setup(state, disk) {
         if (dir === profile)
           for (const [key, entry] of files) flushed.set(key, entry.ino);
         hooks.flushed?.(dir);
+      },
+    },
+    "./private.cjs": {
+      directory(path) {
+        const stat = fs.lstatSync(path);
+        assert(stat.isDirectory() && stat.uid === 501 && stat.mode === 0o700);
+        return String(stat.ino);
+      },
+      file(path) {
+        const stat = fs.lstatSync(path);
+        assert(stat.isFile() && stat.uid === 501 && stat.mode === 0o600 && stat.nlink === 1);
+        return { data: fs.readFileSync(path) };
       },
     },
     "./chunks": { hash },
@@ -174,11 +261,12 @@ async function setup(state, disk) {
         if (!ok) throw Error(why);
       },
       read: async (p, n, proof) => {
-        if (proof) proof.hash = hash(db);
-        return db;
+        const value=p==="/other" ? {...db,id:"two"} : db;
+        if (proof) proof.hash = hash(value);
+        return value;
       },
       fixedBytes: async (p) =>
-        Buffer.from(p === reg ? files.get(p).s : JSON.stringify(db)),
+        Buffer.from(p === reg ? files.get(p).s : JSON.stringify(p.startsWith("/other/")?{...db,id:"two"}:db)),
       exists: async (p) => {
         if (p === "/A") fault("denied");
         return roots.has(p) || files.has(p);
@@ -216,7 +304,30 @@ async function setup(state, disk) {
     hooks.rename?.("after");
     fault("after-registry");
   };
-  io.open = async () => ({ sync: async () => {}, close: async () => {} });
+  // 登记由 wx 句柄写入。改名不产生新实体，路径换件也不能让旧句柄改认。
+  function stat(entry) {
+    const id = BigInt(entry.ino);
+    return { isFile: () => entry.s !== null, uid: 501n, gid: 20n, mode: 384n, nlink: 1n,
+      size: BigInt(Buffer.byteLength(entry.s)), dev: 3n, ino: id, birthtimeNs: id,
+      mtimeNs: id, ctimeNs: id };
+  }
+  io.open = async (p, flags, mode) => {
+    if (p === profile) return { sync: async () => {}, close: async () => {} };
+    assert(p.startsWith(reg + ".") && flags === "wx" && mode === 0o600 && !files.has(p));
+    write(p, "");
+    const entry = files.get(p);
+    let closed = false;
+    return {
+      async stat() { assert(!closed); return stat(entry); },
+      async writeFile(data) { assert(!closed); entry.s = data.toString(); },
+      async sync() { assert(!closed); if (recording) { staged++; hooks.staged?.(); } },
+      async close() { assert(!closed); closed = true; },
+    };
+  };
+  mocks["./read-session"].withFile = async (p, use) => {
+    const entry = files.get(p);
+    return use({ stat: async () => stat(entry) }, cb => cb(Buffer.from(entry.s)), step => step());
+  };
   io.unlink = async (p) => files.delete(p);
   mocks["node:util"] = {
     promisify: () => () => assert.fail("不允许执行外部程序"),
@@ -224,49 +335,201 @@ async function setup(state, disk) {
   mocks["node:child_process"] = {};
   mocks["./library"].atomic = load("library", mocks).atomic;
   const { ContentIndex } = (mocks["./content"] = load("content", mocks));
-  const { bind, registered } = load("protection", mocks);
+  let confirmation;
+  const { bind, registered } = load("protection", {...mocks, "node:crypto": {
+    ...require("node:crypto"),
+    randomUUID() {
+      if (!confirmation) { confirmation=uuid(); return confirmation; }
+      confirmation=null;
+      paths(active);
+      return proposed.get(active);
+    }
+  }});
   const index = () => new ContentIndex(profile);
-  const paths = (root) => index().paths({ root, db });
+  // 目标冲突必须放在候选实例而非同名旧分区。每次确认与实例分别取独立 UUID。
+  const uuid = require("node:crypto").randomUUID;
+  const paths = root => {
+    const row = files.has(reg) && JSON.parse(files.get(reg).s).data.roots[db.id];
+    let instance = row?.instance;
+    if (row && row.root !== root) {
+      if (!proposed.has(root)) proposed.set(root, uuid());
+      instance = proposed.get(root);
+    }
+    return origin.paths({ root, db, instance });
+  };
   const origin = index();
+  // 旧夹具只创建一件自有缓存。逐项核对创建时实体，未知项、残留、换件都不能算作清完。
+  let owned, request, gate, inventory, receipt;
+  const sessions=new Map(), rights=new Map(), leases=new Map();
+  function activate(idx,lib) {
+    assert(!idx.live && !idx.closing && lib===idx.lib);
+    const session = key => {
+      if (key!==lib || idx.lib!==key || idx.publicationSession!==session || pending || stamp()!==current) return false;
+      const {data,checksum}=JSON.parse(files.get(reg).s), row = data.roots[key.db.id];
+      return hash(data)===checksum && data.id===key.db.id && row?.root===key.root &&
+        roots.has(key.root) && row.secret===key.secret && row.checksum===hash(key.db) && row.instance===key.instance;
+    };
+    idx.publicationSession=session;
+    sessions.set(session,idx);
+  }
+  const guard=mocks["./guard"];
+  function eligible(scope) {
+    const i=sessions.get(scope.session), l=i?.lib;
+    if(!l || !scope.session(l) || scope.digest!==hash(l.db) || !i.priorIntact(l)) return;
+    const p=i.paths(l);
+    if (scope.partition!==p.id || scope.library!==l.db.id || scope.root!==l.root ||
+        scope.profile!==profile || i.stopState(l)!=="paused" || files.get(p.stop)?.ino!==flushed.get(p.stop)) return;
+    return {i,l,p};
+  }
+  guard.local.route = scope => {
+    if(eligible(scope)) return rights.has(scope.partition) ? "managed" : "cleared";
+  };
+  guard.local.use = (scope,run) => {
+    if(guard.local.route(scope)==="managed") return run("managed");
+  };
+  guard.spawnIndex=data=>{
+    const lease=leases.get(data.partition);
+    assert(lease && lease.lease===data.lease && lease.actor===data.actor && data.registered);
+    return new Worker(data);
+  };
+  guard.watchIndex=(p,w)=>{
+    assert(p===profile && [...leases.values()].some(l=>l.worker===w));
+    return new Int32Array(new SharedArrayBuffer(12));
+  };
+  guard.indexBinding=(p,lib,digest,gate)=>{
+    const partition=origin.paths(lib).id;
+    assert(p===profile && digest===hash(lib.db) && leases.get(partition)?.gate===gate);
+    return {digest,gate,partition,registry:stamp()};
+  };
+  guard.manifest=(root,digest)=>roots.has(root) && [...sessions.values()].some(i=>i.lib.root===root && hash(i.lib.db)===digest);
+  guard.indexCurrent=(p,r,t)=>p===profile && !pending && stamp()===t.registry && !t.gate[0] &&
+    leases.get(t.partition)?.gate===t.gate && guard.manifest(r,t.digest);
+  async function approve(i,lib) {
+    const scope=i.localScope(lib);
+    assert.equal(i.rebuildRoute(lib),"cleared");
+    const decision=require("./decision.cjs")(scope,()=>{
+      const {p}=eligible(scope);
+      assert(!i.live && !i.closing && !rights.has(p.id) && (!files.has(p.dir)||!fs.readdirSync(p.dir).length));
+      return {...scope,lib,currentId:lib.db.id,entity:JSON.parse(files.get(reg).s).data.roots[lib.db.id].identity,
+        lineage:p.id,rev:lib.db.rev,manifest:scope.digest,session:lib.secret,registration:stamp(),
+        cache:p.dir,access:lib.db.id,observed:files.get(p.stop).ino,localReaders:[profile],
+        stop:{value:"paused",entity:String(files.get(p.stop).ino)},
+        blocks:Object.fromEntries(["question","clear","cancel","quarantine","handoff","conflict","oldRoots"].map(k=>[k,null]))};
+    });
+    rights.set(scope.partition,decision);
+    assert(await i.sync(lib));
+    assert(i.maintained && i.canPublish() && !i.blocked(lib));
+  }
+  async function clear(i,lib){
+    const p=i.paths(lib);
+    assert(i.publicationSession(lib));
+    if (i.stopState(lib)) assert(rights.delete(p.id));
+    else assert(!rights.has(p.id));
+    owned=files.get(p.cache);
+    request=i.prepareClear(lib);
+    gate=inventory=receipt=undefined;
+    await i.stop(lib,true,request);
+    assert(i.takeClearOrigin(lib,request) && !files.has(p.cache));
+  }
+  function cleanup(idx, lib, op, x = {}) {
+    const p = idx.paths(lib);
+    assert(idx.lib === lib);
+    if(op==="start"){
+      assert(idx.publicationSession(lib) && rights.has(p.id) && !leases.has(p.id));
+      leases.set(p.id,x.live);
+      return;
+    }
+    if(op==="create"){
+      assert(leases.get(p.id)===x.live && !files.has(p.cache));
+      if(!files.has(p.dir))write(p.dir,null);
+      assert(!fs.readdirSync(p.dir).length);
+      write(p.cache,"owned");
+      return guard.owned(p.cache);
+    }
+    if(op==="retire"){
+      assert(x.live.exited && x.live===leases.get(p.id));
+      leases.delete(p.id);
+      return;
+    }
+    if(op!=="next" || !leases.has(p.id))assert(request?.created && idx.publicationSession(lib));
+    if (op === "next") return { phase: "open", stage: "block" };
+    assert.equal(x.cleaning, request);
+    assert(!idx.live && !idx.worker && !idx.closing);
+    if (op === "capture" && state==="clearing") throw Error("cut:capture");
+    if (op === "drain") {
+      const previous=files.get(p.stop);
+      if(previous)assert(previous.s==="paused" && flushed.get(p.stop)===previous.ino);
+      fs.writeFileSync(p.stop, "clearing", { flag: previous?"w":"wx", flush: true });
+      mocks["./guard"].flush(profile);
+      return gate = { origin: request.identity, fence: request.folder };
+    }
+    const pending = () => [...files.keys()].filter(k => k.startsWith(p.dir + "/"));
+    if(op==="capture" && gate && !pending().length && !owned)
+      return inventory={items:[],inventoryDigest:hash([])};
+    if (op === "capture" && gate && pending().length === 1 && files.get(p.cache) === owned)
+      return inventory = { items: [{ kind: "cache" }], inventoryDigest: hash(owned) };
+    if (op === "remove" && inventory && files.get(p.cache) === owned && hash(owned) === inventory.inventoryDigest) {
+      fs.unlinkSync(p.cache);
+      return { remaining: pending().length };
+    }
+    if (op === "complete" && inventory && !pending().length && files.get(p.stop)?.s === "clearing") {
+      fs.writeFileSync(p.stop, "paused", { flag: "w", flush: true });
+      mocks["./guard"].flush(profile);
+      return receipt = { ...gate, inventoryDigest: inventory.inventoryDigest, marker: files.get(p.stop).ino };
+    }
+    if (op === "verify" && receipt && x.args[0] === receipt && !pending().length)
+      return receipt.marker === flushed.get(p.stop);
+    throw Error("本次清理无完整证据");
+  }
   if (disk) {
     for (const [k, v] of structuredClone(disk.files)) files.set(k, v);
+    for(const [k,v] of disk.flushed)flushed.set(k,v);
     recording = true;
   }
   const original = disk ? null : new Library(active, db);
   if (!disk) {
+    // 旧桩缺少配置目录本体，不能据子目录反推父目录身份。
+    write(profile, null);
     await bind(profile, original);
     recording = true;
 
     write(paths(active).dir, null);
-    write(paths(active).cache, "old");
-    // 让原版本自己生成标记；以关库异常保留已刷盘但尚未删主件的现场。
-    if (state === "volatile") {
-      origin.sync(original);
-      fail = "deny-all";
-      await assert.rejects(origin.stop(original, true), /未完成/);
-      fail = null;
-      assert(!files.has(paths(active).request));
+    origin.lib = original;
+    origin.installPublisher(() => {}, cleanup);
+    origin.publicationSession = owner => owner === original && owner.root === active;
+    if (state != null) {
+      write(paths(active).cache, "old");
+      owned = files.get(paths(active).cache);
+      request = origin.prepareClear(original);
+      origin.checkQuestion(original,request);
     }
-    if (state === "pending") {
-      fail = "deny-stop";
-      await assert.rejects(origin.stop(original, true), /未完成/);
-      fail = null;
+    if (state==="pending" || state==="volatile") {
+      const close = origin.close;
+      origin.close = async () => { throw Error("cut:close"); };
+      await assert.rejects(origin.stop(original,true,request),/cut:close/);
+      origin.close = close;
+      assert(origin.needsHandoff(original));
+      if(state==="volatile") {
+        fail="deny-all";
+        assert.throws(()=>origin.handoff(original,request),/EIO/);
+        fail=null;
+        assert(!files.has(paths(active).request));
+      } else {
+        origin.handoff(original,request);
+        assert(files.has(paths(active).request));
+      }
     }
-    if (state === "paused") await origin.stop(original, true);
-    if (state === "clearing") {
-      origin.close = async () => {
-        throw Error("cut:close");
-      };
-      await assert.rejects(origin.stop(original, true), /cut:close/);
+    if (state==="paused") {
+      await origin.stop(original,true,request);
+      assert(origin.takeClearOrigin(original,request));
     }
-    assert.equal(
-      files.get(paths(active).stop)?.s,
-      ["volatile", "pending"].includes(state)
-        ? undefined
-        : (state ?? undefined),
-    );
-    assert.equal(files.has(paths(active).cache), state !== "paused");
+    if (state==="clearing")
+      await assert.rejects(origin.stop(original,true,request),/cut:capture/);
+    assert.equal(files.get(paths(active).stop)?.s,
+      ["clearing","paused"].includes(state) ? state : undefined);
+    assert.equal(files.has(paths(active).cache),state!=null && state!=="paused");
   }
+  const sourceRequest=request;
   const move = (target) => {
     roots.delete(active);
     roots.add(target);
@@ -274,7 +537,33 @@ async function setup(state, disk) {
   };
   if (!disk) move("/B");
   return {
-    snapshot,
+    approve,clear,
+    async healthy(){
+      // 独立业务 ID 先走实际登记，再用本库核清件和本次动作取得自己的许可。
+      const lib = new Library("/other",{...db,id:"two"});
+      roots.add(lib.root);
+      const held = target.ino;
+      target.ino=23;
+      try { await bind(profile,lib); } finally { target.ino=held; }
+      const p=origin.paths(lib);
+      write(p.dir,null);
+      await origin.resume(lib);
+      activate(origin,lib);
+      await clear(origin,lib);
+      await approve(origin,lib);
+      return lib;
+    },
+    snapshot, handoff:()=>origin.handoff(original,sourceRequest),
+    stagedOnly() {
+      const names=this.temporary();
+      assert.equal(names.length,1);
+      const row=files.get(names[0]);
+      assert.match(names[0],/location-v2\.json\.[0-9a-f-]{36}\.tmp$/);
+      const {data,checksum}=JSON.parse(row.s);
+      assert.equal(checksum,hash(data));
+      assert.notEqual(row.ino,files.get(reg).ino);
+      assert.equal(data.roots[data.id].root,active);
+    },
     files,
     committed,
     hooks,
@@ -299,11 +588,14 @@ async function setup(state, disk) {
       registered(profile, active, confirm),
     async boot(instance) {
       // 重新装载模块，避免“冷启”沿用前次撤权内存而掩盖登记交接遗漏。
+      registration.requireOrder(profile);
       const lib = await registered(profile),
         i = instance ?? new (load("content", mocks).ContentIndex)(profile);
       if (!lib.bound) await bind(profile, lib);
+      if(!i.publishing)i.installPublisher(()=>{},cleanup);
       await i.resume(lib);
-      i.sync(lib);
+      activate(i,lib);
+      await i.sync(lib);
       return { lib, i };
     },
   };
@@ -312,6 +604,14 @@ for (const state of ["paused", "clearing", null])
   test("迁址继承当前状态 " + state, async () => {
     const t = await setup(state),
       b = t.paths("/B");
+    if (state==="clearing") {
+      const before=t.snapshot();
+      await assert.rejects(t.relocate(),/迁址前序/);
+      assert.deepEqual(t.snapshot().files,before.files);
+      assert.equal(t.writes(),0);
+      assert(t.files.has(t.paths("/A").cache) && !t.files.has(b.stop));
+      return;
+    }
     const moved = await t.relocate();
     assert.notEqual(moved.secret, t.original.secret);
     const entry = t.read(b.stop);
@@ -328,22 +628,25 @@ for (const state of ["paused", "clearing", null])
       starts: t.starts(),
       committed: t.committed,
     });
-    if (state) assert(t.committed[0].durable);
-    assert.equal(t.starts(), state ? 0 : 3);
+    assert(t.committed[0].durable);
+    assert.equal(t.starts(),0);
+    assert.equal(entry,"paused");
+    assert.deepEqual(observations, Array.from({length:3},()=>["/B","paused",false]));
     assert(!t.files.has(t.paths("/A").cache));
     assert(!t.files.has(b.cache));
-    if (state) {
-      assert.equal(entry, state);
-      assert(!t.files.has(b.dir));
-      const { lib, i } = await t.boot();
-      i.sync(lib, "rebuild");
-      assert(i.worker);
-      await i.close();
-    }
-    // A 的退役标记不能让已恢复建库的 B 在迁到 C 时重新停建。
+    assert(!t.files.has(b.dir));
+    const { lib, i } = await t.boot();
+    assert.equal(i.sync(lib, "rebuild"),false);
+    assert(!i.worker);
+    await t.approve(i,lib);
+    assert(i.worker);
+    await i.close();
+    await t.clear(i,lib);
     t.move("/C");
     await t.relocate();
     const c = await t.boot();
+    assert(!c.i.worker && c.i.blocked(c.lib));
+    await t.approve(c.i,c.lib);
     assert(c.i.worker);
     await c.i.close();
   });
@@ -362,7 +665,7 @@ for (const fault of [
   "after-registry",
 ])
   test("迁址故障 " + fault, async () => {
-    const t = await setup("clearing"),
+    const t = await setup("paused"),
       before = t.raw(),
       b = t.paths("/B");
     if (fault === "present") t.roots.add("/A");
@@ -390,20 +693,31 @@ for (const fault of [
       assert(t.committed[0].durable);
     if (fault === "after-registry") {
       assert.notEqual(t.raw(), before);
-      assert.equal(t.read(b.stop), "clearing");
+      assert.equal(t.read(b.stop), "paused");
     } else {
       assert.equal(t.raw(), before);
       if (["after-marker", "flush", "before-registry"].includes(fault))
-        assert.equal(t.read(b.stop), "clearing");
+        assert.equal(t.read(b.stop), "paused");
       else assert(!t.files.has(b.stop));
       t.fail(null);
       t.roots.delete("/A");
+      if(t.snapshot().pending || fault==="changed-registration"){
+        await assert.rejects(t.relocate(),/登记/);
+        await assert.rejects(t.boot(),/登记/);
+        assert.equal(t.starts(),0);
+        return;
+      }
       let asked = 0;
       await t.relocate(async () => {
         asked++;
         return true;
       });
       assert.equal(asked, 1);
+    }
+    if(fault==="after-registry") {
+      await assert.rejects(t.boot(),/登记/);
+      assert.equal(t.starts(),0);
+      return;
     }
     const { i } = await t.boot();
     assert(!i.worker);
@@ -536,14 +850,19 @@ for (const mode of [
       reason,
     };
     console.log(JSON.stringify(observation));
-    assert.deepEqual(t.temporary(), []);
+    if(mode.startsWith("staged-")) t.stagedOnly();
+    else assert.deepEqual(t.temporary(), []);
     assert.equal(calls, /^(confirm|staged)-/.test(mode) ? 1 : 0);
     assert(reason && !returned);
     assert.equal(t.writes(), 0);
     assert.equal(roots.one.root, "/A");
     if (mode.endsWith("-other") || mode.startsWith("bound")) assert(roots.two);
     if (mode.startsWith("staged-")) assert.equal(t.staged(), 1);
-    assert(!t.files.has(t.paths("/B").stop));
+    if(mode.startsWith("staged-")) {
+      assert(t.snapshot().pending);
+      assert.equal(t.read(t.paths("/B").stop),"paused");
+      assert.equal(t.starts(),0);
+    } else assert(!t.files.has(t.paths("/B").stop));
   });
 }
 
@@ -590,7 +909,8 @@ for (const mode of [
       }),
     );
     assert.equal(calls, ["path", "identity"].includes(mode) ? 0 : 1);
-    assert.deepEqual(t.temporary(), []);
+    if(mode.startsWith("staged-")) t.stagedOnly();
+    else assert.deepEqual(t.temporary(), []);
     assert.equal(returned, mode === "valid");
     assert.equal(!!roots.new, mode === "valid");
     assert.equal(t.writes(), mode === "valid" ? 1 : 0);
@@ -628,7 +948,7 @@ test("直接初绑保留临时刷盘期间出现的其他登记", async () => {
   assert.equal(t.writes(), 0);
   const { roots } = JSON.parse(t.raw()).data;
   assert(roots.two && !roots.new);
-  assert.deepEqual(t.temporary(), []);
+  t.stagedOnly();
 });
 
 test("原根只留清理请求时，取消保持原绑定，迁址继承禁读直到明确重建", async () => {
@@ -640,25 +960,41 @@ test("原根只留清理请求时，取消保持原绑定，迁址继承禁读�
   );
   assert.equal(t.raw(), old);
   assert(!t.files.has(t.paths("/B").stop));
+  await assert.rejects(t.relocate(),/迁址前序/);
+  assert.equal(t.raw(),old);
+  assert(t.files.has(t.paths("/A").request) && t.files.has(t.paths("/A").cache));
+  assert(!t.files.has(t.paths("/B").stop));
+  await verifyRestarts(t.snapshot(),"/B");
+  await verifiedMove();
+});
+
+// 未决现场不能靠重启自动删旧件。用独立核清前序验证成功分支和跨代不继承。
+async function verifiedMove() {
+  const t=await setup("paused");
   await t.relocate();
-  assert.equal(t.read(t.paths("/B").stop), "clearing");
-  assert(t.committed[0].durable);
-  for (let n = 0; n < 2; n++) {
-    const { lib, i } = await t.boot();
-    assert(!i.worker && i.blocked(lib));
-    assert(!t.files.has(t.paths("/A").cache));
-    if (n === 1) {
-      i.sync(lib, "rebuild");
+  assert(t.committed.at(-1).durable);
+  for(let n=0;n<3;n++) {
+    const {i,lib}=await t.boot();
+    assert(!i.worker && i.blocked(lib) && !t.files.has(t.paths("/A").cache));
+    assert.equal(t.read(t.paths("/B").stop),"paused");
+    await denied(i,lib);
+    if(n===2){
+      await t.approve(i,lib);
       assert(i.worker);
       await i.close();
+      await t.clear(i,lib);
+      t.move("/D");
+      await t.relocate();
+      const cold=await setup(null,t.snapshot());
+      const next=await cold.boot();
+      assert(!next.i.worker && next.i.blocked(next.lib));
+      await cold.approve(next.i,next.lib);
+      assert(next.i.worker);
+      await next.i.close();
     }
+    await i.close();
   }
-  t.move("/C");
-  await t.relocate();
-  const { i } = await t.boot();
-  assert(i.worker);
-  await i.close();
-});
+}
 
 // 主进程仍在，但登记预检另建索引对象。既要挡住无痕迁址，又不能把禁读扩大到其他分区。
 for (const cut of [
@@ -671,9 +1007,8 @@ for (const cut of [
     const t = await setup("volatile"),
       a = t.paths("/A"),
       b = t.paths("/B");
-    const other = { root: "/other", db: { ...t.db, id: "two" } };
-    await t.origin.resume(other);
-    t.origin.sync(other);
+    const other=await t.healthy();
+    assert(!t.origin.blocked(other));
     assert(t.origin.worker);
     await t.origin.close();
     const old = t.raw();
@@ -683,51 +1018,45 @@ for (const cut of [
     );
     assert.equal(t.raw(), old);
     assert(!t.files.has(b.stop) && t.files.has(a.cache));
-    if (cut !== "none") {
-      t.fail(cut);
-      await assert.rejects(t.relocate());
-      assert(t.files.has(a.cache));
-      if (cut !== "after-registry") {
-        assert.equal(t.raw(), old);
-        await t.relocate();
-      }
-    } else await t.relocate();
-    assert.equal(t.read(b.stop), "clearing");
-    assert(t.committed.at(-1).durable);
-    if (cut === "none") {
-      const { i, lib } = await t.boot(t.origin);
-      assert(!i.worker && i.blocked(lib));
+    await assert.rejects(t.relocate(),/迁址前序/);
+    assert(t.files.has(a.cache) && !t.files.has(b.stop));
+    assert.equal(t.raw(),old);
+    await denied(t.origin,t.original);
+    // 原分区未核清时甚至不应到达以下写点。另起已排空现场，证明每个故障点确实触发。
+    if(cut!=="none"){
+      const legal=await setup("paused"), before=legal.raw();
+      legal.fail(cut);
+      await assert.rejects(legal.relocate(),new RegExp("cut:"+cut));
+      if(cut!=="after-registry")assert.equal(legal.raw(),before);
+      if(cut!=="before-marker")assert(legal.committed.at(-1).durable);
+      if(cut==="after-registry")assert.notEqual(legal.raw(),before);
+      await verifyRestarts(legal.snapshot(),"/B");
     }
-    for (let n = 0; n < 2; n++) {
-      const { i, lib } = await t.boot();
-      assert(!i.worker && i.blocked(lib));
-      assert.equal((await i.query("old")).hits.length, 0);
-      assert(!(await i.validate("k")));
-      assert(!(await i.excerpt("k", 20, new AbortController().signal)).text);
-      if (n === 1) {
-        i.sync(lib, "rebuild");
-        assert(i.worker);
-        await i.close();
-      }
-    }
+    await verifiedMove();
   });
 }
 test("同进程重建对象仍认识原分区禁读，写入恢复后可重试", async () => {
   const t = await setup("volatile"),
     j = t.index();
   assert(j.blocked(t.original));
-  assert(!j.blocked({ root: "/A", db: { ...t.db, id: "two" } }));
+  assert(j.blocked({root:"/A",db:{...t.db,id:"two"}}));
   j.sync(t.original);
   assert(!j.worker);
-  await j.resume(t.original);
+  await assert.rejects(j.resume(t.original),/清理未核实/);
   j.sync(t.original);
   assert(!j.worker);
-  assert.equal(t.read(t.paths("/A").stop), "paused");
+  const other=await t.healthy();
+  assert(!t.origin.blocked(other) && t.origin.worker);
+  await t.origin.close();
+  t.handoff();
+  assert.equal(t.read(t.paths("/A").request),"clearing:"+t.paths("/A").id);
+  assert(t.files.has(t.paths("/A").cache));
+  await assert.rejects(t.relocate(),/迁址前序/);
 });
 
 // 在注入栈内先复制盘面。异常触发的 finally 只会改变原模型，不能替重启模型清掉登记临时件。
 async function interrupted(cut) {
-  const t = await setup("volatile"),
+  const t = await setup("paused"),
     a = t.paths("/A"),
     b = t.paths("/B");
   let image;
@@ -742,10 +1071,10 @@ async function interrupted(cut) {
     if (cut === "source" && p === b.stop) freeze();
   };
   await assert.rejects(t.relocate(), new RegExp("cut:" + cut));
-  assert(image.files.has(a.cache));
+  assert(!image.files.has(a.cache) && image.pending && image.files.get(a.stop).s==="paused");
   assert.equal(
     image.files.get(b.stop)?.s,
-    cut === "source" ? undefined : "clearing",
+    cut === "source" ? undefined : "paused",
   );
   assert.equal(
     JSON.parse(image.files.get(reg).s).data.roots.one.root,
@@ -753,81 +1082,44 @@ async function interrupted(cut) {
   );
   assert.equal(
     [...image.files.keys()].filter((p) => p.startsWith(reg + ".")).length,
-    cut === "after" ? 0 : 1,
+    cut === "before" ? 1 : 0,
   );
-  assert.equal(t.temporary().length, 0);
+  if(cut==="before")t.stagedOnly();
+  else assert.equal(t.temporary().length,0);
   return image;
 }
 // 用真实预览入口验证已有本地授权仍不能绕过禁读，避免只检查索引线程。
-async function previewBlocked(i, lib) {
-  const source = require("node:fs").readFileSync(
-    join(__dirname, "..", "main.js"),
-    "utf8",
-  );
-  const old = lib.db.items;
-  lib.db.items = [{ files: [{ key: "k", name: "file.txt" }] }];
-  const context = {
-    lib,
-    content: i,
-    accessToken: "t",
-    hash,
-    ensure: (ok, msg) => {
-      if (!ok) throw Error(msg);
-    },
-    guard: { manifest: () => true, bytes: () => assert.fail("不得直接读取") },
-  };
-  try {
-    vm.runInNewContext(
-      source.slice(
-        source.indexOf("function activeFile("),
-        source.indexOf('ipcMain.handle("models"'),
-      ),
-      context,
-    );
-    await assert.rejects(
-      context.dispatch("preview", { key: "k", token: "t", rev: lib.db.rev }),
-      /停用/,
-    );
-  } finally {
-    lib.db.items = old;
-  }
+async function denied(i,lib){
+  assert(i.blocked(lib) && !i.worker);
+  assert.equal((await i.query("old")).hits.length,0);
+  assert(!(await i.excerpt("k",20,new AbortController().signal)).text);
+  assert(!(await i.validate("k")));
+  const old=lib.db.items;
+  try{
+    lib.db.items=[{id:1,files:[{key:"k",name:"file.txt"}]}];
+    const c=require("./channel.cjs")({i,lib,guard:{bytes:()=>assert.fail("不得直接读")}},undefined,false);
+    const r=await c.call("preview",{key:"k",token:"t",rev:lib.db.rev});
+    assert.match(r.error,/停用/);
+    assert.equal(r.data,undefined);
+  } finally {lib.db.items=old;}
 }
 async function verifyRestarts(image, root) {
-  let t = await setup(null, image);
-  t.move(root);
-  const old = JSON.parse(t.raw()).data.roots.one;
-  if (old.root !== root) {
-    const relocated = await t.relocate();
-    assert(relocated.secret !== old.secret);
-  }
-  const bound = JSON.parse(t.raw()).data.roots.one;
-  assert.equal(bound.identity, old.identity);
-  const leftovers = t.temporary();
-  for (let n = 0; n < 3; n++) {
-    if (n) t = await setup(null, t.snapshot());
-    const { lib, i } = await t.boot(t.origin);
-    assert.equal(lib.root, root);
-    assert(lib.secret === bound.secret);
-    assert.deepEqual(t.temporary(), leftovers);
-    assert.equal(t.starts(), 0, root + " 不得自动建库");
-    assert(i.blocked(lib));
-    assert.equal((await i.query("old")).hits.length, 0);
-    assert(!(await i.excerpt("k", 20, new AbortController().signal)).text);
-    assert(!(await i.validate("k")));
-    await previewBlocked(i, lib);
-    assert.equal(t.read(t.paths(root).stop), "paused");
-    assert(!t.files.has(t.paths("/A").cache));
-    if (n === 2) {
-      i.sync(lib, "rebuild");
-      assert(i.worker);
-      await i.close();
-      t.move("/D");
-      await t.relocate();
-      const fresh = await setup(null, t.snapshot());
-      const next = await fresh.boot(fresh.origin);
-      assert(next.i.worker);
-      await next.i.close();
+  for(let n=0;n<3;n++){
+    const t=await setup(null,image);
+    t.move(root);
+    const old=JSON.parse(t.raw()).data.roots.one;
+    const leftovers=t.temporary();
+    if(old.root!==root) await assert.rejects(t.relocate());
+    if(image.pending) await assert.rejects(t.boot(),/登记/);
+    else {
+      t.move(old.root);
+      await assert.rejects(t.boot(),/清理未核实/);
     }
+    assert.deepEqual(t.snapshot().files,image.files);
+    assert.deepEqual(t.temporary(),leftovers);
+    const lib={root,db:t.db,secret:old.secret,instance:old.instance};
+    await denied(t.origin,lib);
+    assert.equal(t.starts(),0,root+" 不得自动建库");
   }
 }
 const images = new Map();
@@ -836,6 +1128,7 @@ for (const cut of ["before", "source", "after"]) {
     test("登记交接中断后独立重载 " + cut + " " + root, async () => {
       if (!images.has(cut)) images.set(cut, await interrupted(cut));
       await verifyRestarts(images.get(cut), root);
+      await verifiedMove();
     });
   }
 }
@@ -851,10 +1144,8 @@ for (const cut of [
   "registry-B",
 ]) {
   test("双拒后交接拒绝 " + cut, async () => {
-    const t = await setup("volatile"),
-      a = t.paths("/A"),
-      b = t.paths("/B"),
-      before = t.raw();
+    const ready=cut==="collision" || cut.endsWith("-B");
+    const t=await setup(ready?"paused":"volatile"), a=t.paths("/A"), b=t.paths("/B"), before=t.raw();
     if (cut === "collision") t.files.set(b.stop, { s: "paused", ino: 999 });
     t.hooks.write = (p) => {
       if (cut === "write" && p.startsWith(a.dir + "/")) throw Error("ENOSPC");
@@ -872,25 +1163,32 @@ for (const cut of [
       if (cut === "target-" + marker) t.target.ino++;
       if (cut === "registry-" + marker) t.conflict();
     };
+    if(["write","dir","profile"].includes(cut))
+      assert.throws(t.handoff,cut==="write"?/ENOSPC/:/EIO/);
+    if(cut.endsWith("-A")) t.handoff();
     await assert.rejects(t.relocate(async () => cut !== "cancel"));
     assert.equal(t.writes(), 0);
     if (cut.startsWith("registry")) assert(JSON.parse(t.raw()).data.roots.two);
     else assert.equal(t.raw(), before);
-    assert(t.files.has(a.cache) && !t.roots.has("/A"));
+    assert.equal(t.files.has(a.cache),!ready);
+    assert(!t.roots.has("/A"));
+    if(cut.startsWith("target-")) assert.equal(t.target.ino,10);
     assert.equal(
       t.read(b.stop),
       cut === "collision"
         ? "paused"
         : cut.endsWith("-B")
-          ? "clearing"
+          ? "paused"
           : undefined,
     );
     if (["cancel", "collision", "write"].includes(cut))
       assert(!t.files.has(a.request));
     if (["write", "dir", "profile", "cancel"].includes(cut)) {
       for (const key of Object.keys(t.hooks)) delete t.hooks[key];
-      await t.relocate();
-      await verifyRestarts(t.snapshot(), "/B");
+      t.handoff();
+      await assert.rejects(t.relocate(),/迁址前序/);
+      await verifyRestarts(t.snapshot(),"/B");
+      await verifiedMove();
     }
   });
 }
@@ -915,13 +1213,15 @@ test("原请求已改名但目录刷盘失败，重载后必须重新刷盘才�
     if (d === a.dir) throw Error("EIO");
   };
   t.hooks.flushing = deny;
-  await assert.rejects(t.relocate(), /EIO/);
+  assert.throws(t.handoff,/EIO/);
+  await assert.rejects(t.relocate(),/迁址前序/);
   const disk = t.snapshot();
   assert.equal(t.read(a.request), "clearing:" + a.id);
   for (let n = 0; n < 3; n++) {
     const fresh = await setup(null, disk);
     fresh.hooks.flushing = deny;
-    await assert.rejects(fresh.relocate(), /EIO/);
+    await assert.rejects(fresh.relocate(), /迁址前序/);
+    assert.equal(fresh.read(a.request),"clearing:"+a.id);
     assert(!fresh.files.has(b.stop));
     assert.equal(fresh.raw(), t.raw());
     assert.equal(fresh.starts(), 0);
@@ -945,8 +1245,14 @@ test("只留询问保护时拒绝迁址，原位置取消后可重开", async ()
   fresh.move("/A");
   const { i, lib } = await fresh.boot();
   assert(!i.worker);
-  i.cancelClear(lib, token);
-  i.sync(lib);
+  const renewed=i.cancelToken(lib);
+  assert.equal(renewed.identity,token.identity);
+  i.cancelClear(lib,renewed);
+  assert(!i.stopState(lib));
+  await i.sync(lib);
+  assert(!i.worker);
+  await fresh.clear(i,lib);
+  await fresh.approve(i,lib);
   assert(i.worker);
   await i.close();
 });
@@ -954,13 +1260,19 @@ test("询问保护后明确确认且三写拒绝，迁址先交接已确认意�
   const t = await setup(null);
   t.move("/A");
   t.files.set(profile, { s: null, ino: 900 });
+  t.files.set(t.paths("/A").cache,{s:"old",ino:902});
   const token = t.origin.prepareClear(t.original);
   t.fail("deny-all");
-  await assert.rejects(t.origin.stop(t.original, true, token), /未完成/);
+  const close=t.origin.close;
+  t.origin.close=async()=>{throw Error("cut:close")};
+  await assert.rejects(t.origin.stop(t.original,true,token),/cut:close/);
+  t.origin.close=close;
+  assert.throws(()=>t.origin.handoff(t.original,token),/EIO/);
   t.fail(null);
   t.move("/B");
-  await t.relocate();
-  assert(t.files.has(t.paths("/A").request));
-  assert.equal(t.read(t.paths("/B").stop), "clearing");
+  t.origin.handoff(t.original,token);
+  await assert.rejects(t.relocate(),/迁址前序/);
+  assert(t.files.has(t.paths("/A").request) && t.files.has(t.paths("/A").cache));
+  assert(!t.files.has(t.paths("/B").stop));
   await verifyRestarts(t.snapshot(), "/B");
 });

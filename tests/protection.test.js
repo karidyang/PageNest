@@ -69,7 +69,7 @@ test("C03 旧格式仅提示转换，伪装拒绝", async () => {
   try {
     const p = join(root, "old.doc");
     await fs.writeFile(p, Buffer.from("d0cf11e0a1b11ae1", "hex"));
-    const read = (name) => readText({ name, size: 8 }, () => p);
+    const read = (name) => readText({ name, size: 8 }, () => p, ...require("./phase2.cjs").permission(p));
     assert.match((await read("a.doc")).error, /DOCX/);
     assert.match((await read("a.docx")).error, /不符/);
     await fs.writeFile(p, "other");
@@ -92,7 +92,9 @@ test("C04 清理后重启停建，显式重建恢复笔记多命中", async (t) 
     transfer: "copy",
   });
   const { ContentIndex } = require("../content");
-  let index = new ContentIndex(base);
+  let host = require("./phase2.cjs").sessionIndex(base,lib), {index}=host;
+  await host.clear();
+  host.approve();
   t.after(async () => {
     await index.close();
     await fs.rm(base, { recursive: true, force: true });
@@ -113,20 +115,23 @@ test("C04 清理后重启停建，显式重建恢复笔记多命中", async (t) 
       [5, 6],
     ],
   );
-  await index.stop(lib, true);
+  await host.clear();
   for (let i = 0; i < 2; i++) {
-    index = new ContentIndex(base);
+    host=require("./phase2.cjs").sessionIndex(base,lib);
+    index=host.index;
     index.sync(lib);
     assert.deepEqual(await marks(), []);
     await index.close();
   }
-  index.sync(lib, "rebuild");
+  assert.equal(index.sync(lib,"rebuild"),false);
+  host.approve();
+  assert(await index.sync(lib));
   assert.deepEqual(await marks(), first);
 });
 test("M04 同 ID 冲突、迁址及旧登记重写隔离", async (t) => {
   const base = await fs.mkdtemp(resolve(".test-location-"));
   t.after(() => fs.rm(base, { recursive: true, force: true }));
-  const { bind, registered } = require("../protection"),
+  const { bind, registered } = require("./phase2.cjs").registeredHost(base),
     a = join(base, "a"),
     b = join(base, "b");
   const lib = await Library.create(a);
@@ -166,17 +171,20 @@ test("C04 清理只删除可信派生件，遗留链接阻止恢复建索引", a
   const base = await fs.mkdtemp(resolve(".test-residue-"));
   t.after(() => fs.rm(base, { recursive: true, force: true }));
   const lib = await Library.create(join(base, "lib"));
-  const index = new (require("../content").ContentIndex)(base);
+  let host=require("./phase2.cjs").sessionIndex(base,lib), {index}=host;
   t.after(() => index.close());
   const { cache, dir } = index.paths(lib);
   await fs.mkdir(dir, { mode: 0o700 });
   await fs.writeFile(cache + "-unknown", "keep");
   await fs.symlink(join(lib.root, "library.json"), cache + "-wal");
-  await assert.rejects(index.stop(lib, true), /残留/);
-  assert.throws(() => index.sync(lib, "rebuild"));
+  await assert.rejects(host.clear(),/缓存清理未完成/);
+  assert.equal(index.sync(lib,"rebuild"),false);
+  assert(!index.worker && index.blocked(lib));
+  assert((await fs.lstat(cache+"-wal")).isSymbolicLink());
   assert.equal((await index.query("")).paused, true);
   await fs.unlink(cache + "-wal");
-  await index.stop(lib, true);
+  await assert.rejects(index.stop(lib,true),/无本代清理授权/);
+  assert(!index.worker && index.blocked(lib));
   assert.equal(await fs.readFile(cache + "-unknown", "utf8"), "keep");
   await Library.open(lib.root);
 });
@@ -220,13 +228,15 @@ test("C04 单件回收后重开核对派生库、旁文件及原件", async (t) 
       ? join(process.env.SHIYE_MODULES, "content")
       : "../content",
   );
-  const index = new ContentIndex(base);
+  let host=require("./phase2.cjs").sessionIndex(base,lib), {index}=host;
   t.after(async () => {
     await index.close();
     await fs.rm(base, { recursive: true, force: true });
   });
   const { dir, cache } = index.paths(lib);
-  index.sync(lib);
+  await host.clear();
+  host.approve();
+  assert(await index.sync(lib));
   let result;
   for (let i = 0; i < 100; i++) {
     result = await index.query(marker);
@@ -239,14 +249,15 @@ test("C04 单件回收后重开核对派生库、旁文件及原件", async (t) 
   assert((await fs.readFile(cache)).includes(marker));
   await lib.commit((db) => (db.items[0].deleted = Date.now()));
   await index.close();
-  index.sync(lib);
+  host.register();
+  assert(await index.sync(lib));
   assert.equal((await index.query(marker)).hits.length, 0);
   await index.close();
   for (const n of await fs.readdir(dir))
     assert(!(await fs.readFile(join(dir, n))).includes(marker));
   const f = lib.db.items[0].files[0];
   await lib.verify(f);
-  await index.stop(lib, true);
+  await host.clear();
   assert.deepEqual(await fs.readdir(dir), []);
   await lib.verify(f);
   assert.equal(
@@ -373,17 +384,24 @@ test("C04 外部提交后旧笔记命中不可读，暂停不得遗留派生件"
     note: "",
     transfer: "copy",
   });
-  const index = new (require("../content").ContentIndex)(base);
+  let host=require("./phase2.cjs").sessionIndex(base,lib), {index}=host;
   t.after(async () => {
     await index.close();
     await fs.rm(base, { recursive: true, force: true });
   });
-  index.sync(lib);
+  await host.clear();
+  host.approve();
+  assert(await index.sync(lib));
   assert.equal((await index.query("内部标记")).hits.length, 1);
   const other = await Library.open(lib.root);
   await other.commit((db) => (db.items[0].deleted = Date.now()));
   assert.equal((await index.query("内部标记")).hits.length, 0);
-  await index.stop(lib, false);
+  await assert.rejects(host.clear(false));
+  await index.close();
+  const latest=await Library.open(lib.root,lib.secret,lib.db.id);
+  host=require("./phase2.cjs").sessionIndex(base,latest);
+  index=host.index;
+  await host.clear(false);
   assert.deepEqual(await fs.readdir(index.paths(lib).dir), []);
 });
 test("M02 同一阶段池合计、峰值与配额缺失均须校验", () => {
