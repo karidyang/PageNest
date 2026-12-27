@@ -39,12 +39,12 @@ function create() {
   const prepared = new Map();
   let page = {};
   function invalidate() { page = {}; prepared.clear(); }
-  function prepare(entry, session, frame, present, mode, proof) {
+  function prepare(entry, session, frame, present, mode, proof, unchanged) {
     check(entries.has(entry) && id(session) && frame && present() === true);
     check(mode === "cleared" || mode === "found" ? unused.delete(proof) && !!proof.genesis === (mode === "found") :
       (mode === "ordinary" || mode === "managed") && proof === undefined);
     const request = randomUUID(), document = page;
-    prepared.set(entry, { request, session, frame, present, mode, proof, document });
+    prepared.set(entry, { request, session, frame, present, mode, proof, document, unchanged });
     return request;
   }
   function invoke(event, entry, session, request, version, run) {
@@ -53,7 +53,7 @@ function create() {
     prepared.delete(entry);
     const current = () => page === p.document && event.senderFrame === p.frame && p.present() === true;
     check(version === notice && p.session === session && current());
-    const action = freeze({ mode: p.mode, current });
+    const action = freeze({ mode: p.mode, current, unchanged: p.unchanged });
     live.set(action, { event, frame: p.frame, proof: p.proof, request, current, phase: "new" });
     try {
       // 原业务在首个 await 前同步完成 claim、take 和全部写前复核。迟到的答复只读状态。

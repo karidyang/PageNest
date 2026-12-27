@@ -1358,7 +1358,17 @@ ipcMain.handle("local-rebuild-prepare", async (e, entry, session) => {
     await guard.orderTurn();
     if (!present()) return null;
     const { mode, proof } = guard.local.prepareAction(index.localScope(owner));
-    return userRebuild.prepare(entry,session,frame,present,mode,proof);
+    // 只在受管重建投递前核原轮。送出本轮后代次必须改变，不能把旧票当作新票的授权。
+    if (mode !== "managed") return userRebuild.prepare(entry,session,frame,present,mode,proof);
+    const origin = index.queryScope(), live = index.live, ticket = index.publication;
+    const epoch = live && Atomics.load(live.epoch, 0);
+    return userRebuild.prepare(entry,session,frame,present,mode,proof, () =>
+      index.sameQuery(origin) && index.live === live && index.publication === ticket &&
+      (!live ? !index.worker && !ticket :
+        index.maintained && live.worker === index.worker && live.epoch === index.epoch && !live.exited &&
+        Atomics.load(live.epoch, 0) === epoch && Atomics.load(live.epoch, 2) === 1 &&
+        !Atomics.load(live.retire, 0) && !Atomics.load(live.retire, 1) &&
+        ticket?.start && Atomics.load(ticket.start, 0) === 1 && index.canPublish()));
   } catch { return null; }
 });
 ipcMain.handle("local-rebuild-activate", (e, entry, session, request, notice) => {
@@ -1487,6 +1497,10 @@ async function libraryRequest(e, cmd, arg, session, action) {
           : null;
     }
     const checked = paused ? content.queryStatus() : content.consumeQuery(data);
+    // 提示不携带快照或路径，且不能覆盖换库、写操作、登记异常或截止点。
+    if (checked.reason === "index-updating")
+      return deliver(busy || (cmd === "indexStatus" && owner.db.migration?.rule === 3 && !binding) ||
+        process.hrtime.bigint() >= queryUntil ? content.queryStatus() : checked);
     if (cmd === "contentQuery" || owner.db.migration?.rule !== 3)
       return deliver(checked);
     const info = snapshotInfo(owner, binding);
@@ -1699,7 +1713,7 @@ async function libraryRequest(e, cmd, arg, session, action) {
         e.senderFrame === frame && currentSender(e, session) && action?.current() === true &&
         content === index && config === index.profile && lib === owner;
       const activeSession = index.publicationSession;
-      let reset, submitted = false;
+      let reset, renewal, submitted = false;
       try {
         const db = owner.db, rev = db.rev;
         const bound = () => current() && process.hrtime.bigint()<actionUntil && !!frame && index.lib === owner &&
@@ -1719,13 +1733,23 @@ async function libraryRequest(e, cmd, arg, session, action) {
           } else ensure(route === "managed", "尚未确认授权");
           // 决定落盘与清单维护互不替代。重开和已接管的重建请求都不能借此发送 reset。
           ensure(bound() && index.localMode(owner) === "managed", "授权已失效");
-          const pending = index.sync(owner, undefined, true,null,undefined,undefined,until);
+          // 同版普通同步允许幂等返回。显式重建须重新交付完整清单，但绝不发送清空式 reset。
+          const refresh = route === "managed", previous = index.publication, generation = index.generation;
+          if (refresh) ensure(!index.blocked(owner) && action.unchanged() && bound(), "重建原轮已失效");
+          const pending = index.sync(owner, refresh ? "refresh" : undefined, true,null,undefined,undefined,until);
           const scope = index.queryScope(), managedRound = index.starting;
           ensure(pending && managedRound && managedRound.promise === pending, "未取得本轮清单");
+          if (refresh) renewal = { ticket: managedRound.ticket, scope, delivery: managedRound.delivery };
           managedRound.explicit = true;
+          if (refresh) ensure(managedRound.until === until && managedRound.ticket &&
+            managedRound.ticket !== previous && managedRound.ticket === index.publication &&
+            scope.generation === generation + 1 && managedRound.delivery &&
+            managedRound.delivery === index.live?.delivery, "本轮清单已失效");
           ensure((await pending) === true && bound() &&
             index.sameQuery(scope) && index.canPublish() && index.maintained &&
             !index.blocked(owner) && index.localMode(owner) === "managed" && process.hrtime.bigint()<until &&
+            (!refresh || (index.live?.delivery === renewal.delivery && managedRound.ticket === renewal.ticket &&
+              renewal.ticket === index.publication)) &&
             (!managedRound.ticket || index.allowPublication(managedRound)), "索引未就绪");
           return { data: true, indexGeneration: index.generation };
         }
@@ -1754,6 +1778,8 @@ async function libraryRequest(e, cmd, arg, session, action) {
       } catch {
         // 投后失败不表示没有维护写入。只撤自己的票，不能收走同线程的后继。
         reset?.retire();
+        if (renewal?.ticket && index.publication === renewal.ticket && index.sameQuery(renewal.scope))
+          index.suspend();
         if (submitted && content === index && lib === owner && index.publicationSession === activeSession) {
           index.publicationSession = null;
           index.suspend();

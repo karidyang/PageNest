@@ -4,6 +4,18 @@ const guard = require("./guard");
 const { hash, environmentFor, officeVersion } = require("./chunks");
 // 弱引用不随 IPC、日志或模型载荷序列化，旧应答也不能替换另一请求的凭据。
 const receipts = new WeakMap();
+// 仅标识待末检的空答复，不能把提示交给正文、预览或授权通道作为选择凭据。
+const moved = Symbol(), updates = new WeakMap();
+function observedBuild(result, proof) {
+  try {
+    return result.working === true && Object.keys(result).length === 5 &&
+      Array.isArray(result.hits) && Array.isArray(result.errors) &&
+      Number.isSafeInteger(result.done) && result.done >= 0 &&
+      Number.isSafeInteger(result.total) && result.total >= result.done &&
+      !!proof?.advance && proof.advance.check ===
+        hash([result, { ...proof, progress: undefined, advance: undefined }]);
+  } catch { return false; }
+}
 const offline = { done: 0, total: 0, errors: [], hits: [], failed: true };
 // 登记预检和当前窗口使用不同实例。只共享已确认且未完成的撤权，键同时绑定配置、规范根和库 ID。
 const revoked = new Set();
@@ -1336,10 +1348,11 @@ class ContentIndex {
     const result = await this.request({ q: String(q).trim().slice(0, 256) },undefined,undefined,deadline);
     await guard.orderTurn(deadline);
     const status = this.queryStatus(scope, result);
+    if (status.reason !== undefined) return this.queryStatus();
     if (status.failed) return status;
     receipts.set(status, receipts.get(result));
     const checked = this.consumeQuery(status);
-    if (!checked.failed) this.maintained = true;
+    if (!checked.failed && !updates.has(checked)) this.maintained = true;
     return checked;
   }
   // 只认本连接 pending 交回并保存在私有弱表的对象。代号只用于撤销已核实的逐件结果。
@@ -1405,8 +1418,37 @@ class ContentIndex {
       Number.isSafeInteger(p.serial) && p.serial > 0 && intact(p.progress) &&
       Atomics.load(this.epoch, 1) === 0 && p.serial === Atomics.load(t.choices, 0);
   }
-  review(result, keys) {
-    const receipt = receipts.get(result);
+  // 单独核对写入成功的正证。即使通过也只允许丢弃整份原答复，不恢复其中任何键。
+  buildAdvanced(scope, receipt, keys, managed) {
+    const { proof:p, binding:b, ticket:t, connection:live, until } = receipt;
+    const signal = p.advance.signal, serial = p.serial + 1;
+    if (!receipt.observed || !Number.isSafeInteger(receipt.id) || !receipt.nonce ||
+        !Number.isSafeInteger(p.serial) || p.serial <= 0 || !Array.isArray(p.sources) ||
+        p.sources.length !== keys.size || !(signal instanceof Int32Array) ||
+        !(signal.buffer instanceof SharedArrayBuffer) || signal.byteOffset !== 0 ||
+        signal.length !== 9 || signal.buffer.byteLength !== 36 || Atomics.load(signal, 0) !== serial ||
+        this.live !== live || this.worker !== live.worker || this.epoch !== live.epoch ||
+        this.publication !== t || receipt.session !== scope.session || !this.canPublish() ||
+        t.digest !== receipt.digest || this.starting || this.stopping || this.closing ||
+        Atomics.load(live.retire, 0) || Atomics.load(live.retire, 1) || Atomics.load(t.dispute, 0) ||
+        (t.start && Atomics.load(t.start, 0) !== 1) || Atomics.load(this.epoch, 2) !== 1 ||
+        Atomics.load(this.epoch, 1) !== 0 || !this.liveCache(live.stop)) return false;
+    if (managed ? b.ticket !== t || b.live !== live || b.session !== scope.session ||
+        b.key !== undefined || p.request !== b.request || p.revision !== b.revision ||
+        b.revision !== guard.local.revision(scope) :
+        !(p.progress instanceof Int32Array) || !(p.progress.buffer instanceof SharedArrayBuffer) ||
+        p.progress.byteLength !== 4 || p.progress.buffer.byteLength !== 4 || Atomics.load(p.progress, 0) !== 1 ||
+        p.sources.some(s => !s.note && Atomics.load(s.read, 0) !== 0)) return false;
+    // 附加的末戳核对只能否决提示，不把读错带进原持有的退出协议。
+    let image;
+    try { image = guard.cacheStamp(live.cache); } catch { return false; }
+    return Buffer.from(signal.buffer, 4).toString("hex") === image &&
+      guard.review(this.lib, receipt, keys)?.size === 0 &&
+      process.hrtime.bigint() < until && this.sameQuery(receipt.scope) &&
+      !Atomics.load(t.gate, 0) && !Atomics.load(this.epoch, 1) && Atomics.load(t.choices, 0) === serial;
+  }
+  review(result, keys, hint = false) {
+    const receipt = receipts.get(result) ?? (hint && updates.get(result));
     if (
       !receipt ||
       !this.sameQuery(receipt.scope) ||
@@ -1420,7 +1462,10 @@ class ContentIndex {
       const scope = this.localScope(this.lib);
       const verdict = guard.local.use(scope, mode => {
         const managed = mode === "managed";
-        if (managed !== !!receipt.binding || (managed && !this.currentChoice(scope,receipt))) return null;
+        if (managed !== !!receipt.binding) return null;
+        if (hint && receipt.observed && receipt.proof.serial !== Atomics.load(receipt.ticket.choices, 0))
+          return this.buildAdvanced(scope, receipt, keys, managed) ? moved : null;
+        if (updates.has(result) || (managed && !this.currentChoice(scope,receipt))) return null;
         const denied = guard.review(this.lib, receipt, keys);
         if (!denied || !this.liveCache(this.paths(this.lib).stop)) return null;
         if (managed && receipt.binding.key === undefined) {
@@ -1437,6 +1482,7 @@ class ContentIndex {
         return managed && !this.currentChoice(scope,receipt) ? null : denied;
       });
       // 未带载荷的启动屏障仍只确认维护。实际查询即便没有命中也会先登记空键集。
+      if (verdict === moved) return moved;
       if (verdict && !receipt.binding && (receipt.keys || keys.length) &&
           !this.currentReply(receipt, verdict)) return null;
       return verdict;
@@ -1448,13 +1494,28 @@ class ContentIndex {
     for (const h of data.hits) keys.add(h.key);
     for (const e of data.errors || [])
       if (e.partial !== undefined) keys.add(e.key);
-    const receipt = receipts.get(data);
+    const receipt = receipts.get(data) ?? updates.get(data);
     if (!receipt) return this.queryStatus();
     if (receipt.keys && [...keys].some(k => !receipt.keys.has(k))) return this.queryStatus();
     receipt.keys ??= keys;
-    const denied = this.review(data, receipt.keys);
+    const denied = this.review(data, receipt.keys, !data.awaiting && !data.paused && !data.residual);
+    if (denied === moved) {
+      const { ticket, proof, until } = receipt;
+      if (data.paused || data.awaiting || data.residual || this.blocked(this.lib) ||
+          !this.sameQuery(receipt.scope) || this.publication !== ticket ||
+          Atomics.load(ticket.dispute, 0) || Atomics.load(receipt.connection.retire, 0) ||
+          Atomics.load(receipt.connection.retire, 1) || Atomics.load(this.epoch, 2) !== 1 ||
+          Atomics.load(this.epoch, 1) || Atomics.load(ticket.choices, 0) !== proof.serial + 1 ||
+          process.hrtime.bigint() >= until) return this.queryStatus();
+      // 只延续原来明确在建的轮询，不带回旧进度、路径、片段或成功标志。
+      const empty = { reason: "index-updating", working: true, requestGeneration: proof.serial,
+        currentGeneration: proof.serial + 1, hits: [], errors: [] };
+      updates.set(empty, receipt);
+      return empty;
+    }
     if (!denied) return this.queryStatus();
     if (denied.size) {
+      receipt.observed = false;
       data.hits = data.hits.filter((h) => !denied.has(h.key));
       data.errors = data.errors.filter((e) => !denied.has(e.key));
       for (const key of denied)
@@ -1477,7 +1538,9 @@ class ContentIndex {
     for (const s of suffixes)
       try {
         size += check(cache + s).size;
-      } catch {}
+      } catch (e) {
+        if (e.code !== "ENOENT" && receipts.has(result)) receipts.get(result).observed = false;
+      }
     let awaiting = false,
       reason;
     try {
@@ -1562,7 +1625,7 @@ class ContentIndex {
       const scope = this.queryScope(),
         digest = this.digest,
         generation = Atomics.load(this.epoch, 0),
-        ticket = this.publication;
+        ticket = this.publication, session = this.publicationSession;
       // 维护回执不能替代业务回包。按发出时的状态区分首查屏障与就绪后的单条请求。
       const startup = !this.maintained;
       const cancel =
@@ -1602,7 +1665,8 @@ class ContentIndex {
             scope,
             digest,
             generation,
-            partition: scope.partition,
+            partition: scope.partition, until, session,
+            observed: typeof message.q === "string" && observedBuild(result, proof),
           });
         resolve(result);
       });

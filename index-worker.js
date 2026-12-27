@@ -190,6 +190,26 @@ function protectedRun(fn) {
 }
 // 共享格只用于否决，过期后不归零。换轮同键的后继有自己的活动对象和票。
 const receiptFlags = new WeakMap();
+// 选择号在事务前推进，回滚也会变。只给同一票、同一镜像上的在建查询留一份非授权通知。
+const watches = new WeakMap();
+const expectedIssue = error => /^仅可按文件名搜索，请用可信软件另存为 (DOCX|XLSX)$/.test(error);
+function buildStamp() {
+  // 提示核验失败应撤下提示，不改变原来的事务、故障和退场路径。
+  try { return guard.cacheStamp(cache); } catch { return null; }
+}
+function watchBuild(proof, result) {
+  if (!proof || result.working !== true || !Number.isSafeInteger(proof.serial) || proof.serial <= 0 ||
+      result.errors.some(e => !expectedIssue(e.error))) return;
+  const image = proof.image ?? buildStamp();
+  if (!image) return;
+  let watch = watches.get(ticket);
+  if (!watch || watch.serial !== proof.serial || watch.image !== image) {
+    watch = { serial: proof.serial, image, signal: new Int32Array(new SharedArrayBuffer(36)) };
+    watches.set(ticket, watch);
+  }
+  // 只在原连接内部核对答复，动态的普通进度位随提取结束失效，不参与摘要。
+  proof.advance = { signal: watch.signal, check: hash([result, { ...proof, progress: undefined }]) };
+}
 function receiptFlag(owner) {
   let flag = receiptFlags.get(owner);
   if (!flag) {
@@ -927,7 +947,11 @@ async function pump() {
       refreshing.delete(key);
       continue;
     }
-    writing(f.generation, () => {
+    const watch = watches.get(owner);
+    watches.delete(owner);
+    const watched = watch && watch.serial === Atomics.load(owner.choices, 0) &&
+      watch.image === buildStamp();
+    const committed = writing(f.generation, () => {
       // 首次提交只持久化不可选的尝试。外部换登记即便越过末检也不会替换已有选择。
       if (!ticket || !live()) return;
       const issue = reason || (partial ? partialMessage(pages) : "");
@@ -1019,7 +1043,16 @@ async function pump() {
       refreshing.delete(key);
       records.set(key, { stamp: f.stamp, error: issue, attempt,
         unconfirmed: managed && !!issue });
+      return !issue || expectedIssue(issue);
     });
+    // 两次提交和原持有均已退出。先发布末戳，最后才公布一次推进，任何未决都不发通知。
+    if (watched && committed === true && owner === ticket && !owner.invalid && fresh(f.generation) &&
+        !Atomics.load(owner.dispute, 0) && Atomics.load(owner.choices, 0) === watch.serial + 1) {
+      const image = buildStamp();
+      if (!image) continue;
+      new Uint8Array(watch.signal.buffer, 4).set(Buffer.from(image, "hex"));
+      Atomics.store(watch.signal, 0, watch.serial + 1);
+    }
   }
 }
 function query(q) {
@@ -1323,6 +1356,7 @@ function receive({
           proof?.sources.some(s => !piece(active.get(s.key), "retain", () => {}))) ||
           !current() || Atomics.load(ticket.dispute, 0))
         return reply({ id, result: denied });
+      if (typeof q === "string") watchBuild(proof, result);
       reply({ id, result, proof });
     });
   }

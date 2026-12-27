@@ -1529,7 +1529,12 @@ let lookupToken = 0,
   queryIssued = 0,
   queryApplied = 0;
 const lookupDetails = new WeakMap();
-const blockedQuery = (r) => r.failed || r.paused || r.awaiting || r.residual;
+// 只有原协议的空提示可以补查。它始终是不可用的读结果，不能据此保留详情或旧片段。
+const updatingIndex = r => r?.reason === "index-updating" && r.working === true && Object.keys(r).length === 6 &&
+  Number.isSafeInteger(r.requestGeneration) && r.requestGeneration > 0 &&
+  r.currentGeneration === r.requestGeneration + 1 && r.currentGeneration <= 0x7fffffff &&
+  Array.isArray(r.hits) && !r.hits.length && Array.isArray(r.errors) && !r.errors.length;
+const blockedQuery = (r) => r.reason !== undefined || r.failed || r.paused || r.awaiting || r.residual;
 // 计入数排除部分待核记录。只有本轮查询明确还有工作，才安排下一次检查。
 const queryWorking = (r) => !blockedQuery(r) && r.working === true;
 function validProgress(r) {
@@ -1786,7 +1791,7 @@ async function retrySearchIndex(arg) {
   else retry.recheck?.();
   if (settingsView?.attached()) refreshSettingsStatus();
 }
-function lookup(afterRetry = false, retryNotice = "", delayed = false) {
+function lookup(afterRetry = false, retryNotice = "", delayed = false, updates = 0) {
   const input = $("q");
   if (switching || !accessToken || !input || input.isConnected === false) return;
   const session = accessToken,
@@ -1807,7 +1812,9 @@ function lookup(afterRetry = false, retryNotice = "", delayed = false) {
     });
     return;
   }
-  const token = ++lookupToken,
+  // 撤权通知也会进入这里。没有当前清单时先撤下旧片段，不能继续安排读取。
+  if (typeof settings === "undefined" || !settings) return clearFailedSearch();
+  const token = ++lookupToken, generation = indexGeneration, db = settings, rev = db.rev,
     q = value.trim().toLowerCase();
   if ($("indexState").contains(document.activeElement)) input.focus();
   $("indexState").innerHTML = "";
@@ -1822,7 +1829,16 @@ function lookup(afterRetry = false, retryNotice = "", delayed = false) {
       input !== $("q") ||
       input.isConnected === false ||
       input.value !== value;
+    const changed = () => stale() || modal !== "search" || generation !== indexGeneration ||
+      settings !== db || rev !== settings.rev || stoppingHere.has(session) || retryingHere.has(session);
     if (stale()) return;
+    if (updates && changed()) {
+      if (modal === "search") {
+        clearFailedSearch();
+        renderLookup(q, { failed: true });
+      }
+      return;
+    }
     const accept = beginSearchRead(input);
     const retry = retryingHere.get(session);
     let result;
@@ -1834,6 +1850,18 @@ function lookup(afterRetry = false, retryNotice = "", delayed = false) {
       return;
     }
     if (!accept(result)) return;
+    if (updatingIndex(result)) {
+      if (changed() || updates >= 2) {
+        clearFailedSearch();
+        renderLookup(q, { failed: true });
+        return;
+      }
+      // 此页同词总共只补查两次，普通 working 回包仍按原节奏继续轮询。
+      updates++;
+      renderLookup(q, result);
+      lookupTimer = setTimeout(refresh, 450);
+      return;
+    }
     // 提示只跟随本次查询。换词、禁读或切库均不能把旧回执带回。
     if (blockedQuery(result)) retryNotice = "";
     renderLookup(q, result, retryNotice);
@@ -1875,6 +1903,13 @@ function renderLookup(q, result, retryNotice = "") {
   const wait = retryingHere.has(accessToken)
     ? '<div id="retryWait" role="status"></div>'
     : "";
+  if (updatingIndex(result)) {
+    if (focused) $("q").focus();
+    state.innerHTML = '<small role="status">索引更新中</small>';
+    renderMatches(q, new Map(), "可继续搜索资料和附件名。");
+    $("matches").setAttribute("aria-busy", "true");
+    return;
+  }
   if (blockedQuery(result)) {
     if (result.firstIndex===true && result.paused && !result.awaiting && !result.residual && !manual) {
       state.innerHTML = "<small>新库尚未开启本机索引。可在首次保存资料前选择重建。</small>" +

@@ -1978,8 +1978,19 @@ function refreshSettingsStatus() {
   bindRebuildControl("settingsRebuild");
   status.textContent = status.hasAttribute("aria-live") ? checkingRollback : "正在核对…";
   return call("indexStatus")
-    .then((r) => {
+    .then(async (r) => {
       if (!view.current()) return;
+      for (let count = 0; updatingIndex(r); count++) {
+        if (count >= 2 || stoppingHere.has(session) || retryingHere.has(session))
+          throw Error("状态不可用");
+        status.textContent = "索引更新中";
+        await new Promise(resolve => setTimeout(resolve, 450));
+        if (!view.current()) return;
+        if (stoppingHere.has(session) || retryingHere.has(session)) throw Error("状态不可用");
+        r = await call("indexStatus", undefined, session);
+        if (!view.current()) return;
+      }
+      if (r?.reason !== undefined) throw Error("状态不可用");
       cancelPending.hidden = r.awaiting !== true;
       // 旧问题只能先核销，不能当成新询问的确认令牌。
       for (const button of cancelPending.parentElement?.querySelectorAll?.('[data-a="pauseIndex"],[data-a="clearIndex"]') || [])
@@ -2415,7 +2426,8 @@ async function showDetail(id, attach = -1, occurrence = 0) {
     const k = group.findIndex(matches);
     if (k < 0) {
       // 原片段尚在时保留一次重绘。若早已换过列表，仅按这次有效工作位延迟回查。
-      if (!blocked && snippet.isConnected) lookup();
+      if (updatingIndex(result)) lookup(false, "", true, 1);
+      else if (!blocked && snippet.isConnected) lookup();
       else if (queryWorking(result)) lookup(false, "", true);
       else clearFailedSearch();
       renderLookup(input.value.trim().toLowerCase(), result);
