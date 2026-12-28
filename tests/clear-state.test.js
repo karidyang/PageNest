@@ -4088,3 +4088,146 @@ test("搜索原件：同件后发预览拒绝后，旧回执不能重新授票",
   assert(late.error && !late.ticket && !late.data);
   assert.deepEqual(v.calls, []);
 });
+
+// 测试宿主的登记和正文落在磁盘上，但原先两端没有争用同一个目录。
+// 用与发布助手 flock 互斥的 Darwin O_EXLOCK，固定答复早于退持的顺序，避免靠延时碰运气。
+function previewLock(root) {
+  const fs = require("node:fs");
+  if (process.platform === "darwin") {
+    const c = fs.constants, exclusive = 0x20;
+    const fd = fs.openSync(root, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_NONBLOCK | exclusive);
+    return () => fs.closeSync(fd);
+  }
+  const path = join(root, ".preview-lock");
+  const fd = fs.openSync(path, "wx", 0o600);
+  return () => { fs.closeSync(fd); fs.rmSync(path, { force: true }); };
+}
+
+async function heldPreview(t, names, selected, search, interrupt) {
+  const v = await originalFixture(t, names);
+  await waitOriginalText(v);
+  const { host, i, lib, ctx } = v;
+  const request = searchRequest(v, selected);
+  if (!search) delete request.search;
+  const before = require("../guard").registration(i.profile, lib);
+  const original = i.request.bind(i), current = host.guard.indexCurrent;
+  const turn = ctx.guard.orderTurn;
+  let outstanding, returned, deadline, attempts = 0, waited = 0, injected = false;
+  // 给真实工作线程的原回执增加一个尚未结束的持有期，不替换原回执或跳过逐件核验。
+  i.request = async (...args) => {
+    const reply = await original(...args);
+    if (!args[0].validate) return reply;
+    assert.equal(args[0].validate, request.key);
+    assert.equal(reply.valid, true);
+    attempts++;
+    deadline = args[3];
+    outstanding = previewLock(i.profile);
+    assert.throws(() => previewLock(i.profile), { code: process.platform === "darwin" ? "EAGAIN" : "EEXIST" });
+    returned = new Promise(resolve => setImmediate(() => {
+      outstanding();
+      outstanding = null;
+      resolve();
+    }));
+    return reply;
+  };
+  host.guard.indexCurrent = (...args) => {
+    if (!attempts) return current(...args);
+    const leave = previewLock(i.profile);
+    try { return current(...args); }
+    finally { leave(); }
+  };
+  ctx.guard.orderTurn = async (until, urgent) => {
+    if (returned) {
+      assert(outstanding);
+      assert.equal(typeof deadline, "bigint");
+      assert.equal(until, deadline);
+      assert(!urgent);
+      waited++;
+      await returned;
+      assert.equal(require("../guard").registration(i.profile, lib).stamp, before.stamp);
+      if (interrupt) {
+        await interrupt(v, request);
+        injected = true;
+      }
+    }
+    return turn(deadline && v.expired ? 0n : until, urgent);
+  };
+  const result = await v.c.call("preview", request);
+  await returned;
+  assert.equal(attempts, 1);
+  assert.equal(waited, 1);
+  assert.deepEqual(v.calls, []);
+  if (interrupt) {
+    assert(injected);
+    assert(result.error);
+    assert(!result.data && !result.ticket && !result.stamp);
+  } else {
+    assert.equal(result.data, "原件正文");
+    assert.equal(!!result.ticket, search);
+    if (search) assert(result.stamp);
+  }
+}
+
+test("预览退持：单件 TXT 验证早答后在原期限内复核", async t => {
+  await heldPreview(t, ["单件.txt"], 0, false);
+});
+test("预览退持：MD 与 TXT 混合库逐件重核 Markdown", async t => {
+  await heldPreview(t, ["原件.txt", "文稿.md", "其他.txt"], 1, false);
+});
+test("预览退持：正文搜索命中经过原回执复核才能授票", async t => {
+  await heldPreview(t, ["图.png", "末段.txt"], 1, true);
+});
+test("预览退持：让路时撤销发布代次不返回正文或搜索票", async t => {
+  await heldPreview(t, ["资料.txt"], 0, true, v => v.i.suspend());
+});
+test("预览退持：真实清空完成后不得复用已退线程的答复", async t => {
+  await heldPreview(t, ["资料.md"], 0, true, v => v.host.clear());
+});
+test("预览退持：换库和会话更新后原件不能接收旧答复", async t => {
+  await heldPreview(t, ["资料.txt"], 0, false, async v => {
+    v.ctx.lib = await require("../library").Library.create(join(v.root, "新库"), "other");
+    v.ctx.accessToken = "new";
+  });
+});
+test("预览退持：预览前同长篡改一个字节不能通过整件验真", async t => {
+  await heldPreview(t, ["资料.txt"], 0, true, async v => {
+    const file = await v.lib.file(v.lib.db.items[0].files[0]);
+    const bytes = await v.fs.readFile(file);
+    bytes[0] ^= 1;
+    await v.fs.writeFile(file, bytes);
+  });
+});
+test("预览退持：再次取得目录顺序失败时不返正文也不补票", async t => {
+  await heldPreview(t, ["资料.md"], 0, true, v => { v.expired = true; });
+});
+test("预览退持：登记被同字节新节点替换时拒绝原文", async t => {
+  await heldPreview(t, ["资料.txt"], 0, false, async v => {
+    const path = join(v.i.profile, "location-v2.json");
+    await v.fs.writeFile(path + ".new", await v.fs.readFile(path), { flag: "wx", mode: 0o600 });
+    await v.fs.rename(path + ".new", path);
+  });
+});
+
+test("预览退持：目录被另一独立引用抢占时拒绝读取", async t => {
+  await heldPreview(t, ["资料.txt"], 0, true, v => {
+    const leave = previewLock(v.i.profile);
+    t.after(leave);
+  });
+});
+test("预览退持：整读后回执被撤销不能把已读字节交给搜索面板", async t => {
+  let read = false;
+  await heldPreview(t, ["资料.md"], 0, true, v => {
+    const preview = v.i.preview.bind(v.i);
+    v.i.preview = (...args) => {
+      const data = preview(...args);
+      read = data?.toString() === "原件正文";
+      v.i.suspend();
+      return data;
+    };
+  });
+  assert(read);
+});
+
+test("预览退持：停建完成后原回执不可再用于搜索", async t => {
+  await heldPreview(t, ["资料.txt"], 0, true, v => v.host.clear(false));
+});
