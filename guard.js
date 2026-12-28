@@ -96,8 +96,10 @@ function bytes(root, f) {
 }
 // 线程已在受保护的文件描述符上核过全文哈希。只传递核验对象的身份，
 // 消费时重新打开核对权限和连续性，避免在主线程重复整读大附件。
-function sourceIdentity(root, key, name) {
-  return sourceFacts(root, key, name).identity;
+function sourceIdentity(root, key, name, expectedSize) {
+  const facts = sourceFacts(root, key, name);
+  if (expectedSize !== undefined) check(facts.size === expectedSize);
+  return facts.identity;
 }
 function sourceFacts(root, key, name) {
   const files = join(root, "files"),

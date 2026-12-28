@@ -846,11 +846,12 @@ async function upgrade(source, parent, p, authorize, witness) {
     proof,
   );
 }
-async function exportFile(source, target, expected) {
+async function exportFile(source, target, expected, beforeCopy) {
   const parent = await metadata.realpath(dirname(target));
   await outsideLibraries(parent);
   const out = join(parent, require("node:path").basename(target));
   ensure(!(await exists(out)), "另存位置已存在，拒绝覆盖");
+  beforeCopy?.();
   ensure(
     (await stream(source, out)) === expected,
     "导出时原件有变化，请核对副本",

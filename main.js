@@ -591,65 +591,21 @@ async function dispatch(cmd, a, states) {
       );
       return;
     }
-    case "reveal":
-    case "openFile":
-    case "export":
     case "relink": {
       const f = findFile(a);
-      if (cmd === "relink") {
-        const src = await select("选择内容与原件一致的文件", false);
-        if (!src) return;
-        ensure((await stream(src)) === f.hash, "文件内容不一致，无法关联");
-        const dest = await lib.file(f).catch(async (e) => {
-          if (e.code !== "ENOENT") throw e;
-          return lib.file(f, true);
-        });
-        ensure(
-          !(await exists(dest)),
-          "库内文件仍然存在，请先在文件管理器核对并移开异常文件",
-        );
-        await fs.copyFile(src, dest, 1);
-        await lib.verify(f);
-        return;
-      }
-      const p = await lib.file(f);
-      if (cmd === "reveal") {
-        shell.showItemInFolder(p);
-        return;
-      }
-      await lib.verify(f);
-      if (cmd === "export") {
-        const { filePath } = await dialog.showSaveDialog(win, {
-          defaultPath: f.name,
-        });
-        if (filePath) await protection.exportFile(p, filePath, f.hash);
-        return;
-      }
+      const src = await select("选择内容与原件一致的文件", false);
+      if (!src) return;
+      ensure((await stream(src)) === f.hash, "文件内容不一致，无法关联");
+      const dest = await lib.file(f).catch(async (e) => {
+        if (e.code !== "ENOENT") throw e;
+        return lib.file(f, true);
+      });
       ensure(
-        /\.(pdf|docx?|xlsx?|pptx?|csv|txt|md|markdown|png|gif|jpe?g|webp|bmp|avif|heic|rtf|odt|ods|odp|zip|mp4|mp3|mov|wav)$/i.test(
-          f.name,
-        ),
-        "为安全起见，该类型请在文件管理器中核对",
+        !(await exists(dest)),
+        "库内文件仍然存在，请先在文件管理器核对并移开异常文件",
       );
-      if (
-        /\.(ppt|csv)$/i.test(f.name) &&
-        !(await confirm(
-          "请确认文档来源可信",
-          "外部程序可能处理宏或公式，请勿启用不明内容。",
-        ))
-      )
-        return;
-      ensure(!/\.(doc|xls)$/i.test(f.name), "请用可信软件另存为 DOCX 或 XLSX");
-      const header = await fs.open(p, "r");
-      try {
-        const buf = Buffer.alloc(8);
-        await header.read(buf);
-        ensure(buf.toString("hex") !== "d0cf11e0a1b11ae1", "旧版文档请先转换");
-      } finally {
-        await header.close();
-      }
-      const error = await shell.openPath(p);
-      ensure(!error, "无法打开文件，请检查默认应用或在文件管理器中显示");
+      await fs.copyFile(src, dest, 1);
+      await lib.verify(f);
       return;
     }
     case "purge": {
@@ -1335,7 +1291,7 @@ const userRebuild = require("./rebuild-action.cjs").create();
 const shellURL = require("node:url").pathToFileURL(join(__dirname, "index.html")).href;
 // 帧令牌不能独自证明文档没换过。导航即撤销在途查询，同页并发共享这一个标记。
 let queryPage = Symbol();
-function invalidateQueryPage() { queryPage = Symbol(); }
+function invalidateQueryPage() { queryPage = Symbol(); originalView = undefined; }
 function inShell(e, frame) {
   const sender = win?.webContents;
   return !!sender && !win.isDestroyed() && !sender.isDestroyed() && !sender.isCrashed() &&
@@ -1381,9 +1337,194 @@ ipcMain.handle("local-rebuild-activate", (e, entry, session, request, notice) =>
       });
   } catch { return { error:"重建入口已失效，请核对当前库和索引状态" }; }
 });
+// 只有隔离预加载在原卡片的真实点击中发起查询。许可只归当前窗口的
+// 这一份详情，不能把路径、清单或排序持有交给页面，也不能跨等待借用持有。
+let originalView;
+const originalChanged = "当前附件或权限已变化，请重新选择资料";
+function checkOriginalView(view, e) {
+  const { owner, db, index, frame, session, registration, route } = view;
+  ensure(originalView === view && !closing && win === view.window && inShell(e, frame) &&
+    typeof view.frameToken === "string" && view.frameToken.trim() &&
+    frame.frameToken === view.frameToken && queryPage === view.page &&
+    currentSession(session) && lib === owner && owner.root === view.root && owner.db === db &&
+    owner.secret === view.secret && db.rev === view.rev && content === index && index.profile === config &&
+    index.publicationSession === view.publish && index.sameQuery(view.round) &&
+    index.publication === view.publication && !handoffs.has(index.paths(owner).stop), originalChanged);
+  guard.requireOrder(config);
+  const now = hash(guard.registration(config, owner));
+  const policy = index.originalRoute(owner);
+  ensure(["untracked", "cleared", "unsynced", "preview"].includes(policy) &&
+    (!route || (route === policy && registration === now)), originalChanged);
+  return { route: policy, registration: now };
+}
+function originalIdentity(view, f) {
+  const { record, db, owner } = view;
+  ensure(!record.deleted && db.items.includes(record) && record.files.includes(f) &&
+    /^[a-f0-9]{64}$/.test(f.hash) && Number.isSafeInteger(f.size) && f.size >= 0 &&
+    activeFile(f.key, view.session, view.rev) === f, originalChanged);
+  return guard.sourceIdentity(owner.root, f.key, f.name, f.size);
+}
+function beginOriginalView(e, arg, session) {
+  const owner = lib, index = content, db = owner.db, frame = e.senderFrame;
+  const record = db.items.find(r => r.id === arg.id);
+  ensure(!busy && currentSession(session) && inShell(e, frame) && record && !record.deleted &&
+    arg.rev === db.rev && record.files.length && Array.isArray(arg.files) && arg.files.length === record.files.length &&
+    record.files.every((f, i) => f.key === arg.files[i].key && f.hash === arg.files[i].hash), originalChanged);
+  return originalView = {
+    owner, db, record, index, frame, session, window: win, frameToken: frame.frameToken,
+    page: queryPage, root: owner.root, secret: owner.secret, rev: db.rev, round: index.queryScope(),
+    publish: index.publicationSession, publication: index.publication,
+    ticket: randomUUID(), files: new Map(),
+  };
+}
+// 收藏会更新版次和登记，旧票立即失效。连续性摘要只能进一步否决换件或策略改变，
+// 不能拿它代替新一轮登记、发布与节点检查，也不能凭它执行系统动作。
+function originalEntry(view, f, prior) {
+  const identity = originalIdentity(view, f);
+  const stamp = hash([view.session, view.frameToken, view.route, view.record.id, f.key, f.hash, identity]);
+  ensure(prior === undefined || prior === stamp, originalChanged);
+  return { f, identity, stamp };
+}
+async function fileAccess(e, arg, session) {
+  originalView = undefined;
+  try {
+    const view = beginOriginalView(e, arg, session);
+    await guard.orderTurn();
+    ensure(!busy, originalChanged);
+    Object.assign(view, checkOriginalView(view, e));
+    const files = view.record.files.map((f, i) => {
+      try {
+        const entry = originalEntry(view, f, arg.files[i].prior);
+        view.files.set(f.key, entry);
+        return { key: f.key, stamp: entry.stamp, mode: view.route === "preview" ? "preview" : "file-actions-only" };
+      } catch { return { key: f.key, mode: "deny" }; }
+    });
+    checkOriginalView(view, e);
+    return { data: { ticket: view.ticket, files } };
+  } catch { return { data: { mode: "deny" } }; }
+}
+// 搜索没有仅操作模式。先保留这一面板的身份，再走原预览的完整读取核验。
+// 未展开、已撤回、失败或乱序答复的附件均不写入可操作集合。
+async function searchPreview(e, arg, session) {
+  const denied = { error: "索引已停用，不能读取附件预览" };
+  try {
+    const { key, token, rev, search } = arg;
+    ensure(token === session && rev === search.rev && typeof search.panel === "string" &&
+      search.panel.length === 36, originalChanged);
+    let view = originalView;
+    if (!view || view.search !== search.panel) {
+      view = beginOriginalView(e, search, session);
+      view.search = search.panel;
+      view.previews = new Map();
+    }
+    const { record } = view;
+    ensure(view.session === session && view.rev === rev && record.id === search.id, originalChanged);
+    const i = record.files.findIndex(f => f.key === key);
+    ensure(i >= 0 && search.files[i].key === key && search.files[i].hash === record.files[i].hash, originalChanged);
+    // 同件上的后发否决不能被旧预览的迟到成功覆盖。
+    const f = record.files[i], attempt = Symbol();
+    view.previews.set(key, attempt);
+    view.files.delete(key);
+    await guard.orderTurn();
+    if (view.previews.get(key) !== attempt) return { error: "附件已变化" };
+    Object.assign(view, checkOriginalView(view, e));
+    if (view.route !== "preview") return denied;
+    const entry = originalEntry(view, f, search.files[i].prior);
+    const reply = await libraryRequest(e, "preview", { key, token, rev }, session);
+    if (reply.error) return reply;
+    checkOriginalView(view, e);
+    if (view.previews.get(key) !== attempt || originalIdentity(view, f) !== entry.identity)
+      return { error: "附件已变化" };
+    view.files.set(key, entry);
+    return { data: reply.data, ticket: view.ticket, stamp: entry.stamp };
+  } catch { return denied; }
+}
+async function useOriginal(e, cmd, arg, session) {
+  const view = originalView;
+  const entry = view?.files.get(arg?.key);
+  if (!entry || !view.route || view.ticket !== arg.ticket || session !== view.session)
+    return { error: originalChanged };
+  if (busy) return { error: "请等待当前任务结束" };
+  busy = true;
+  const { f, identity } = entry;
+  const check = () => {
+    checkOriginalView(view, e);
+    ensure(view.files.get(f.key) === entry && originalIdentity(view, f) === identity, originalChanged);
+  };
+  let verifying = false;
+  try {
+    await guard.orderTurn();
+    check();
+    let target;
+    if (cmd === "export") {
+      target = (await dialog.showSaveDialog(win, { defaultPath: f.name })).filePath;
+      if (!target) return { data: undefined };
+    }
+    if (cmd === "openFile") {
+      ensure(
+        /\.(pdf|docx?|xlsx?|pptx?|csv|txt|md|markdown|png|gif|jpe?g|webp|bmp|avif|heic|rtf|odt|ods|odp|zip|mp4|mp3|mov|wav)$/i.test(
+          f.name,
+        ),
+        "为安全起见，该类型请在文件管理器中核对",
+      );
+      if (
+        /\.(ppt|csv)$/i.test(f.name) &&
+        !(await confirm(
+          "请确认文档来源可信",
+          "外部程序可能处理宏或公式，请勿启用不明内容。",
+        ))
+      )
+        return { data: undefined };
+      ensure(!/\.(doc|xls)$/i.test(f.name), "请用可信软件另存为 DOCX 或 XLSX");
+    }
+    // 确认框和另存选择都可能跨越换件。先重验，再整读，最后同步核回
+    // 主帧、清单、代次和同一节点，才允许把路径交给系统。
+    check();
+    verifying = true;
+    const p = await view.owner.verify(f);
+    verifying = false;
+    check();
+    if (cmd === "reveal") shell.showItemInFolder(p);
+    else if (cmd === "export") await protection.exportFile(p, target, f.hash, check);
+    else {
+      const header = await fs.open(p, "r");
+      try {
+        const buf = Buffer.alloc(8);
+        const { bytesRead } = await header.read(buf);
+        ensure(bytesRead === Math.min(8, f.size), originalChanged);
+        ensure(buf.toString("hex") !== "d0cf11e0a1b11ae1", "旧版文档请先转换");
+      } finally {
+        await header.close();
+      }
+      check();
+      const error = await shell.openPath(p).catch(() => true);
+      ensure(!error, "无法打开文件，请检查默认应用或在文件管理器中显示");
+    }
+    return { data: undefined };
+  } catch (error) {
+    // 单件内容异常只撤本件。同一资料的其他文件仍须各自核回，整库失权优先。
+    try { checkOriginalView(view, e); }
+    catch { return { error: originalChanged }; }
+    try {
+      if (verifying || originalIdentity(view, f) !== identity) throw Error();
+    } catch {
+      view.files.delete(f.key);
+      return { error: "附件已变化，请重新核对原件" };
+    }
+    const reason = [
+      "无法打开文件，请检查默认应用或在文件管理器中显示",
+      "请用可信软件另存为 DOCX 或 XLSX", "旧版文档请先转换",
+      "为安全起见，该类型请在文件管理器中核对", "另存位置已存在，拒绝覆盖",
+    ].includes(error?.message) ? error.message : "文件操作失败，请检查附件或目标位置";
+    return { error: reason };
+  } finally {
+    busy = false;
+  }
+}
 // 普通桥只转原三个参数，页面不能自行提交重建，也无法把动作塞进附加参数。
 ipcMain.handle("library", (e, cmd, arg, session) =>
-  cmd === "revokeIndex" ? {error:"无此用户操作"} : cmd === "rebuildIndex" ? { error:"请从当前重建入口操作" } : libraryRequest(e,cmd,arg,session));
+  cmd === "revokeIndex" ? {error:"无此用户操作"} : cmd === "rebuildIndex" ? { error:"请从当前重建入口操作" } :
+  cmd === "preview" && arg?.search ? searchPreview(e, arg, session) : libraryRequest(e,cmd,arg,session));
 async function libraryRequest(e, cmd, arg, session, action) {
   // 设置快照也含本库位置和进度，等待期间换文档后不能交给后继页面。
   const querying = cmd === "contentQuery" || cmd === "indexStatus";
@@ -1403,6 +1544,15 @@ async function libraryRequest(e, cmd, arg, session, action) {
     )
   )
     return { error: sessionError };
+  // 原件操作不能进入通用 finally，避免只读动作触发同步或续建。
+  if (cmd === "fileAccess") return fileAccess(e, arg, session);
+  if (cmd === "fileDismiss") {
+    if (originalView?.ticket === arg && originalView?.session === session)
+      originalView = undefined;
+    return { data: undefined };
+  }
+  if (cmd === "openFile" || cmd === "reveal" || cmd === "export")
+    return useOriginal(e, cmd, arg, session);
   // 原生选择框可能在收集页仍有未保存内容时被触发，激活前必须保留原会话。
   if (transition && lib && dirty) return { error: "请先保存或取消当前收集" };
   if (querying) try {

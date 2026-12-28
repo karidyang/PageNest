@@ -672,6 +672,37 @@ class ContentIndex {
         this.awaitingRetry.has(stop) || (dispute && Atomics.load(dispute, 0)) || this.blocked(lib)) return false;
     return true;
   }
+  // 只查当下登记，不发起同步或重建。停建和未建都要有各自的正证，
+  // 不能把任意一次 blocked、缺件或主机异常解释成可操作原件。
+  originalRoute(lib) {
+    const { id, stop, dir, legacy, cancelling } = this.paths(lib);
+    const dispute = this.disputes.get(id);
+    if (this.lib !== lib || !this.publishing || !this.publicationSession?.(lib) ||
+        this.closing || this.closeFailure || this.stopping || this.starting || this.resetting ||
+        this.temporaryJobs.size || this.failures.has(stop) || this.unavailable.has(stop) ||
+        this.awaitingRetry.has(stop) || this.isolated.has(stop) || (dispute && Atomics.load(dispute, 0)) ||
+        !this.liveCache(stop) || !this.priorIntact(lib) || lib.db.stage || lib.db.garbage ||
+        present(cancelling) || suffixes.some(s => present(legacy + s)) ||
+        (this.epoch?.length > 1 && Atomics.load(this.epoch, 1) < 0)) return;
+    const state = this.stopState(lib);
+    if (state && state !== "paused" && state !== "found-v1") return;
+    if (!state && this.foundingRoute(lib) === "found") {
+      if (this.rev == null && !this.publication && check(dir, true) &&
+          !fs.readdirSync(dir).length) return "untracked";
+      return;
+    }
+    const route = this.rebuildRoute(lib);
+    if (route === "cleared") {
+      if (state === "paused" && this.rev == null && !this.publication &&
+          check(dir, true) && !fs.readdirSync(dir).length) return "cleared";
+      return;
+    }
+    if ((route !== "managed" && route !== "ordinary") || this.blocked(lib) ||
+        this.localMode(lib) !== route) return;
+    if (this.rev === null && route === "managed" && !this.live && !this.worker && !this.publication)
+      return "unsynced";
+    if (this.rev === lib.db.rev && this.rev !== null && this.canPublish()) return "preview";
+  }
   foundingRoute(lib) {
     const {stop}=this.paths(lib);
     if (this.lib===lib && !this.worker && !this.live && !this.temporaryJobs.size && !this.stopping &&

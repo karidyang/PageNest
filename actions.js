@@ -563,11 +563,11 @@ async function extra(cmd, x) {
         await call("revealLib");
         break;
       }
-      return call(cmd, x);
+      return openAttachment(x, cmd);
     case "openFile":
-      return openAttachment(x);
-    case "source":
     case "export":
+      return openAttachment(x, cmd);
+    case "source":
       await call(cmd, x);
       break;
     case "relink":
@@ -596,7 +596,7 @@ async function extra(cmd, x) {
   }
 }
 const opening = new WeakMap();
-async function openAttachment(key) {
+async function openAttachment(key, cmd) {
   const record = get(working), session = accessToken, rev = settings.rev;
   const status = $("fileError-" + key);
   if (modal !== "detail" || !status?.isConnected || !record?.files.some(f => f.key === key))
@@ -606,14 +606,28 @@ async function openAttachment(key) {
   opening.set(status, request);
   status.textContent = "";
   try {
-    await call("openFile", key, session);
+    await call(cmd, key, session);
   } catch (error) {
     if (switching || session !== accessToken || rev !== settings.rev ||
         modal !== "detail" || get(working) !== record || !status.isConnected ||
         status !== $("fileError-" + key) || opening.get(status) !== request) return;
     // 系统异常可能附带本地路径，只呈现可直接指导操作的提示。
     const reason = error?.message;
+    if (reason === "当前附件或权限已变化，请重新选择资料") {
+      revokeIndexView();
+      detailNotice(reason);
+      return;
+    }
+    if (reason === "附件已变化，请重新核对原件") {
+      const body = $("file-" + key);
+      body.replaceChildren();
+      for (const button of body.closest("details").querySelectorAll(".file-actions button"))
+        button.disabled = true;
+    }
     status.textContent = [
+      "附件已变化，请重新核对原件",
+      "文件操作失败，请检查附件或目标位置",
+      "另存位置已存在，拒绝覆盖",
       "无法打开文件，请检查默认应用或在文件管理器中显示",
       "请用可信软件另存为 DOCX 或 XLSX",
       "旧版文档请先转换",
@@ -734,7 +748,7 @@ desktop.indexDisabled((stamp) => {
   if (revoked && settingsView?.attached())
     refreshSettingsStatus();
 });
-function loadAttachments(r, ordinary = false) {
+function loadAttachments(r, ordinary = false, access, duplicate = false) {
   // 延迟展开属于建卡时的会话，不能在 toggle 到达时借用新库对同名键的权限。
   const generation = previewGeneration,
     index = indexGeneration,
@@ -762,10 +776,32 @@ function loadAttachments(r, ordinary = false) {
       const writable = () => el.isConnected && el === $("file-" + key);
       if (staleOwner() || !writable()) return;
       try {
+        // 核准答复只属于本次点击创建的面板。明确禁读仍走原有撤回，
+        // 绝不在 preview 拒绝之后补取原件许可或改读图片。
+        let mode;
+        if (access) {
+          const choices = await access;
+          if (staleOwner() || !writable()) return;
+          mode = Array.isArray(choices) && choices.find(v => v?.key === key)?.mode;
+          if (mode !== "preview" && mode !== "file-actions-only") {
+            el.setAttribute?.("role", "status");
+            el.textContent = "当前附件或权限无法核实，请核对资料库后重新选择。";
+            return;
+          }
+          if (mode === "file-actions-only") {
+            for (const button of controls) button.disabled = false;
+            el.setAttribute?.("role", "status");
+            el.textContent = "本地索引未就绪，暂不显示应用内预览，可直接用系统默认应用打开原件。";
+            return;
+          }
+        }
         // 普通文件的示意图只使用清单字段。搜索结果、正文和图片仍需独立核权。
         const metadataOnly = ordinary && detail && !r.deleted && !isText(f.name) && !isImg(f.name);
         const t = metadataOnly ? undefined : await call("preview", { key: f.key, token, rev });
         if (staleOwner() || !writable()) return;
+        if (mode === "preview" || (!ordinary && !r.deleted && detail && desktop.searchReady?.(key, token))) {
+          for (const button of controls) button.disabled = false;
+        }
         el.innerHTML = isText(f.name)
           ? textView(f.name, t)
           : isImg(f.name)
@@ -778,7 +814,7 @@ function loadAttachments(r, ordinary = false) {
             if (staleOwner() || !writable() || img !== el.querySelector("img"))
               return;
             panel.querySelector?.(".hitContext")?.remove();
-            el.textContent = "图片无法预览，请用系统打开";
+            el.textContent = "当前图片无法内览，可使用系统打开";
           };
       } catch (e) {
         if (staleOwner()) return;
@@ -811,6 +847,12 @@ function loadAttachments(r, ordinary = false) {
       }
     };
     const panel = el.closest("details");
+    const controls = panel.querySelectorAll?.(".file-actions button") || [];
+    for (const button of controls) button.disabled = true;
+    if (duplicate) {
+      el.textContent = "请先点击“核验并启用原件操作”。";
+      continue;
+    }
     if (panel.open) load();
     else panel.addEventListener("toggle", load, { once: true });
   }
@@ -867,8 +909,7 @@ async function addFiles(fs) {
             arr.length === 1 && loading.get(box) === 1 && !issues.textContent
           ) {
             closeDialog();
-            showDetail(f.owner);
-            msg("已在资料库中，可直接移动资料");
+            showDetail(f.owner, -1, 0, undefined, true);
             return;
           }
           throw Error("已在资料库中，可直接移动资料");
@@ -1661,6 +1702,7 @@ function reviewDetail(view, result) {
     message.id = "file-" + key;
     message.className = "liberr";
     message.textContent = error;
+    for (const button of panel.querySelectorAll?.(".file-actions button") || []) button.disabled = true;
     body.replaceWith(message);
     withdrawnPreviews.set(body, message);
   }

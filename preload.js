@@ -128,12 +128,211 @@ window.addEventListener("click", e => {
     () => ipcRenderer.invoke("local-rebuild-activate", v.entry, v.session, v.request, version));
 }, true);
 
+// 入口来源和系统动作均由隔离世界观察，页面不能通过普通参数声明“已点击”。
+// 搜索只能沿同步预览逐件核准，收藏只交接核对依据，不交接任何操作票。
+const fileCommands = new Set(["openFile", "reveal", "export"]);
+const filePanels = new WeakMap(), details = new WeakMap();
+const currentPanel = () => window.document?.querySelector("#overlay > .cover > .form-detail > .full");
+const deniedFile = () => ({ error: "请从当前详情的附件按钮操作" });
+const isolated = () => process.isMainFrame && process.contextIsolated && process.sandboxed;
+let filePress, fileClick;
+function searchSelection() {
+  const list = document.querySelector("#overlay .form-search #matches");
+  const row = list?.querySelector('[data-a^="detail:"]');
+  if (!row) return;
+  return list.querySelector('[data-a^="hit:' + row.dataset.a.split(":")[1] + ':"]') || row;
+}
+function fileDown(e) {
+  filePress = fileClick = undefined;
+  if (!e.isTrusted || e.defaultPrevented || (e.type === "pointerdown" ? e.button || !e.isPrimary :
+      (e.key !== "Enter" && e.key !== " ") || e.repeat || e.isComposing ||
+      e.altKey || e.metaKey || e.ctrlKey || document.activeElement !== e.target)) return;
+  const enter = e.key === "Enter" && e.target.matches?.("#overlay .form-search #q");
+  const button = enter ? searchSelection() : e.target.closest?.("button[data-a]");
+  if (!button || button.matches(":disabled") || button.closest("[hidden],[inert],[aria-hidden=true]")) return;
+  const action = button.dataset.a, row = button.parentElement, panel = currentPanel();
+  if (/^(detail|hit):[0-9]+(:[0-9]+){0,2}$/.test(action) && button.closest("#overlay .form-search #matches")) {
+    const search = { button, action, start: e, id: Number(action.split(":")[1]), search: true };
+    if (enter) fileClick = { ...search, event: e };
+    else filePress = search;
+  } else if (action === "detail:" + row.dataset.id && row.matches("#body .entry, #body .tile") &&
+      !document.querySelector("#overlay .dialog")) {
+    filePress = { button, action, start: e, id: Number(row.dataset.id) };
+  } else if (panel?.contains(button) && (action === "fav:" + panel.dataset.record ||
+      action === "checkOriginal:" + panel.dataset.record)) {
+    filePress = { button, action, start: e, panel, id: Number(panel.dataset.record) };
+  } else if (fileCommands.has(action.split(":")[0]) &&
+      button.matches(".attdetail[open] > .file-actions > button")) {
+    const permit = filePanels.get(button);
+    if (permit?.action === action && permit.view.panel === panel && panel.contains(button))
+      filePress = { button, action, start: e, permit };
+  }
+}
+window.addEventListener("pointerdown", fileDown, true);
+window.addEventListener("keydown", fileDown, true);
+for (const type of ["blur", "pointercancel", "pagehide"])
+  window.addEventListener(type, () => { filePress = fileClick = undefined; });
+window.addEventListener("click", e => {
+  const p = filePress;
+  filePress = fileClick = undefined;
+  if (!p || !e.isTrusted || e.button || e.defaultPrevented || p.start.defaultPrevented ||
+      p.button !== e.target.closest?.("button[data-a]") || p.button.dataset.a !== p.action ||
+      p.button.closest("[hidden],[inert],[aria-hidden=true]") || !p.button.isConnected ||
+      (p.start.type === "pointerdown" ? e.detail < 1 || e.pointerId !== p.start.pointerId :
+        e.detail !== 0 || document.activeElement !== p.button)) return;
+  fileClick = { ...p, event: e };
+}, true);
+function takeClick() {
+  const p = fileClick;
+  fileClick = undefined;
+  if (isolated() && p?.event.eventPhase && !p.event.defaultPrevented &&
+      p.button.isConnected && p.button.dataset.a === p.action && !p.button.matches(":disabled")) return p;
+}
+function dismiss(view) {
+  view.closed = true;
+  if (view.ticket)
+    ipcRenderer.invoke("library", "fileDismiss", view.ticket, view.session).catch(() => {});
+}
+function attachPanel(panel, id, rev, session, files, prior) {
+  const view = { panel, session, id, rev, search: panel.hasAttribute("data-search"),
+    nonce: crypto.randomUUID(), stamps: new Map(),
+    files: files.map(({ key, hash }) => ({ key, hash, prior: prior?.get(key) })) };
+  details.set(panel, view);
+  const watch = new MutationObserver(() => {
+    if (panel.isConnected) return;
+    watch.disconnect();
+    dismiss(view);
+  });
+  watch.observe(document.getElementById("overlay"), { childList: true, subtree: true });
+  return view;
+}
+function current(view) {
+  return !!view && !view.closed && view.panel === currentPanel() && details.get(view.panel) === view &&
+    view.search === view.panel.hasAttribute("data-search") && view.panel.dataset.record === String(view.id) &&
+    view.panel.dataset.rev === String(view.rev);
+}
+// 搜索命中回查可能跨异步。只准一次绑定到同一记录紧接着生成的新面板，
+// 原对话框一旦被其他操作关闭，回执和页面保存的回调都不能重新使用。
+function prepareDetail(id, rev, session, files) {
+  if (!isolated() || !Number.isSafeInteger(id) || !Number.isSafeInteger(rev) ||
+      typeof session !== "string" || !session || !Array.isArray(files) || !files.length) return;
+  const old = currentPanel(), view = details.get(old), origin = document.querySelector("#overlay .dialog");
+  const p = fileClick;
+  let search, prior;
+  if (p?.search && p.id === id && takeClick()) {
+    search = true;
+  } else if (p?.panel === old && old && p.action === "checkOriginal:" + id && takeClick()) {
+    if (view && (!current(view) || view.id !== id || view.rev !== rev || view.session !== session)) return;
+    search = old.hasAttribute("data-search");
+  } else if (current(view) && view.session === session && view.id === id && view.stamps.size &&
+      ((view.search && rev === view.rev) || (view.next === rev && rev === view.rev + 1))) {
+    view.next = undefined;
+    search = view.search;
+    prior = view.stamps;
+  } else return;
+  let live = true;
+  const watch = new MutationObserver(() => {
+    if (!origin.isConnected) { live = false; watch.disconnect(); }
+  });
+  watch.observe(document.getElementById("overlay"), { childList: true });
+  return () => {
+    watch.disconnect();
+    const panel = currentPanel();
+    if (!live || origin.isConnected || !panel || panel === old || details.has(panel) ||
+        panel.hasAttribute("data-search") !== search || panel.dataset.record !== String(id) ||
+        panel.dataset.rev !== String(rev)) return false;
+    live = false;
+    attachPanel(panel, id, rev, session, files, prior);
+    return true;
+  };
+}
+async function favorite(arg, session) {
+  const p = takeClick(), view = details.get(p?.panel);
+  const allowed = current(view) && view.session === session && p.action === "fav:" + arg?.id &&
+    view.id === arg.id && view.stamps.size;
+  const reply = await ipcRenderer.invoke("library", "fav", arg, session);
+  if (allowed && current(view) && !reply.error && reply.data?.rev === view.rev + 1)
+    view.next = reply.data.rev;
+  return reply;
+}
+function bindFile(view, key, ticket, stamp) {
+  if (!ticket || !stamp || (view.ticket && view.ticket !== ticket)) return false;
+  view.ticket = ticket;
+  if (!current(view)) { dismiss(view); return false; }
+  const body = document.getElementById("file-" + key);
+  if (!body || !view.panel.contains(body)) return false;
+  view.stamps.set(key, stamp);
+  for (const button of body.closest(".attdetail").querySelectorAll(".file-actions > button")) {
+    const action = button.dataset.a;
+    if (action.split(":")[1] === key) filePanels.set(button, { action, view, body });
+  }
+  return true;
+}
+async function previewRequest(arg, session) {
+  const { key, token, rev } = arg;
+  const view = isolated() && details.get(currentPanel());
+  const query = { key, token, rev };
+  if (current(view) && view.search && view.session === session && view.rev === rev &&
+      view.files.some(f => f.key === key)) {
+    view.stamps.delete(key);
+    query.search = { panel: view.nonce, id: view.id, rev, files: view.files };
+  }
+  // 单件撤回会以同名提示节点替换正文，原读回执不能绑定到替换节点。
+  const body = query.search && document.getElementById("file-" + key);
+  const reply = await ipcRenderer.invoke("library", "preview", query, session);
+  if (reply.error || !query.search) return reply;
+  if (body !== document.getElementById("file-" + key)) {
+    if (!current(view) && reply.ticket)
+      ipcRenderer.invoke("library", "fileDismiss", reply.ticket, session).catch(() => {});
+    return deniedFile();
+  }
+  if (!bindFile(view, key, reply.ticket, reply.stamp)) return deniedFile();
+  return { data: reply.data };
+}
+async function fileRequest(cmd, arg, session) {
+  if (!isolated() || typeof session !== "string" || !session) return deniedFile();
+  const panel = currentPanel(), p = takeClick();
+  if (!panel) return deniedFile();
+  if (cmd !== "fileAccess") {
+    const permit = p?.permit, view = permit?.view;
+    if (!current(view) || view.session !== session || !view.panel.contains(p.button) ||
+        permit.body !== document.getElementById("file-" + arg) || !view.stamps.has(arg) ||
+        p.action !== cmd + ":" + arg || typeof arg !== "string") return deniedFile();
+    return ipcRenderer.invoke("library", cmd, { key: arg, ticket: view.ticket }, session);
+  }
+  if (panel.hasAttribute("data-search") || !Array.isArray(arg?.files)) return deniedFile();
+  let view = details.get(panel);
+  if (!view && p && !p.panel && !p.search && Number.isSafeInteger(p.id) && p.id === arg.id)
+    view = attachPanel(panel, p.id, arg.rev, session, arg.files);
+  if (!current(view) || view.search || view.asked || view.session !== session ||
+      view.id !== arg.id || view.rev !== arg.rev) return deniedFile();
+  view.asked = true;
+  const reply = await ipcRenderer.invoke("library", cmd,
+    { id: view.id, rev: view.rev, files: view.files }, session);
+  const { ticket, files } = reply?.data || {};
+  if (!ticket || !Array.isArray(files)) return deniedFile();
+  view.ticket = ticket;
+  if (!current(view)) { dismiss(view); return deniedFile(); }
+  for (const f of files)
+    if (f.mode !== "deny" && !bindFile(view, f.key, ticket, f.stamp)) return deniedFile();
+  return { data: files.map(({ key, mode }) => ({ key, mode })) };
+}
+
 contextBridge.exposeInMainWorld("desktop", {
   bindRebuild,
+  prepareDetail,
+  searchReady(key, session) {
+    const view = details.get(currentPanel());
+    return current(view) && view.search && view.session === session && view.stamps.has(key);
+  },
   models: (cmd, arg, session) =>
     ipcRenderer.invoke("models", cmd, arg, session),
   win: process.platform === "win32",
   request: (cmd, arg, session) =>
+    typeof cmd !== "string" || cmd === "fileDismiss" ? Promise.reject(Error("无此用户操作")) :
+    cmd === "preview" ? previewRequest(arg, session) :
+    cmd === "fav" ? favorite(arg, session) :
+    cmd === "fileAccess" || fileCommands.has(cmd) ? fileRequest(cmd, arg, session) :
     cmd === "revokeIndex" ? Promise.reject(Error("无此用户操作")) :
     cmd === "rebuildIndex" ? Promise.reject(Error("请从当前重建入口操作")) :
     cmd === "describe"

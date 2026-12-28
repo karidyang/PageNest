@@ -2384,7 +2384,7 @@ function syncKind() {
 function freshFiles() {
   return draft.filter((f) => f.ticket);
 }
-async function showDetail(id, attach = -1, occurrence = 0, pointer) {
+async function showDetail(id, attach = -1, occurrence = 0, pointer, duplicate = false) {
   if (switching || !accessToken) return;
   const fromSearch = modal === "search" ||
     (modal === "detail" && !!$("overlay").querySelector(".full[data-search]"));
@@ -2404,6 +2404,12 @@ async function showDetail(id, attach = -1, occurrence = 0, pointer) {
             '"]',
         )
       : null;
+  // 命中回查可能异步完成，先在可信事件分发期固定来源。重复拖入只是定位。
+  const source = get(id);
+  const bind = !duplicate && source && !source.deleted && source.files.length
+    ? desktop.prepareDetail?.(source.id, settings.rev, accessToken,
+        source.files.map(({ key, hash }) => ({ key, hash })))
+    : undefined;
   let label, origin;
   if (snippet) {
     const input = $("q"),
@@ -2465,15 +2471,25 @@ async function showDetail(id, attach = -1, occurrence = 0, pointer) {
   current?.classList.add(mode === "grid" ? "chosen" : "selected");
   persist();
   detailNotice();
+  const renewable = !r.deleted && r.files.length;
+  const recheck = renewable ? btn("checkOriginal:" + r.id, "核验并启用原件操作") : "";
   openDialog(
     "detail",
     "资料详情",
-    '<div class="line"></div><div class="full"' + (fromSearch ? " data-search" : "") +
-      ">" + detail(r) + "</div>",
+    '<div class="line"></div><div class="full" data-record="' + r.id + '" data-rev="' +
+      settings.rev + '"' + (fromSearch ? " data-search" : "") + ">" +
+      (duplicate && renewable ? '<p role="status">这份附件已在资料库中。请核验后使用原件操作。</p>' + recheck : "") +
+      detail(r) + (duplicate ? "" : recheck) + "</div>",
     true,
   );
+  const renewed = bind?.();
   rememberDetailClick(pointer);
-  loadAttachments(r, !fromSearch && !snippet);
+  const ordinary = !fromSearch && !snippet && !r.deleted;
+  const access = ordinary && !duplicate && (pointer || renewed) && r.files.length
+    ? call("fileAccess", { id: r.id, rev: settings.rev,
+        files: r.files.map(({ key, hash }) => ({ key, hash })) }).catch(() => null)
+    : undefined;
+  loadAttachments(r, ordinary, access, duplicate);
   if (attach >= 0) {
     const el = document.querySelectorAll(".full details")[attach];
     if (el) {
@@ -2956,12 +2972,22 @@ async function act(a, submit, pointer) {
     case "save":
       save();
       break;
-    case "fav":
+    case "checkOriginal":
+      if (pointer?.isTrusted && modal === "detail" && r && !r.deleted && working === r.id)
+        await showDetail(x, -1, 0, pointer);
+      break;
+    case "fav": {
+      // 收藏会提交新版。等待期间若面板已撤回或换过，不能在后继面板再次开窗。
+      const round = dialogRound, session = accessToken, before = settings.rev;
+      const panel = modal === "detail" && working === r.id && $("overlay").querySelector(".full");
       await change("fav", { id: r.id });
+      if (switching || session !== accessToken) return;
       render();
       if (modal === "search") lookup();
-      if (modal === "detail") showDetail(x);
+      if (panel?.isConnected && modal === "detail" && round === dialogRound &&
+          working === r.id && settings.rev === before + 1) await showDetail(x);
       break;
+    }
     case "del":
     case "restore":
       return recycle(r, cmd);
@@ -3130,9 +3156,14 @@ document.addEventListener("keydown", (e) => {
           "请核对后按回车确认";
       } else save();
     } else if (modal === "search" && e.target.id === "q") {
-      // 打开详情时焦点会落到关闭键，不能让同一次回车再次触发按钮。
+      // 直接消费原按键，保留第一条结果的命中附件，不能用脚本点击授票。
+      if (!e.isTrusted || e.repeat || e.altKey || e.metaKey || e.ctrlKey || e.defaultPrevented) return;
+      const list = $("matches"), row = list.querySelector('[data-a^="detail:"]');
+      if (row) {
+        const hit = list.querySelector('[data-a^="hit:' + row.dataset.a.split(":")[1] + ':"]');
+        act((hit || row).dataset.a, undefined, e);
+      }
       e.preventDefault();
-      $("matches").querySelector('.contentHit,[data-a^="detail"]')?.click();
     }
   }
 });
