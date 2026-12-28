@@ -1717,8 +1717,13 @@ async function libraryRequest(e, cmd, arg, session, action) {
       const current = () => senderCurrent() && content === index && lib === owner &&
         index.lib === owner && index.publicationSession === scope.session &&
         index.sameQuery(round) && activeFile(key, token, rev) === f && !index.blocked(owner);
-      // 等待时不借用持有。原 result 才能命中私有回执，之后只做同步复核和一次整读。
-      const result = managed ? await index.request({ validate: key }) : undefined;
+      let result;
+      if (managed) {
+        // 单件答复可能早于工作线程退持。共用原请求期限，等目录让出后仍用原回执同步重核。
+        const until = process.hrtime.bigint() + 15000000000n;
+        result = await index.request({ validate: key }, undefined, undefined, until);
+        await guard.orderTurn(until);
+      }
       ensure(current() && (!managed || result?.valid === true), "附件已变化");
       const bytes = index.preview(scope, f, result);
       ensure(bytes, "附件已变化");
