@@ -2985,6 +2985,8 @@ test("当前表单在检查成功与失败后分别接收附件和本次提示",
     v.section("actions", "async function addFiles(", "function importOptions("),
     ui,
   );
+  nodes.fileIssues = { textContent: "" };
+  const before = nodes.toast.textContent;
   nodes.files = {};
   ui.desktop.inspect = async (file) =>
     file.ok
@@ -2992,5 +2994,211 @@ test("当前表单在检查成功与失败后分别接收附件和本次提示",
       : { error: "校验失败" };
   await ui.addFiles([{ ok: true }, { name: "本次文件" }]);
   assert.equal(ui.draft[0].name, "current.txt");
-  assert.match(nodes.toast.textContent, /本次文件.*校验失败/);
+  assert.match(nodes.fileIssues.textContent, /本次文件.*校验失败/);
+  assert.equal(nodes.toast.textContent, before);
+});
+
+// 拖放的 FileList 会在事件返回后失效。只替换 DOM 和桥接回执，实际走监听器和收集表单。
+async function attachmentScene() {
+  const v = await inputScene(), { ui, nodes, section, listeners } = v;
+  vm.runInContext(section("actions", "async function addFiles(", "function importOptions("), ui);
+  const renders = [];
+  ui.attachments = () => renders.push(ui.draft.map((f) => f.name));
+  ui.openDialog = (kind, title, html) => {
+    ui.modal = kind;
+    assert.match(html, /role="status" aria-live="polite"/);
+    for (const name of ["files", "fileProgress", "fileIssues", "dismissFiles"]) {
+      assert(html.includes('id="' + name + '"'));
+      nodes[name] = {
+        textContent: "", hidden: name === "dismissFiles",
+        set innerHTML(value) { assert.fail("反馈不得解析 HTML"); },
+      };
+    }
+    assert(html.includes('data-a="dismissFiles"'));
+  };
+  nodes.saveStatus = { dataset: { blocked: "1", attachmentReview: "1" }, textContent: "待核对" };
+  const drop = (where, files) => {
+    const target = {
+      dataset: { p: "-1" },
+      classList: { add() {}, contains: (k) => where === "快速区" && k === "drop-pad" },
+    };
+    const event = {
+      target: { closest: () => ["快速区", "收集箱"].includes(where) ? target : null },
+      dataTransfer: { files, types: ["Files"], getData: () => assert.fail("不能降为文字") },
+      preventDefault() {},
+    };
+    listeners.dragover(event);
+    listeners.drop(event);
+    files.length = 0;
+  };
+  return { ...v, drop, renders };
+}
+const markerHint = "所在目录或上级目录存在资料库或备份标记，请从库外的本地目录选择副本";
+const attachmentTick = () => new Promise((resolve) => setImmediate(resolve));
+
+for (const where of ["收集箱", "快速区", "普通页面", "已开弹窗"])
+  test("附件反馈：" + where + " 允许、拒绝、混合与延迟均保留正确表单状态", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    for (const mode of ["允许", "拒绝", "混合"]) {
+      const { ui, nodes, drop, renders } = await attachmentScene();
+      Object.assign(ui, { setTimeout, clearTimeout });
+      if (where === "已开弹窗") ui.capture();
+      const gate = Promise.withResolvers();
+      let reads = 0, checks = 0;
+      ui.desktop.inspect = async (f) => {
+        checks++;
+        await gate.promise;
+        return f.ok ? { data: { name: "正确.txt", size: 3, source: "/隐藏路径/正确.txt", ticket: "ok" } }
+          : { error: "拒绝 /隐藏路径", attachmentReason: "library-marker" };
+      };
+      const files = [];
+      if (mode !== "允许") files.push({ name: "异常.txt", arrayBuffer() { reads++; } });
+      if (mode !== "拒绝") files.push({ name: "正确.txt", ok: true });
+      drop(where, files);
+      assert.equal(ui.modal, "capture");
+      assert.equal(checks, 1);
+      assert.equal(nodes.fileProgress.textContent, "正在检查附件");
+      gate.resolve();
+      await attachmentTick();
+      assert.equal(checks, mode === "混合" ? 2 : 1);
+      assert.equal(reads, 0);
+      assert.equal(nodes.fileProgress.textContent, "");
+      assert.deepEqual([...renders.at(-1)], mode === "拒绝" ? [] : ["正确.txt"]);
+      const expected = mode === "允许" ? "" : "异常.txt · " + markerHint;
+      assert.equal(nodes.fileIssues.textContent, expected);
+      ui.msg("无关通知");
+      t.mock.timers.tick(3200);
+      assert.equal(nodes.toast.textContent, "");
+      assert.equal(nodes.fileIssues.textContent, expected);
+      assert.equal(nodes.dismissFiles.hidden, !expected);
+      assert.equal(nodes.saveStatus.textContent, "待核对");
+      assert.equal(nodes.saveStatus.dataset.blocked, "1");
+    }
+  });
+
+test("附件反馈：并发逆序完成，逐件保留，主动关闭和重新添加只清除本次提示", async () => {
+  const { ui, nodes } = await attachmentScene();
+  ui.capture();
+  const a = Promise.withResolvers(), b = Promise.withResolvers();
+  ui.desktop.inspect = (f) => f.name === "甲" ? a.promise : b.promise;
+  const first = ui.addFiles([{ name: "甲" }]);
+  const second = ui.addFiles([{ name: "乙" }]);
+  b.resolve({ error: "拒绝", attachmentReason: "inside-library" });
+  await second;
+  assert.match(nodes.fileIssues.textContent, /乙.*当前资料库/);
+  assert.equal(nodes.fileProgress.textContent, "正在检查附件");
+  a.resolve({ error: "拒绝", attachmentReason: "suspect-marker" });
+  await first;
+  assert.match(nodes.fileIssues.textContent, /乙.*当前资料库/);
+  assert(nodes.fileIssues.textContent.includes("甲 · " + markerHint.replace("存在", "存在疑似")));
+  assert.equal(nodes.fileProgress.textContent, "");
+  await ui.act("dismissFiles");
+  assert.equal(nodes.fileIssues.textContent, "");
+  assert(nodes.dismissFiles.hidden);
+  await ui.addFiles([{ name: "甲" }]);
+  const waiting = Promise.withResolvers();
+  ui.desktop.inspect = () => waiting.promise;
+  const retry = ui.addFiles([{ name: "丙" }]);
+  assert.equal(nodes.fileIssues.textContent, "");
+  waiting.resolve({ data: { name: "丙", size: 1 } });
+  await retry;
+  assert.equal(nodes.fileIssues.textContent, "");
+  assert.equal(ui.draft.length, 1);
+});
+
+test("附件反馈：选择与粘贴共用反馈，不暴露路径，只有临时内容失败给一次另存建议", async () => {
+  const { ui, nodes, listeners } = await attachmentScene();
+  ui.capture();
+  ui.desktop.inspect = async () => ({ error: "读取失败 /隐藏位置/原件" });
+  nodes.upload.onclick();
+  nodes.upload.files = [{ name: "/隐藏位置/<样本>.txt" }];
+  nodes.upload.onchange({ target: nodes.upload });
+  await attachmentTick();
+  assert.match(nodes.fileIssues.textContent, /<样本>\.txt/);
+  assert.doesNotMatch(nodes.fileIssues.textContent, /隐藏位置|另存/);
+  let reads = 0;
+  const paste = () => listeners.paste({
+    clipboardData: { files: [{ name: "片段", async arrayBuffer() { reads++; throw Error("/隐藏位置"); } }] },
+    preventDefault() {},
+  });
+  ui.desktop.inspect = async () => ({ error: "没有访问权限" });
+  paste();
+  await attachmentTick();
+  assert.equal(reads, 0);
+  assert.equal(nodes.fileIssues.textContent, "片段 · 没有访问权限");
+  for (const error of ["共享或同步位置可能传播删除，请另存到本地普通目录",
+    "无法确认本地磁盘，请另存到本地普通目录"]) {
+    ui.desktop.inspect = async () => ({ error });
+    paste();
+    await attachmentTick();
+    assert.equal(reads, 0);
+    assert.match(nodes.fileIssues.textContent, /本机普通目录/);
+    assert.doesNotMatch(nodes.fileIssues.textContent, /另存/);
+  }
+  ui.desktop.inspect = async () => ({ data: null });
+  paste();
+  await attachmentTick();
+  assert.equal(reads, 1);
+  assert.equal(nodes.fileIssues.textContent, "片段 · 无法读取临时内容，请先另存至本地");
+  ui.desktop.inspect = async () => ({ data: null, attachmentReason: "suspect-marker" });
+  paste();
+  await attachmentTick();
+  assert.equal(reads, 1);
+  assert.match(nodes.fileIssues.textContent, /疑似/);
+  assert.equal(ui.draft.length, 0);
+});
+
+for (const change of ["切库", "关窗重开"])
+  test("附件反馈：" + change + "后旧回执不改新表单的检查状态和错误", async () => {
+    const { ui, nodes, open } = await attachmentScene();
+    ui.capture();
+    const old = Promise.withResolvers(), next = Promise.withResolvers();
+    ui.desktop.inspect = () => old.promise;
+    const previous = ui.addFiles([{ name: "前一张表单" }]);
+    if (change === "切库") await open("/B", "B");
+    else ui.closeDialog();
+    ui.capture();
+    ui.desktop.inspect = () => next.promise;
+    const pending = ui.addFiles([{ name: "新表单" }]);
+    old.reject(Error("旧错误"));
+    await previous;
+    assert.equal(nodes.fileProgress.textContent, "正在检查附件");
+    assert.equal(nodes.fileIssues.textContent, "");
+    next.resolve({ error: "没有访问权限" });
+    await pending;
+    assert.equal(nodes.fileIssues.textContent, "新表单 · 没有访问权限");
+    assert.equal(nodes.fileProgress.textContent, "");
+  });
+
+test("附件反馈：并发已收录回执不关窗，重复和已关闭表单的有效票据各退一次", async () => {
+  const { ui, nodes } = await attachmentScene();
+  ui.capture();
+  const wait = Promise.withResolvers(), released = [];
+  ui.desktop.request = async (cmd, tickets) => {
+    assert.equal(cmd, "release");
+    released.push(...tickets);
+    return {};
+  };
+  ui.desktop.inspect = async (f) => f.existing ? { data: { owner: 1 } } : wait.promise;
+  const first = ui.addFiles([{ name: "正常" }]);
+  await ui.addFiles([{ name: "已收录", existing: true }]);
+  assert.equal(ui.modal, "capture");
+  assert.match(nodes.fileIssues.textContent, /已收录.*已在资料库中/);
+  wait.resolve({ data: { ticket: "a", name: "正常", size: 2, source: "/来源" } });
+  await first;
+  assert.equal(ui.draft.length, 1);
+  ui.desktop.inspect = async () => ({ data: { ticket: "b", name: "重复", size: 2, source: "/来源" } });
+  await ui.addFiles([{ name: "重复" }]);
+  assert.match(nodes.fileIssues.textContent, /忽略重复来源/);
+  assert.deepEqual(released, ["b"]);
+  const late = Promise.withResolvers();
+  ui.desktop.inspect = () => late.promise;
+  const pending = ui.addFiles([{ name: "迟到" }]);
+  ui.closeDialog();
+  ui.capture();
+  late.resolve({ data: { ticket: "c", name: "迟到", size: 2, source: "/另一个" } });
+  await pending;
+  assert.deepEqual(released, ["b", "a", "c"]);
+  assert.equal(nodes.fileIssues.textContent, "");
+  assert.equal(ui.draft.length, 0);
 });

@@ -604,3 +604,85 @@ test("合并核对途中发生写入时保留新版本，不能用过期选择�
   assert.equal(next.db.items.length, 4);
   assert.equal(next.db.items[1].note, "新备注");
 });
+
+// 让真实 describe 同时经过主侧 IPC，避免仅在库层有原因而表单拿不到。
+function attachmentChannel(lib, root) {
+  const bridge = require("./channel.cjs")({ i: { profile: root }, lib, guard: {} }, undefined, false);
+  Object.assign(bridge.ctx, {
+    fs, sep: require("node:path").sep,
+    app: { getPath: () => join(root, "临时") },
+  });
+  return bridge;
+}
+
+test("附件来源：当前空库、独立库、空备份均拒绝，兄弟目录与真实父链分开判定", async (t) => {
+  const { root, lib, source } = await fixture(t);
+  await fs.mkdir(join(root, "临时"));
+  const bridge = attachmentChannel(lib, root);
+  const other = join(root, "另一个库"), backup = join(root, "备份");
+  await Library.create(other);
+  await lib.backup(backup);
+  await fs.symlink(backup, join(root, "指向备份"), "dir");
+  await fs.symlink(lib.root, join(root, "指向本库"), "dir");
+  for (const [dir, internal] of [[lib.root, true], [join(root, "指向本库"), true],
+    [other, false], [backup, false], [join(root, "指向备份"), false]]) {
+    const p = join(dir, "files", "样本.txt");
+    await fs.writeFile(p, "样本");
+    const got = await bridge.call("describe", p);
+    assert.deepEqual({ ...got }, {
+      error: internal ? "不能再次导入资料库内部文件" : "位置属于已有资料库或备份，请先另存到库外",
+      attachmentReason: internal ? "inside-library" : "library-marker",
+    });
+    assert(!JSON.stringify(got).includes(root));
+    assert.equal(bridge.ctx.tickets.size, 0);
+  }
+  assert.equal(lib.db.items.length, 0);
+  const f = await source("拾页2/样本.txt");
+  assert((await bridge.call("describe", f.source)).data.ticket);
+});
+
+for (const kind of ["双普通文件", "双目录", "失效双链接", "空清单"])
+  test("附件来源：疑似标记仍拒绝且不更改共享报错 · " + kind, async (t) => {
+    const { root, lib } = await fixture(t);
+    await fs.mkdir(join(root, "临时"));
+    const marker = join(root, "library.json"), dir = join(root, "files");
+    for (const p of [marker, dir]) {
+      if (kind === "双普通文件") await fs.writeFile(p, "普通条目");
+      if (kind === "双目录") await fs.mkdir(p);
+      if (kind === "失效双链接") await fs.symlink(join(root, "不存在"), p);
+      if (kind === "空清单") p === marker ? await fs.writeFile(p, "") : await fs.mkdir(p);
+    }
+    const p = join(root, "样本.txt");
+    await fs.writeFile(p, "不变");
+    const bridge = attachmentChannel(lib, root);
+    const error = "位置属于已有资料库或备份，请先另存到库外";
+    assert.deepEqual({ ...await bridge.call("describe", p) }, { error, attachmentReason: "suspect-marker" });
+    await assert.rejects(require("../library").outsideLibraries(root), { message: error });
+    assert.equal(bridge.ctx.tickets.size, 0);
+    assert.equal(await fs.readFile(p, "utf8"), "不变");
+  });
+
+test("附件来源：标记检查遇权限错误不当成不存在或退回字节", async (t) => {
+  const { root, lib, source } = await fixture(t);
+  const f = await source("样本.txt");
+  const { metadata } = require("../read-session");
+  const lstat = metadata.lstat;
+  t.mock.method(metadata, "lstat", async (path, options) => {
+    if (path === join(root, "backup.json"))
+      throw Object.assign(Error("权限"), { code: "EACCES" });
+    return lstat(path, options);
+  });
+  await assert.rejects(lib.describe(f.source), { code: "EACCES" });
+});
+
+test("附件来源：选择后新增库标记，复制和移动保存均复核拒绝且保留原件", async (t) => {
+  const { root, lib, source, save } = await fixture(t);
+  const f = await source("待导入/原件.txt", "保持原样");
+  await fs.mkdir(join(root, "待导入/files"));
+  await fs.writeFile(join(root, "待导入/backup.json"), "损坏");
+  for (const transfer of ["copy", "move"]) {
+    await assert.rejects(save([f], { transfer }), /位置属于已有资料库或备份/);
+    assert.equal(await fs.readFile(f.source, "utf8"), "保持原样");
+    assert.equal(lib.db.items.length, 0);
+  }
+});
