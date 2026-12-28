@@ -3202,3 +3202,194 @@ test("附件反馈：并发已收录回执不关窗，重复和已关闭表单�
   assert.equal(nodes.fileIssues.textContent, "");
   assert.equal(ui.draft.length, 0);
 });
+
+// 复用原详情入口和撤权回调。模拟节点跟随弹窗断开，避免只检查已经脱离页面的提示内容。
+async function fileDetail(names, request) {
+  const v = await delayedView(), { ui, nodes, section } = v;
+  const calls = [], panels = [], record = {
+    id: 7, removed: [],
+    files: names.map((name, n) => ({ name, original: name, hash: "h" + n, key: "k" + n, size: 8 })),
+  };
+  const status = () => ({
+    isConnected: true, textContent: "",
+    set innerHTML(_) { assert.fail("状态区不能解析 HTML"); },
+  });
+  nodes.detailNotice = status();
+  nodes.dismissDetailNotice = { hidden: true };
+  nodes.body = { querySelectorAll: () => [], querySelector: () => null };
+  nodes.overlay.querySelector = nodes.matches.querySelector = () => null;
+  Object.assign(ui, {
+    mode: "grid", get: id => id == record.id ? record : undefined,
+    persist() {}, i: () => "", kb: () => "8 B", fm: () => "访达",
+    extInfo: () => ({ label: "文档" }), isText: name => /\.(txt|md|markdown)$/i.test(name),
+    desktop: { ...ui.desktop, request: async (cmd, arg, session) => {
+      calls.push({ cmd, arg, session });
+      return request(cmd, arg);
+    } },
+    detail: r => ui.attachmentList(r),
+    openDialog(kind, title, html) {
+      ui.modal = kind;
+      nodes.overlay.innerHTML = html;
+      for (const f of record.files) {
+        const panel = {
+          open: record.files.length === 1, isConnected: true,
+          addEventListener(k, fn, opts) {
+            assert.equal(k, "toggle");
+            assert(opts.once);
+            this.expand = fn;
+          },
+        };
+        panels.push(panel);
+        nodes["file-" + f.key] = { isConnected: true, closest: () => panel, querySelector() {} };
+        nodes["fileError-" + f.key] = status();
+      }
+    },
+  });
+  vm.runInContext(
+    section("actions", "function attachmentList(", "let previewGeneration =") +
+    section("renderer", "async function showDetail(", "let rebuildRound ="), ui,
+  );
+  const close = ui.closeDialog;
+  ui.closeDialog = () => {
+    for (const panel of panels) panel.isConnected = false;
+    for (const f of record.files) {
+      nodes["file-" + f.key].isConnected = false;
+      nodes["fileError-" + f.key].isConnected = false;
+    }
+    close();
+  };
+  const show = async (fromSearch = false) => {
+    ui.modal = fromSearch ? "search" : "";
+    await ui.showDetail(record.id);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  return { ui, nodes, show, calls, panels, record };
+}
+
+const stoppedPreview = { error: "索引已停用，不能读取附件预览" };
+for (const suffix of ["pdf", "docx", "xlsx", "pptx", "doc", "xls", "other"])
+  test("文件详情：普通 " + suffix + " 只画元信息，显式打开才发送键", async () => {
+    const { show, ui, calls, nodes } = await fileDetail(["sample." + suffix], () => ({ data: undefined }));
+    await show();
+    assert.deepEqual(calls, []);
+    assert.equal(ui.modal, "detail");
+    assert.equal(nodes["file-k0"].isConnected, true);
+    assert.match(nodes["file-k0"].innerHTML, /sample\./);
+    const html = nodes.overlay.innerHTML;
+    assert.match(html, /文档 · 8 B/);
+    assert.match(html, /用系统默认应用打开.*在访达中显示.*另存为.*role="status" aria-live="polite".*id="file-k0"/s);
+    await ui.act("openFile:k0");
+    assert.deepEqual(calls.map(x => [x.cmd, x.arg]), [["openFile", "k0"]]);
+    assert(calls[0].session);
+  });
+
+for (const name of ["a.txt", "a.md", "a.markdown", "a.png", "搜索.pdf"])
+  test("文件详情：整库拒读撤回并在页内提示 " + name, async () => {
+    const { show, ui, calls, nodes } = await fileDetail([name], () => stoppedPreview);
+    await show(name.startsWith("搜索"));
+    assert.deepEqual(calls.map(x => x.cmd), ["preview"]);
+    assert.equal(ui.modal, "");
+    assert.equal(nodes.overlay.innerHTML, "");
+    assert(!nodes["file-k0"].isConnected);
+    assert.match(nodes.detailNotice.textContent, /索引.*关闭/);
+    assert(!nodes.dismissDetailNotice.hidden);
+    await ui.act("dismissDetailNotice");
+    assert.equal(nodes.detailNotice.textContent, "");
+    assert(nodes.dismissDetailNotice.hidden);
+  });
+
+test("文件详情：混合附件按项展开，拒读时撤掉同窗全部副本", async () => {
+  const { show, calls, panels, nodes } = await fileDetail(["a.pdf", "b.txt", "c.png"], () => stoppedPreview);
+  await show();
+  await panels[0].expand();
+  assert.equal(calls.length, 0);
+  assert.match(nodes["file-k0"].innerHTML, /a.pdf/);
+  await panels[1].expand();
+  assert.deepEqual(calls.map(x => x.arg.key), ["k1"]);
+  assert(panels.every(p => !p.isConnected));
+  await panels[2].expand();
+  assert.equal(calls.length, 1);
+  assert(nodes.detailNotice.textContent);
+});
+
+test("文件详情：独立通知先到，旧成功或拒读不能影响新面板", async () => {
+  for (const result of [{ data: "旧正文" }, stoppedPreview]) {
+    const late = Promise.withResolvers();
+    const { show, ui, nodes, record } = await fileDetail(["a.txt"], () => late.promise);
+    await show();
+    const old = nodes["file-k0"];
+    vm.runInContext("disableIndex({token:accessToken,generation:indexGeneration+1})", ui);
+    assert(!old.isConnected && nodes.detailNotice.textContent);
+    record.files[0].name = "next.pdf";
+    await show();
+    late.resolve(result);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ui.modal, "detail");
+    assert.equal(nodes.detailNotice.textContent, "");
+    assert.doesNotMatch(nodes["file-k0"].innerHTML, /旧正文|停用/);
+  }
+});
+
+test("文件详情：单件变更保留重新定位，不能误作整库停用", async () => {
+  const { show, nodes, ui } = await fileDetail(["a.txt"], () => ({ error: "附件已变化" }));
+  await show();
+  assert.equal(ui.modal, "detail");
+  assert.match(nodes["file-k0"].innerHTML, /重新定位/);
+  assert.equal(nodes.detailNotice.textContent, "");
+});
+
+test("文件详情：系统拒绝和旧文件转换要求留在本件，未知错误不泄露路径", async () => {
+  for (const error of ["无法打开文件，请检查默认应用或在文件管理器中显示", "请用可信软件另存为 DOCX 或 XLSX", "旧版文档请先转换", "/private/path"]) {
+    const { show, nodes, ui, calls } = await fileDetail(["file.doc"], () => ({ error }));
+    await show();
+    await ui.act("openFile:k0");
+    const hint = nodes["fileError-k0"].textContent;
+    assert.equal(ui.modal, "detail");
+    assert(hint && !hint.includes("/private/"));
+    if (!error.startsWith("/")) assert.equal(hint, error);
+    assert.equal(calls.length, 1);
+    assert.match(nodes.overlay.innerHTML, /reveal:k0.*export:k0/);
+  }
+});
+
+test("文件详情：同一附件并发打开与重开面板不接收旧失败", async () => {
+  for (const reopen of [false, true]) {
+    const late = Promise.withResolvers();
+    let n = 0;
+    const { show, ui, nodes } = await fileDetail(["sample.pdf"], () => ++n === 1 ? late.promise : { data: undefined });
+    await show();
+    const pending = ui.act("openFile:k0");
+    if (reopen) { ui.closeDialog(); await show(); }
+    await ui.act("openFile:k0");
+    late.resolve({ error: "旧版文档请先转换" });
+    await pending;
+    assert.equal(n, 2);
+    assert.equal(nodes["fileError-k0"].textContent, "");
+  }
+});
+
+for (const count of [1, 2])
+  test("文件详情：同坐标快速连击保护，保留键盘和稍后点击 " + count, async () => {
+    const { ui, show } = await fileDetail(["doc.pdf"], () => assert.fail("不得自动打开"));
+    await show();
+    const base = { clientX: 350, clientY: 290, button: 0, pointerId: 3, detail: 1, timeStamp: 100 };
+    ui.rememberDetailClick(base);
+    const tap = (changes, blocked) => {
+      let prevented = 0, stopped = 0;
+      ui.guardDetailClick({
+        ...base, type: "click", timeStamp: 200, detail: count, target: { closest: () => ({}) },
+        preventDefault: () => prevented++, stopImmediatePropagation: () => stopped++, ...changes,
+      });
+      assert.equal(prevented, +blocked);
+      assert.equal(stopped, +blocked);
+    };
+    tap({ type: "pointerdown", detail: 0 }, true);
+    tap({ timeStamp: 700 }, true);
+    tap({ clientX: 353 }, true);
+    tap({ detail: 0 }, false);
+    tap({ pointerId: 4 }, false);
+    tap({ clientY: 320 }, false);
+    tap({ timeStamp: 600 }, false);
+    vm.runInContext("dialogRound++", ui);
+    tap({}, false);
+  });
