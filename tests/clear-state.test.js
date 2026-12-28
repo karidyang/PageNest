@@ -3393,3 +3393,698 @@ for (const count of [1, 2])
     vm.runInContext("dialogRound++", ui);
     tap({}, false);
   });
+
+// 采用真实合成库、登记、受保护节点与生产 IPC 切片，测试替身只接管
+// 测试排序宿主、系统选择框和系统动作，不能替主进程决定是否放行。
+async function originalFixture(t, names = ["图.png", "摘录.txt", "档.pdf"]) {
+  const fs = require("node:fs/promises");
+  const root = await fs.mkdtemp(join(require("node:os").tmpdir(), "original-"));
+  let host;
+  t.after(async () => {
+    await host?.index.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const lib = await require("../library").Library.create(join(root, "资料"), "key");
+  const files = [];
+  for (const name of names) {
+    const path = join(root, name);
+    await fs.writeFile(path, name === "旧头.docx" ? Buffer.from("d0cf11e0a1b11ae1", "hex") : "原件正文");
+    files.push(await lib.describe(path));
+  }
+  await lib.save({ transfer: "copy", title: "样本", text: "", note: "", src: "", p: -1, dir: 0, files });
+  host = require("./session.cjs").sessionIndex(root, lib);
+  const i = host.index, calls = [];
+  await fs.mkdir(i.paths(lib).dir, { mode: 0o700 });
+  const c = require("./channel.cjs")({ i, lib, guard: { ...host.guard } }, async () => true, false);
+  const ctx = c.ctx;
+  Object.assign(ctx, {
+    guard: { ...host.guard, requireOrder: ctx.guard.requireOrder },
+    fs, protection: require("../protection"),
+    shell: {
+      async openPath(p) { calls.push(["open", p]); return ""; },
+      showItemInFolder(p) { calls.push(["reveal", p]); },
+    },
+    dialog: { async showSaveDialog() { return { filePath: join(root, "副本") }; } },
+  });
+  const request = () => ({
+    rev: lib.db.rev, id: lib.db.items[0].id,
+    files: lib.db.items[0].files.map(({ key, hash }) => ({ key, hash })),
+  });
+  const access = async (arg = request()) => (await c.call("fileAccess", arg)).data;
+  const allow = async (mode = "file-actions-only") => {
+    const permit = await access();
+    assert(permit.ticket && !JSON.stringify(permit).includes(root));
+    assert.deepEqual(Array.from(permit.files, x => x.mode), request().files.map(() => mode));
+    return permit;
+  };
+  const act = (permit, cmd = "openFile", n = 0) =>
+    c.call(cmd, { ticket: permit.ticket, key: permit.files[n].key });
+  return { fs, root, lib, i, host, c, ctx, calls, request, access, allow, act };
+}
+
+test("原件核准：未建、已清空、已核准未同步与同步后，图文及 PDF 分态且不自动续建", async t => {
+  const { lib, i, host, allow, act, calls, c } = await originalFixture(t);
+  for (const route of ["untracked", "cleared", "unsynced", "preview"]) {
+    if (route === "cleared") await host.clear();
+    if (route === "unsynced") host.approve();
+    if (route === "preview") {
+      assert(await i.sync(lib, undefined, true));
+      // 同步会先交回版次，正文的在用回执要等线程完成选代。
+      let result;
+      for (let n = 0; n < 100; n++) {
+        result = await i.query("原件正文");
+        if (result.working === false) break;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      assert.equal(result.working, false);
+      assert(result.hits.some(hit => hit.key === lib.db.items[0].files[1].key));
+    }
+    assert.equal(i.originalRoute(lib), route);
+    const before = calls.length, generation = i.generation, worker = i.worker;
+    const permit = await allow(route === "preview" ? route : undefined);
+    assert.equal(calls.length, before);
+    for (const [n, { key }] of permit.files.entries()) {
+      const result = await c.call("preview", { key, token: "t", rev: lib.db.rev });
+      if (route !== "preview") assert.equal(result.error, stoppedPreview.error);
+      else if (n === 1) assert.equal(result.data, "原件正文", JSON.stringify(result));
+      else assert.equal(result.data, null);
+      assert.equal((await act(permit, "openFile", n)).error, undefined);
+      assert.equal(calls.at(-1)[1], await lib.file(lib.db.items[0].files[n]));
+    }
+    assert.equal(calls.length, before + 3);
+    assert.equal(i.generation, generation);
+    assert.equal(i.worker, worker);
+    assert.equal(i.originalRoute(lib), route);
+  }
+});
+
+test("原件核准：未知、失权、清理、保护件、登记异常及未建分区残留均无操作许可", async t => {
+  const { fs, i, host, lib, access, allow, ctx, calls, act } = await originalFixture(t);
+  const permit = await allow(), local = host.guard.local, probe = local.untracked;
+  const { stop, dir } = i.paths(lib);
+  const denied = async () => assert.equal((await access()).mode, "deny");
+  local.untracked = () => false;
+  assert((await act(permit)).error);
+  await denied();
+  local.untracked = () => { throw Error("权限未知"); };
+  await denied();
+  local.untracked = probe;
+  i.stopping = true;
+  await denied();
+  i.stopping = false;
+  for (const group of [i.isolated, i.awaitingRetry, i.unavailable]) {
+    group.add(stop);
+    await denied();
+    group.delete(stop);
+  }
+  for (const p of [join(dir, "cancel.pending"), join(dir, "content.sqlite"), stop]) {
+    await fs.writeFile(p, "clearing", { mode: 0o600 });
+    await denied();
+    await fs.unlink(p);
+  }
+  const session = i.publicationSession;
+  i.publicationSession = () => false;
+  await denied();
+  i.publicationSession = session;
+  await allow();
+  ctx.guard.requireOrder = () => { throw Error("失权"); };
+  await denied();
+  assert.deepEqual(calls, []);
+});
+
+test("原件核准：同键已移除或已回收，即使清单、登记已共同更新仍拒绝", async t => {
+  const { lib, host, request, access, allow, act, calls, c } = await originalFixture(t);
+  const first = await allow(), old = request();
+  await lib.commit(db => { const row = db.items[0]; row.removed.push(row.files.pop()); });
+  host.register();
+  assert.equal((await access({ ...old, rev: lib.db.rev })).mode, "deny");
+  assert((await act(first, "reveal", 2)).error);
+  const next = await allow();
+  assert((await c.call("export", { key: old.files[2].key, ticket: next.ticket })).error);
+  await lib.commit(db => { db.items[0].deleted = 1; });
+  host.register();
+  assert((await act(next)).error);
+  assert.equal((await access()).mode, "deny");
+  assert.deepEqual(calls, []);
+});
+
+test("原件核准：会话、主帧、版次、附件摘要、登记或清单不符均不得沿用旧票", async t => {
+  const { root, lib, c, ctx, request, access, allow, act, fs, calls, i } = await originalFixture(t);
+  assert((await c.raw("library", "fileAccess", request(), "old")).error);
+  for (const arg of [{ ...request(), rev: 0 }, { ...request(), id: -1 }, { ...request(), files: [] }])
+    assert.equal((await access(arg)).mode, "deny");
+  const forged = request();
+  forged.files[1].hash = "0".repeat(64);
+  assert.equal((await access(forged)).mode, "deny");
+  const frame = ctx.win.webContents.mainFrame;
+  const permit = await allow();
+  frame.frameToken = "other";
+  assert((await act(permit)).error);
+  frame.url = "about:blank";
+  assert.equal((await access()).mode, "deny");
+  frame.url = "file:///app/index.html";
+  const prior = await allow();
+  ctx.accessToken = "new";
+  assert((await act(prior)).error);
+  const p = await allow();
+  i.invalidate();
+  assert((await act(p)).error);
+  const q = await allow();
+  lib.db.rev++;
+  assert((await act(q)).error);
+  lib.db.rev--;
+  for (const file of [join(lib.root, "library.json"), join(root, "location-v2.json")]) {
+    const ticket = await allow();
+    const bytes = await fs.readFile(file);
+    await fs.writeFile(file, "{}");
+    assert((await act(ticket)).error);
+    assert.equal((await access()).mode, "deny");
+    await fs.writeFile(file, bytes);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test("原件核准：关闭、新详情及裸键无法借用先前许可，三个动作均核回原件", async t => {
+  const { c, fs, root, calls, allow, act } = await originalFixture(t);
+  const old = await allow(), p = await allow();
+  for (const cmd of ["openFile", "export", "reveal"]) {
+    assert((await c.call(cmd, p.files[0].key)).error);
+    assert((await act(old, cmd)).error);
+  }
+  assert.deepEqual(calls, []);
+  assert.equal((await act(p, "reveal")).error, undefined);
+  assert.equal((await act(p, "export")).error, undefined);
+  assert.equal(await fs.readFile(join(root, "副本"), "utf8"), "原件正文");
+  await c.call("fileDismiss", p.ticket);
+  assert((await act(p)).error);
+  assert.deepEqual(calls.map(x => x[0]), ["reveal"]);
+});
+
+test("原件核准：同长一字节篡改，选择前后均不能打开、定位或导出", async t => {
+  const { fs, root, lib, calls, allow, act } = await originalFixture(t);
+  const path = await lib.file(lib.db.items[0].files[1]);
+  const p = await allow();
+  const data = await fs.readFile(path);
+  data[0] ^= 1;
+  await fs.writeFile(path, data);
+  assert((await act(p, "openFile", 1)).error);
+  for (const cmd of ["openFile", "reveal", "export"]) {
+    const next = await allow();
+    assert((await act(next, cmd, 1)).error);
+  }
+  await assert.rejects(fs.stat(join(root, "副本")), { code: "ENOENT" });
+  assert.deepEqual(calls, []);
+});
+
+test("原件核准：混合附件里的换件和缺件只撤本件，同内容换节点不能沿用", async t => {
+  const { lib, fs, calls, access, allow, act } = await originalFixture(t);
+  const p = await allow(), file = await lib.file(lib.db.items[0].files[0]);
+  await fs.rename(file, file + ".old");
+  await fs.copyFile(file + ".old", file);
+  assert.match((await act(p)).error, /附件已变化/);
+  assert.equal((await act(p, "openFile", 2)).error, undefined);
+  await fs.unlink(file);
+  const q = await access();
+  assert.deepEqual(Array.from(q.files, x => x.mode), ["deny", "file-actions-only", "file-actions-only"]);
+  assert((await act(q)).error);
+  assert.equal((await act(q, "reveal", 1)).error, undefined);
+  assert.deepEqual(calls.map(x => x[0]), ["open", "reveal"]);
+});
+
+for (const ext of ["ppt", "csv"])
+  test("原件核准：异步确认后重验帧、授权及原件 " + ext, async t => {
+    const { ctx, i, fs, lib, allow, act, calls } = await originalFixture(t, ["测试." + ext]);
+    const file = await lib.file(lib.db.items[0].files[0]);
+    let confirmed = 0;
+    for (const change of [
+      () => { ctx.win.webContents.mainFrame.frameToken += "-"; },
+      () => i.invalidate(),
+      async () => { const bytes = await fs.readFile(file); bytes[0] ^= 1; await fs.writeFile(file, bytes); },
+    ]) {
+      const p = await allow();
+      ctx.confirm = async () => { confirmed++; await attachmentTick(); await change(); return true; };
+      assert((await act(p)).error);
+    }
+    assert.equal(confirmed, 3);
+    assert.deepEqual(calls, []);
+  });
+
+test("原件核准：另存选择或整件核验等待时换代，不允许落盘和系统调用", async t => {
+  const { ctx, fs, root, i, lib, calls, allow, act } = await originalFixture(t);
+  const p = await allow();
+  const dest = join(root, "不可写");
+  ctx.dialog.showSaveDialog = async () => { i.invalidate(); return { filePath: dest }; };
+  assert((await act(p, "export")).error);
+  await assert.rejects(fs.stat(dest), { code: "ENOENT" });
+  const next = await allow(), verify = lib.verify.bind(lib);
+  lib.verify = async f => { const path = await verify(f); i.invalidate(); return path; };
+  assert((await act(next, "reveal")).error);
+  assert.deepEqual(calls, []);
+});
+
+test("原件核准：旧格式、伪装 OLE 与未知后缀保持拒绝，系统错误不泄露路径", async t => {
+  const { ctx, allow, act, calls } = await originalFixture(t,
+    ["旧.doc", "旧.xls", "旧头.docx", "未知.xyz", "新.pdf"]);
+  const p = await allow();
+  for (const [j, pattern] of [/DOCX/, /XLSX/, /旧版文档/, /文件管理器/].entries())
+    assert.match((await act(p, "openFile", j)).error, pattern);
+  assert.deepEqual(calls, []);
+  ctx.shell.openPath = async path => "错误路径 " + path;
+  assert.equal((await act(p, "openFile", 4)).error, "无法打开文件，请检查默认应用或在文件管理器中显示");
+});
+
+async function ordinaryClick(view) {
+  await view.ui.showDetail(view.record.id, -1, 0, { detail: 1, pointerId: 2 });
+  await attachmentTick();
+}
+const originalReply = (...modes) => ({ data: modes.map((mode, i) => ({ key: "k" + i, mode })) });
+
+for (const name of ["a.png", "a.txt", "a.md", "a.pdf"])
+  test("普通详情核准：仅操作时不发预览或写入大图与正文 " + name, async () => {
+    const v = await fileDetail([name], cmd => {
+      assert.equal(cmd, "fileAccess");
+      return originalReply("file-actions-only");
+    });
+    await ordinaryClick(v);
+    assert.deepEqual(v.calls.map(x => x.cmd), ["fileAccess"]);
+    assert.equal(v.calls[0].arg.files[0].hash, "h0");
+    assert.equal(v.ui.modal, "detail");
+    assert.match(v.nodes["file-k0"].textContent, /本地索引未就绪.*默认应用/);
+    assert.equal(v.nodes["file-k0"].innerHTML, undefined);
+  });
+
+test("普通详情核准：明确拒绝、空答复和未知状态不能触发内览或补授权", async () => {
+  for (const reply of [originalReply("deny"), originalReply("unknown"), { error: "拒绝" }, { data: [] }]) {
+    const v = await fileDetail(["a.txt"], () => reply);
+    await ordinaryClick(v);
+    assert.deepEqual(v.calls.map(x => x.cmd), ["fileAccess"]);
+    assert.match(v.nodes["file-k0"].textContent, /无法核实/);
+    assert.equal(v.nodes["file-k0"].innerHTML, undefined);
+  }
+});
+
+test("普通详情核准：混合多件独立展开，单件拒绝不撤其余可用项", async () => {
+  const v = await fileDetail(["a.png", "b.txt", "c.pdf"], cmd => {
+    assert.equal(cmd, "fileAccess");
+    return originalReply("deny", "file-actions-only", "file-actions-only");
+  });
+  await ordinaryClick(v);
+  for (const panel of v.panels) await panel.expand();
+  assert.deepEqual(v.calls.map(x => x.cmd), ["fileAccess"]);
+  assert.match(v.nodes["file-k0"].textContent, /无法核实/);
+  for (const key of ["k1", "k2"]) assert.match(v.nodes["file-" + key].textContent, /默认应用/);
+  assert(v.panels.every(panel => panel.isConnected));
+});
+
+test("普通详情核准：搜索命中来源和详情重绘在禁读时只撤回，不能补发文件操作查询", async () => {
+  for (const kind of ["search", "detail"]) {
+    const v = await fileDetail(["命中.txt"], () => stoppedPreview);
+    v.ui.modal = kind;
+    if (kind === "detail")
+      v.nodes.overlay.querySelector = q => q === ".full[data-search]" ? {} : null;
+    await ordinaryClick(v);
+    assert.deepEqual(v.calls.map(x => x.cmd), ["preview"]);
+    assert.equal(v.ui.modal, "");
+    assert.match(v.nodes.detailNotice.textContent, /索引.*关闭/);
+  }
+});
+
+test("普通详情核准：已批预览遇整库禁读立刻撤销，不改读原件或保留按钮", async () => {
+  const v = await fileDetail(["a.png"], cmd => cmd === "fileAccess" ? originalReply("preview") : stoppedPreview);
+  await ordinaryClick(v);
+  assert.deepEqual(v.calls.map(x => x.cmd), ["fileAccess", "preview"]);
+  assert.equal(v.ui.modal, "");
+  assert(!v.nodes["file-k0"].isConnected);
+  assert.equal(v.nodes.overlay.innerHTML, "");
+});
+
+for (const pending of ["fileAccess", "preview"])
+  test("普通详情核准：停用后重新点击新建节点，忽略原视图迟到的 " + pending, async () => {
+    const late = Promise.withResolvers();
+    let first = true;
+    const v = await fileDetail(["a.txt"], cmd =>
+      !first ? originalReply("file-actions-only") : cmd === pending ? late.promise : originalReply("preview"));
+    await ordinaryClick(v);
+    const old = v.nodes["file-k0"];
+    vm.runInContext("disableIndex({token:accessToken,generation:indexGeneration+1})", v.ui);
+    assert(!old.isConnected && !v.nodes.overlay.innerHTML && v.nodes.detailNotice.textContent);
+    first = false;
+    await ordinaryClick(v);
+    const current = v.nodes["file-k0"];
+    assert.notEqual(current, old);
+    late.resolve(pending === "preview" ? { data: "过期正文" } : originalReply("preview"));
+    await attachmentTick();
+    assert.equal(v.ui.modal, "detail");
+    assert.match(current.textContent, /默认应用/);
+    assert.equal(current.innerHTML, undefined);
+    assert.equal(v.calls.filter(x => x.cmd === "preview").length, +(pending === "preview"));
+  });
+
+test("普通详情核准：单件版本更换后迟到的许可失效", async () => {
+  const late = Promise.withResolvers();
+  const v = await fileDetail(["a.txt"], () => late.promise);
+  await ordinaryClick(v);
+  v.record.files[0] = { ...v.record.files[0], hash: "新摘要" };
+  late.resolve(originalReply("preview"));
+  await attachmentTick();
+  assert.equal(v.calls.length, 1);
+  assert.equal(v.nodes["file-k0"].innerHTML, undefined);
+  assert.equal(v.nodes["file-k0"].textContent, undefined);
+});
+
+test("普通详情核准：仅操作时系统错误在详情内持久提示，保留其余按钮", async () => {
+  const reason = "无法打开文件，请检查默认应用或在文件管理器中显示";
+  const v = await fileDetail(["a.txt"], cmd =>
+    cmd === "fileAccess" ? originalReply("file-actions-only") : { error: reason });
+  await ordinaryClick(v);
+  await v.ui.act("openFile:k0");
+  await attachmentTick();
+  assert.equal(v.nodes["fileError-k0"].textContent, reason);
+  assert.match(v.nodes.overlay.innerHTML, /reveal:k0.*export:k0/);
+  assert.equal(v.ui.modal, "detail");
+  assert.deepEqual(v.calls.map(x => x.cmd), ["fileAccess", "openFile"]);
+});
+
+test("普通详情核准：脚本、模型或批量任务不能通过页面桥伪造用户点击和操作票", async () => {
+  let api;
+  const calls = [];
+  vm.runInNewContext(readFileSync(join(__dirname, "..", "preload.js"), "utf8"), {
+    window: new EventTarget(),
+    process: { isMainFrame: true, contextIsolated: true, sandboxed: true },
+    require: () => ({
+      contextBridge: { exposeInMainWorld(_, value) { api = value; } },
+      ipcRenderer: { invoke(...args) { calls.push(args); } },
+    }),
+  });
+  for (const cmd of ["fileAccess", "openFile", "reveal", "export"]) {
+    const result = await api.request(cmd, { id: 7, ordinary: true, key: "k0", ticket: "fake" }, "t");
+    assert(result.error);
+  }
+  await assert.rejects(api.request("fileDismiss", "fake", "t"));
+  assert.deepEqual(calls, []);
+});
+
+// 每次查验都通过内部查询和原 preview 取得回执，不能用页面的“已同步”字段代替。
+function searchRequest(v, n = 0, panel = require("node:crypto").randomUUID()) {
+  const search = { ...v.request(), panel };
+  return { search, token: "t", rev: search.rev, key: search.files[n].key };
+}
+async function waitOriginalText(v) {
+  await v.host.clear();
+  v.host.approve();
+  assert(await v.i.sync(v.lib, undefined, true));
+  for (let n = 0; n < 100; n++) {
+    const result = await v.i.query("原件正文");
+    if (result.working === false && result.hits.length) return;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.fail("未等到真实正文命中");
+}
+
+test("搜索原件：同步后逐件通过预览才允许三动作，重绘重新核准并废旧票", async t => {
+  const v = await originalFixture(t, ["图.png", "摘录.txt", "档.pdf", "摘要.md"]);
+  await waitOriginalText(v);
+  const first = searchRequest(v);
+  const p = await v.c.call("preview", first);
+  assert.equal(p.data, null);
+  assert(p.ticket && p.stamp);
+  const missing = { ticket: p.ticket, key: v.request().files[1].key };
+  assert((await v.c.call("openFile", missing)).error);
+  for (const n of [1, 2, 3]) {
+    const req = searchRequest(v, n, first.search.panel);
+    const answer = await v.c.call("preview", req);
+    assert.equal(answer.ticket, p.ticket);
+    assert.equal(answer.data, n === 2 ? null : "原件正文");
+    assert.equal((await v.c.call("openFile", { ticket: p.ticket, key: req.key })).error, undefined);
+  }
+  for (const command of ["reveal", "export"])
+    assert.equal((await v.c.call(command, missing)).error, undefined);
+  assert.equal(await v.fs.readFile(join(v.root, "副本"), "utf8"), "原件正文");
+  const update = await v.c.call("preview", searchRequest(v, 1));
+  assert(update.ticket && update.ticket !== p.ticket);
+  assert((await v.c.call("openFile", missing)).error);
+  assert.equal((await v.c.call("openFile", { ...missing, ticket: update.ticket })).error, undefined);
+  assert.deepEqual(v.calls.map(q => q[0]), ["open", "open", "open", "reveal", "open"]);
+});
+
+test("搜索原件：未建、清理中、已清空和未同步不得降级或返回票据", async t => {
+  const v = await originalFixture(t);
+  for (const phase of ["untracked", "clearing", "cleared", "unsynced"]) {
+    if (phase === "clearing") v.i.stopping = true;
+    if (phase === "cleared") { v.i.stopping = false; await v.host.clear(); }
+    if (phase === "unsynced") v.host.approve();
+    for (const n of [0, 1, 2]) {
+      const reply = await v.c.call("preview", searchRequest(v, n));
+      assert.equal(reply.error, stoppedPreview.error);
+      assert.deepEqual(Object.keys(reply), ["error"]);
+    }
+  }
+  assert.deepEqual(v.calls, []);
+});
+
+test("搜索原件：同步后原预览拒绝、清理撤权、移除和回收记录无票", async t => {
+  const v = await originalFixture(t);
+  await waitOriginalText(v);
+  const req = searchRequest(v, 1), success = await v.c.call("preview", req);
+  assert(success.ticket);
+  const original = v.i.preview;
+  v.i.preview = () => null;
+  const denied = await v.c.call("preview", req);
+  assert.equal(denied.error, "附件已变化");
+  assert(!denied.ticket && !denied.data);
+  assert((await v.c.call("openFile", { ticket: success.ticket, key: req.key })).error);
+  v.i.preview = original;
+  const next = await v.c.call("preview", searchRequest(v, 2));
+  assert(next.ticket);
+  await v.host.clear();
+  assert((await v.c.call("reveal", { ticket: next.ticket, key: v.request().files[2].key })).error);
+  await v.lib.commit(db => { const row = db.items[0]; row.removed.push(row.files.splice(1, 1)[0]); });
+  v.host.register();
+  const removed = { ...searchRequest(v), key: req.key };
+  assert(!(await v.c.call("preview", removed)).ticket);
+  await v.lib.commit(db => { db.items[0].deleted = 1; });
+  v.host.register();
+  assert(!(await v.c.call("preview", searchRequest(v))).ticket);
+  assert.deepEqual(v.calls, []);
+});
+
+test("搜索原件：预览等待期间换代不得交出正文或许可", async t => {
+  const v = await originalFixture(t);
+  await waitOriginalText(v);
+  const previous = v.i.request.bind(v.i);
+  v.i.request = async (...args) => {
+    const result = await previous(...args);
+    v.i.invalidate();
+    return result;
+  };
+  const r = await v.c.call("preview", searchRequest(v, 1));
+  assert(r.error && !r.ticket && !r.data);
+  assert.deepEqual(v.calls, []);
+});
+
+test("搜索原件：收藏提交新版后独立核回，换节点及撤权不续用", async t => {
+  const v = await originalFixture(t);
+  const old = await v.allow(), before = v.lib.db.rev;
+  await v.lib.commit(db => { db.items[0].fav = true; });
+  v.host.register();
+  assert.equal(v.lib.db.rev, before + 1);
+  assert((await v.act(old)).error);
+  const request = v.request();
+  request.files.forEach((f, n) => { f.prior = old.files[n].stamp; });
+  const updated = await v.access(request);
+  assert(updated.ticket && updated.ticket !== old.ticket);
+  assert.equal((await v.act(updated)).error, undefined);
+  const file = await v.lib.file(v.lib.db.items[0].files[0]);
+  await v.fs.rename(file, file + ".old");
+  await v.fs.copyFile(file + ".old", file);
+  const changed = await v.access(request);
+  assert.equal(changed.files[0].mode, "deny");
+  assert((await v.act(changed)).error);
+  v.i.publicationSession = () => false;
+  assert.equal((await v.access(request)).mode, "deny");
+  assert.equal(v.calls.length, 1);
+});
+
+// 隔离桥单测仅模拟事件形状和节点归属，真实可信输入另由 Electron 窗口验证。
+function originalBridge() {
+  const listeners = {}, calls = [], commands = [], id = 7, files = [{ key: "k", hash: "h" }];
+  let api, panel, origin, rev = 1, sequence = 0;
+  const node = action => ({
+    isConnected: true, dataset: { a: action }, parentElement: { dataset: {}, matches: () => false },
+    matches(s) { return s.includes(".file-actions") && /^(openFile|reveal|export):/.test(action); },
+    closest(s) {
+      if (s === "button[data-a]") return this;
+      if (s.includes("#matches")) return action.startsWith("hit:") ? origin : null;
+    },
+  });
+  const hit = node("hit:7:0"), row = node("detail:7"), q = { matches: s => s.endsWith("#q") };
+  const list = { querySelector: s => s.includes("hit:") ? hit : row };
+  const dom = {
+    querySelector(s) {
+      if (s.endsWith("#matches")) return list;
+      if (s.endsWith(".full")) return panel;
+      if (s === "#overlay .dialog") return origin;
+    },
+    getElementById: k => k === "file-k" ? panel?.body : {},
+  };
+  function show(search) {
+    if (origin) origin.isConnected = false;
+    if (panel) panel.isConnected = false;
+    origin = { isConnected: true };
+    const buttons = ["openFile", "reveal", "export"].map(k => node(k + ":k"));
+    const body = { closest: () => ({ querySelectorAll: () => buttons }) };
+    const fav = node("fav:7"), check = node("checkOriginal:7");
+    panel = {
+      body, buttons, fav, check, isConnected: true, dataset: { record: "7", rev: String(rev) },
+      hasAttribute: s => s === "data-search" && search,
+      contains: b => [body, ...buttons, fav, check].includes(b),
+    };
+    return panel;
+  }
+  origin = { isConnected: true };
+  vm.runInNewContext(readFileSync(join(__dirname, "..", "preload.js"), "utf8"), {
+    window: { document: dom, addEventListener(k, fn) { (listeners[k] ||= []).push(fn); } },
+    document: dom, crypto: require("node:crypto"),
+    MutationObserver: class { observe() {} disconnect() {} },
+    process: { isMainFrame: true, contextIsolated: true, sandboxed: true },
+    require: () => ({
+      contextBridge: { exposeInMainWorld(_, value) { api = value; } },
+      ipcRenderer: { async invoke(channel, cmd, arg, session) {
+        assert.equal(channel, "library");
+        calls.push({ cmd, arg, session });
+        if (cmd === "fav") return { data: { rev: ++rev } };
+        if (cmd === "preview") return arg.search
+          ? { data: "正文", ticket: "s" + ++sequence, stamp: "原节点" }
+          : { data: "正文" };
+        if (cmd === "fileAccess") return { data: { ticket: "a" + ++sequence,
+          files: [{ mode: "file-actions-only", key: "k", stamp: "原节点" }] } };
+        commands.push({ cmd, arg });
+        return { data: true };
+      } },
+    }),
+  });
+  function gesture(target, trusted = true) {
+    dom.activeElement = target;
+    for (const type of target === q ? ["keydown"] : ["pointerdown", "click"]) {
+      const event = { target, type, eventPhase: 2, button: 0, pointerId: 3, isPrimary: true,
+        detail: 1, key: type === "keydown" ? "Enter" : undefined, isTrusted: trusted,
+        composedPath: () => [target] };
+      for (const f of listeners[type]) f(event);
+    }
+  }
+  const prepare = () => api.prepareDetail(id, rev, "t", files);
+  const preview = () => api.request("preview", { key: "k", rev, token: "t", search: { fake: true } }, "t");
+  const access = () => api.request("fileAccess", { id, rev, files }, "t");
+  return { api, calls, commands, show, gesture, prepare, preview, access, hit, q };
+}
+
+for (const method of ["hit", "q"])
+  test("搜索原件：隔离桥仅在可信选择并通过预览后允许三动作 " + method, async () => {
+    const v = originalBridge();
+    v.gesture(v[method]);
+    const bind = v.prepare();
+    const panel = v.show(true);
+    assert(bind());
+    assert(!v.api.searchReady("k", "t"));
+    const result = await v.preview();
+    assert.deepEqual(Object.keys(result), ["data"]);
+    assert(v.api.searchReady("k", "t"));
+    assert(v.calls[0].arg.search.panel && !v.calls[0].arg.search.fake);
+    for (const button of panel.buttons) {
+      const cmd = button.dataset.a.split(":")[0];
+      v.gesture(button);
+      assert((await v.api.request(cmd, "k", "t")).data);
+    }
+    assert.deepEqual(v.commands.map(x => x.cmd), ["openFile", "reveal", "export"]);
+    assert(v.commands.every(x => x.arg.ticket === "s1"));
+    const renew = v.prepare();
+    const redraw = v.show(true);
+    assert(renew());
+    assert(!v.api.searchReady("k", "t"));
+    await v.preview();
+    v.gesture(redraw.buttons[0]);
+    await v.api.request("openFile", "k", "t");
+    assert.equal(v.commands.at(-1).arg.ticket, "s2");
+  });
+
+test("搜索原件：合成点击和回车不能建立搜索票或伪造查询来源", async () => {
+  for (const method of ["hit", "q"]) {
+    const v = originalBridge();
+    v.gesture(v[method], false);
+    assert(!v.prepare());
+    const panel = v.show(true);
+    await v.preview();
+    assert(!v.calls[0].arg.search && !v.api.searchReady("k", "t"));
+    v.gesture(panel.buttons[0]);
+    assert((await v.api.request("openFile", "k", "t")).error);
+    assert.equal(v.commands.length, 0);
+  }
+});
+
+test("搜索原件：重复拖入后需真实核验，收藏只交接新版依据，不继承旧票", async () => {
+  const v = originalBridge(), initial = v.show(false);
+  assert((await v.access()).error);
+  v.gesture(initial.check, false);
+  assert(!v.prepare());
+  v.gesture(initial.check);
+  const bind = v.prepare(), first = v.show(false);
+  assert(bind());
+  assert.equal((await v.access()).data[0].mode, "file-actions-only");
+  v.gesture(first.fav);
+  await v.api.request("fav", { id: 7 }, "t");
+  const renew = v.prepare(), current = v.show(false);
+  assert(renew());
+  assert((await v.access()).data);
+  assert.equal(v.calls.at(-1).arg.rev, 2);
+  assert.equal(v.calls.at(-1).arg.files[0].prior, "原节点");
+  v.gesture(first.buttons[0]);
+  assert((await v.api.request("openFile", "k", "t")).error);
+  v.gesture(current.buttons[0]);
+  await v.api.request("openFile", "k", "t");
+  assert.equal(v.commands[0].arg.ticket, "a2");
+  v.gesture(current.fav, false);
+  await v.api.request("fav", { id: 7 }, "t");
+  assert(!v.prepare());
+});
+
+test("搜索原件：自动定位图片或文本不发预览，面板有可键盘操作的核验入口", async () => {
+  for (const name of ["a.png", "a.txt", "a.pdf"]) {
+    const v = await fileDetail([name], () => assert.fail("自动定位不能申请许可"));
+    await v.ui.showDetail(7, -1, 0, undefined, true);
+    assert.deepEqual(v.calls, []);
+    assert.match(v.nodes.overlay.innerHTML, /这份附件已在资料库中.*<button[^>]*data-a="checkOriginal:7">核验并启用原件操作/);
+    assert.match(v.nodes["file-k0"].textContent, /请先点击/);
+  }
+});
+
+test("搜索原件：回收站不出现核验入口", async () => {
+  const v = await fileDetail(["已删.txt"], () => ({ error: "附件已失效" }));
+  v.record.deleted = 1;
+  await ordinaryClick(v);
+  assert.doesNotMatch(v.nodes.overlay.innerHTML, /checkOriginal/);
+  assert.deepEqual(v.calls.map(x => x.cmd), ["preview"]);
+});
+
+test("搜索原件：同件后发预览拒绝后，旧回执不能重新授票", async t => {
+  const v = await originalFixture(t);
+  await waitOriginalText(v);
+  const request = searchRequest(v, 1);
+  const wait = Promise.withResolvers(), entered = Promise.withResolvers();
+  const previous = v.i.request.bind(v.i);
+  let count = 0;
+  v.i.request = async (...args) => {
+    if (++count > 1) return { valid: false };
+    const result = await previous(...args);
+    entered.resolve();
+    await wait.promise;
+    return result;
+  };
+  const slow = v.c.call("preview", request);
+  await entered.promise;
+  const denied = await v.c.call("preview", request);
+  wait.resolve();
+  const late = await slow;
+  assert(denied.error && !denied.ticket);
+  assert(late.error && !late.ticket && !late.data);
+  assert.deepEqual(v.calls, []);
+});

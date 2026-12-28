@@ -74,6 +74,11 @@ function sessionIndex(profile,lib){
         g.sameRegistration(pr,r,t) && g.manifest(r,t.digest);
     },
     local:{
+      // 只有模拟登记的首代才代表从未建索引，不能把 route 未决当作未建。
+      untracked(s) {
+        return valid(s) && state.version === 0 && !state.pending && !state.receipt &&
+          !state.decision && !state.live && !i.stopState(lib);
+      },
       route,
       use(s,run){ if(route(s)==="managed")return run("managed"); },
       revision(s){assert(valid(s));return lib.db.rev;},
