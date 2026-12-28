@@ -1908,6 +1908,10 @@ async function libraryRequest(e, cmd, arg, session, action) {
           reply.retainedSession = session;
       } catch {}
     }
+    // 只有附件检查传递固定分类，不透传路径、系统错误码或其他调用的附加字段。
+    if (cmd === "describe" &&
+        ["inside-library", "library-marker", "suspect-marker"].includes(error.attachmentReason))
+      reply.attachmentReason = error.attachmentReason;
     return { ...reply, error: message(error) };
   } finally {
     if (!readOnly) {

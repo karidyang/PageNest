@@ -10,14 +10,12 @@ const { randomUUID: uuid, createHash, createHmac } = require("node:crypto");
 const ensure = (ok, why) => {
   if (!ok) throw Error(why);
 };
-const exists = async (p) =>
-  metadata.lstat(p).then(
-    () => true,
-    (e) => {
-      if (e.code === "ENOENT") return false;
-      throw e;
-    },
-  );
+const statIfPresent = (p) =>
+  metadata.lstat(p).catch((e) => {
+    if (e.code === "ENOENT") return null;
+    throw e;
+  });
+const exists = async (p) => (await statIfPresent(p)) !== null;
 const hash = (data) => createHash("sha256").update(data).digest("hex");
 const safeName = (n) =>
   typeof n === "string" &&
@@ -597,14 +595,20 @@ async function read(root, name = "library.json", proof) {
   return db;
 }
 // 避免把其他库的清单、备份或附件作为可移除的外部原件。
-async function outsideLibraries(dir) {
+async function outsideLibraries(dir, attachment = false) {
   for (let d = dir; ; d = dirname(d)) {
-    if (
-      ((await exists(join(d, "library.json"))) ||
-        (await exists(join(d, "backup.json")))) &&
-      (await exists(join(d, "files")))
-    )
-      throw Error("位置属于已有资料库或备份，请先另存到库外");
+    const manifest = (await statIfPresent(join(d, "library.json"))) ||
+      (await statIfPresent(join(d, "backup.json")));
+    const files = manifest && await statIfPresent(join(d, "files"));
+    if (files) {
+      const error = Error("位置属于已有资料库或备份，请先另存到库外");
+      // 同一次 lstat 只细分提示。损坏的库和链接仍须拦截，不跟随标记或读取外部清单。
+      if (attachment)
+        error.attachmentReason = manifest.isFile() && manifest.nlink === 1 &&
+          manifest.size > 0 && files.isDirectory()
+          ? "library-marker" : "suspect-marker";
+      throw error;
+    }
     if (dirname(d) === d) break;
   }
 }
@@ -814,7 +818,8 @@ class Library {
           (f) => rel === join("files", f.key, f.name),
         ),
       );
-      ensure(owner, "不能再次导入资料库内部文件");
+      if (!owner)
+        throw Object.assign(Error("不能再次导入资料库内部文件"), { attachmentReason: "inside-library" });
       return { owner: owner.id };
     }
     await local(p);
@@ -822,7 +827,7 @@ class Library {
       !/^\.shiye-[a-f0-9-]{36}$/i.test(basename(dirname(real))),
       "请先在原资料详情核对隔离文件",
     );
-    await outsideLibraries(dirname(real));
+    await outsideLibraries(dirname(real), true);
     await fs.access(real, constants.R_OK);
     if (moving) {
       ensure(

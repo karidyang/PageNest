@@ -2246,7 +2246,10 @@ function capture(
         .join("") +
       '</select></div></div><label for="text">正文</label><textarea id="text" placeholder="粘贴聊天记录，或写下临时想法…"></textarea><button class="collect" data-a="pick">' +
       i("clip") +
-      '拖入或选择附件，可添加多个</button><div id="files"></div><div id="multiBox"></div><label for="src">来源</label><input id="src" placeholder="未知"><label for="note">备注</label><input id="note" placeholder="补充说明或下一步安排"><details id="metadata"><summary>标签与摘要</summary><label for="tags">标签</label><input id="tags" maxlength="200"><label for="summary">摘要</label><textarea id="summary" maxlength="400"></textarea></details></div><div id="importOptions"></div><div id="moveNote" aria-live="polite"></div><div id="saveStatus" role="alert" tabindex="-1" style="max-height:25vh;overflow:auto;overflow-wrap:anywhere"></div><div class="row actions"><small class="grow">仅保存在本机</small><button class="outline" data-a="cancel">取消</button><button class="primary" id="saveBtn" data-a="save">' +
+      '拖入或选择附件，可添加多个</button>' +
+      '<div class="fileFeedback"><div role="status" aria-live="polite" aria-atomic="true"><div id="fileProgress"></div><div id="fileIssues"></div></div>' +
+      '<button type="button" id="dismissFiles" data-a="dismissFiles" hidden>关闭提示</button></div>' +
+      '<div id="files"></div><div id="multiBox"></div><label for="src">来源</label><input id="src" placeholder="未知"><label for="note">备注</label><input id="note" placeholder="补充说明或下一步安排"><details id="metadata"><summary>标签与摘要</summary><label for="tags">标签</label><input id="tags" maxlength="200"><label for="summary">摘要</label><textarea id="summary" maxlength="400"></textarea></details></div><div id="importOptions"></div><div id="moveNote" aria-live="polite"></div><div id="saveStatus" role="alert" tabindex="-1" style="max-height:25vh;overflow:auto;overflow-wrap:anywhere"></div><div class="row actions"><small class="grow">仅保存在本机</small><button class="outline" data-a="cancel">取消</button><button class="primary" id="saveBtn" data-a="save">' +
       (r ? "保存修改" : "保存资料") +
       "</button></div>",
   );
@@ -2925,6 +2928,9 @@ async function act(a, submit) {
       break;
     case "edit":
       capture(r);
+      break;
+    case "dismissFiles":
+      if (modal === "capture") dismissFileIssues();
       break;
     case "pick":
       $("upload").click();

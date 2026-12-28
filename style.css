@@ -1537,6 +1537,34 @@ summary::-webkit-details-marker {
   color: var(--accent-text);
   background: var(--accent-soft);
 }
+.fileFeedback {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.fileFeedback [role="status"] {
+  flex: 1;
+  min-width: 0;
+}
+#fileProgress:not(:empty) {
+  color: var(--accent-text);
+  margin-bottom: 6px;
+}
+#fileIssues:not(:empty) {
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border-radius: 6px;
+  color: var(--critical);
+  background: var(--critical-bg);
+  white-space: pre-line;
+}
+#dismissFiles {
+  flex: none;
+  color: var(--accent-text);
+}
 .dialog .results {
   margin-top: 12px;
   overflow: auto;

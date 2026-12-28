@@ -782,18 +782,29 @@ async function addFiles(fs) {
   const session = accessToken,
     box = $("files"),
     arr = Array.from(fs),
-    errors = [];
+    progress = $("fileProgress"),
+    issues = $("fileIssues");
   const stale = () =>
     switching || session !== accessToken || box !== $("files");
-  if (!box || stale()) return;
+  if (!box || stale() || !arr.length) return;
+  // 重叠批次共享这一轮的逐件错误。仅在上一轮全部结束后才因重试清空。
+  if (!loading.get(box)) dismissFileIssues();
+  progress.textContent = "正在检查附件";
   // 已关闭表单的异步检查不能阻塞新表单保存。
   loading.set(box, (loading.get(box) || 0) + 1);
   try {
     for (const file of arr) {
+      let reason, temporary = false;
       try {
         if (stale()) return;
-        const inspected = unwrap(await desktop.inspect(file, session));
+        const reply = await desktop.inspect(file, session);
+        reason = reply.attachmentReason;
+        if ("attachmentReason" in reply || "error" in reply) throw Error(reply.error);
+        const inspected = reply.data;
+        // 只有主侧明确给出空路径或临时文件回执，才允许读剪贴板内容。
+        if (!inspected && inspected !== null) throw Error("校验失败");
         if (!inspected && stale()) return;
+        temporary = inspected === null;
         const f = inspected || {
           name: file.name || "剪贴板.png",
           size: file.size,
@@ -815,16 +826,18 @@ async function addFiles(fs) {
             !$("src").value &&
             !$("tags").value &&
             !$("summary").value &&
-            arr.length === 1
+            // 同表单还有其他批次或拒绝说明时，不能用详情页替换整个表单。
+            arr.length === 1 && loading.get(box) === 1 && !issues.textContent
           ) {
             closeDialog();
             showDetail(f.owner);
             msg("已在资料库中，可直接移动资料");
             return;
           }
-          throw Error("已经入库 · " + get(f.owner).title);
+          throw Error("已在资料库中，可直接移动资料");
         }
-        if (!f.size && f.clip) throw Error("无法读取临时内容");
+        if (temporary && (!f.size || f.bytes.length !== f.size)) throw Error("无法读取临时内容");
+        temporary = false;
         if (f.source && draft.some((v) => v.source === f.source)) {
           call("release", [f.ticket]);
           throw Error("已添加，忽略重复来源");
@@ -833,15 +846,47 @@ async function addFiles(fs) {
         draft.push(f);
       } catch (e) {
         if (stale()) return;
-        errors.push(file.name + " · " + e.message);
+        const name = String(file?.name || "").split(/[\\/]/).pop()
+          .replace(/[\u0000-\u001f\u007f]/g, "") || "临时附件";
+        const hint = fileIssue(reason, temporary, e?.message);
+        const first = !issues.textContent;
+        issues.textContent += (first ? "" : "\n") + name + " · " + hint;
+        $("dismissFiles").hidden = false;
+        if (first) issues.scrollIntoView?.({ block: "nearest" });
       }
     }
     if (stale()) return;
     attachments();
-    if (errors.length) msg(errors.join("、") + "，必要时请先另存至本地");
   } finally {
-    loading.set(box, loading.get(box) - 1);
+    const remaining = loading.get(box) - 1;
+    loading.set(box, remaining);
+    if (!remaining && !stale()) progress.textContent = "";
   }
+}
+function dismissFileIssues() {
+  $("fileIssues").textContent = "";
+  $("dismissFiles").hidden = true;
+}
+function fileIssue(reason, temporary, message) {
+  if (reason === "inside-library")
+    return "文件位于当前资料库内，请从库外的本地目录选择副本";
+  if (reason === "library-marker")
+    return "所在目录或上级目录存在资料库或备份标记，请从库外的本地目录选择副本";
+  if (reason === "suspect-marker")
+    return "所在目录或上级目录存在疑似资料库或备份标记，请从库外的本地目录选择副本";
+  if (temporary) return "无法读取临时内容，请先另存至本地";
+  if (message === "共享或同步位置可能传播删除，请另存到本地普通目录")
+    return "文件位于共享或同步区域，请从本机普通目录选择文件";
+  if (message === "无法确认本地磁盘，请另存到本地普通目录")
+    return "无法确认本地磁盘，请从本机普通目录选择文件";
+  // 系统错误或 IPC 异常可能夹带完整路径，只显示已知的固定提示。
+  return [
+    "已添加，忽略重复来源", "已在资料库中，可直接移动资料",
+    "没有权限，请检查文件是否被占用", "没有访问权限", "文件正在使用",
+    "未找到文件，请检查磁盘连接及原位置", "文件名不兼容，请先另存",
+    "只支持普通本地文件，请先另存副本", "请先在原资料详情核对隔离文件",
+    "不支持网络共享目录",
+  ].includes(message) ? message : "附件校验失败，请检查文件位置和访问权限";
 }
 function importOptions(n) {
   const group = (cmd, label, choices, current) =>
