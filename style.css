@@ -1579,6 +1579,28 @@ summary::-webkit-details-marker {
   background: #f3f3f3;
   border-top: 1px solid var(--stroke);
 }
+/* 矮窗里操作栏不能覆盖附件按钮，详情随正文一起滚动。 */
+.form-detail .full > .actions {
+  position: static;
+}
+.detail-notice {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
+.detail-notice:has(#detailNotice:not(:empty)) {
+  padding: 10px 16px;
+  background: var(--accent-soft);
+}
+#detailNotice {
+  flex: 1;
+}
+.form-detail .file-error:not(:empty) {
+  margin: 8px 0;
+  color: #a4262c;
+  line-height: 1.5;
+}
 .dialog.form-capture,
 .dialog.form-batch {
   display: flex;

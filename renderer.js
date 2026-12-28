@@ -2384,8 +2384,10 @@ function syncKind() {
 function freshFiles() {
   return draft.filter((f) => f.ticket);
 }
-async function showDetail(id, attach = -1, occurrence = 0) {
+async function showDetail(id, attach = -1, occurrence = 0, pointer) {
   if (switching || !accessToken) return;
+  const fromSearch = modal === "search" ||
+    (modal === "detail" && !!$("overlay").querySelector(".full[data-search]"));
   const matched =
     modal === "search"
       ? $("matches").querySelector('.contentHit[data-a^="hit:' + id + ':"]')
@@ -2462,13 +2464,16 @@ async function showDetail(id, attach = -1, occurrence = 0) {
   const current = body.querySelector('[data-id="' + r.id + '"]');
   current?.classList.add(mode === "grid" ? "chosen" : "selected");
   persist();
+  detailNotice();
   openDialog(
     "detail",
     "资料详情",
-    '<div class="line"></div><div class="full">' + detail(r) + "</div>",
+    '<div class="line"></div><div class="full"' + (fromSearch ? " data-search" : "") +
+      ">" + detail(r) + "</div>",
     true,
   );
-  loadAttachments(r);
+  rememberDetailClick(pointer);
+  loadAttachments(r, !fromSearch && !snippet);
   if (attach >= 0) {
     const el = document.querySelectorAll(".full details")[attach];
     if (el) {
@@ -2564,7 +2569,7 @@ function search() {
   $("q").focus();
 }
 
-async function act(a, submit) {
+async function act(a, submit, pointer) {
   if (switching) return;
   const [cmd, x] = a.split(":"),
     r = get(x),
@@ -2711,6 +2716,7 @@ async function act(a, submit) {
         x,
         Number(a.split(":")[2]),
         Number(a.split(":")[3] || 0),
+        pointer,
       );
       break;
     case "batch":
@@ -2914,8 +2920,11 @@ async function act(a, submit) {
       rev = !rev;
       render();
       break;
+    case "dismissDetailNotice":
+      detailNotice();
+      break;
     case "detail":
-      showDetail(x);
+      showDetail(x, -1, 0, pointer);
       break;
     case "close":
       guard();
@@ -2978,6 +2987,30 @@ async function act(a, submit) {
   }
 }
 
+// 弹窗会改变同一坐标的点击目标，浏览器可能把第二击重新计为第一次。
+let detailClick;
+function rememberDetailClick(e) {
+  detailClick = e?.detail > 0 ? {
+    round: dialogRound, id: e.pointerId, x: e.clientX, y: e.clientY, time: e.timeStamp,
+  } : null;
+}
+function guardDetailClick(e) {
+  const first = detailClick;
+  if (!first || modal !== "detail" || first.round !== dialogRound ||
+      (e.type === "click" && !e.detail) || !e.target.closest("#overlay")) return;
+  const same = first.id === e.pointerId && e.button === 0 &&
+    Math.hypot(e.clientX - first.x, e.clientY - first.y) <= 8;
+  // 从按下算起，即使按住后才松手，也不能误执行刚出现的按钮。
+  if (e.type === "pointerdown") first.held = same && e.timeStamp - first.time <= 360;
+  if (same && (first.held || e.timeStamp - first.time <= 360)) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }
+  if (e.type === "click") first.held = false;
+}
+window.addEventListener("pointerdown", guardDetailClick, true);
+window.addEventListener("click", guardDetailClick, true);
+
 document.addEventListener("click", (e) => {
   if (switching || (saving && !e.target.closest("#stop"))) return;
   if (discarding && !e.target.closest("#guard")) return;
@@ -3001,7 +3034,7 @@ document.addEventListener("click", (e) => {
     return;
   if (b?.dataset.a === "rebuildIndex") return;
   if (b?.dataset.notice) return timer?.run?.(b);
-  if (b?.isConnected) act(b.dataset.a);
+  if (b?.isConnected) act(b.dataset.a, undefined, e);
 });
 function bindUpload() {
   // 文件选择结果可能晚于换库，复用旧节点会把上次选择交给新会话的处理函数。

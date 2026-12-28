@@ -143,6 +143,7 @@ function ready(s) {
   closeDialog();
   clearNotice();
   dragId = null;
+  detailNotice();
   accessToken = s.accessToken;
   bindUpload();
   switching = false;
@@ -562,7 +563,9 @@ async function extra(cmd, x) {
         await call("revealLib");
         break;
       }
+      return call(cmd, x);
     case "openFile":
+      return openAttachment(x);
     case "source":
     case "export":
       await call(cmd, x);
@@ -592,6 +595,33 @@ async function extra(cmd, x) {
       break;
   }
 }
+const opening = new WeakMap();
+async function openAttachment(key) {
+  const record = get(working), session = accessToken, rev = settings.rev;
+  const status = $("fileError-" + key);
+  if (modal !== "detail" || !status?.isConnected || !record?.files.some(f => f.key === key))
+    return;
+  // 同键在重开后可能对应全新的面板，旧请求的结果只属于当时的按钮。
+  const request = {};
+  opening.set(status, request);
+  status.textContent = "";
+  try {
+    await call("openFile", key, session);
+  } catch (error) {
+    if (switching || session !== accessToken || rev !== settings.rev ||
+        modal !== "detail" || get(working) !== record || !status.isConnected ||
+        status !== $("fileError-" + key) || opening.get(status) !== request) return;
+    // 系统异常可能附带本地路径，只呈现可直接指导操作的提示。
+    const reason = error?.message;
+    status.textContent = [
+      "无法打开文件，请检查默认应用或在文件管理器中显示",
+      "请用可信软件另存为 DOCX 或 XLSX",
+      "旧版文档请先转换",
+      "为安全起见，该类型请在文件管理器中核对",
+      "请等待当前任务结束",
+    ].includes(reason) ? reason : "无法打开文件，请核对附件是否完整、可访问。";
+  }
+}
 function attachmentList(r) {
   return (
     r.files
@@ -606,21 +636,19 @@ function attachmentList(r) {
           ". " +
           esc(f.name) +
           "</span><small>" +
-          kb(f.size) +
+          esc(extInfo(f.name).label) + " · " + kb(f.size) +
           "</small>" +
           i("down") +
           "</summary>" +
           (f.original !== f.name
             ? "<small>原名 " + esc(f.original) + "</small>"
             : "") +
-          '<div id="file-' +
-          f.key +
-          '">正在核对附件…</div>' +
           '<div class="row file-actions">' +
-          btn("openFile:" + f.key, "系统打开") +
+          btn("openFile:" + f.key, "用系统默认应用打开", "primary") +
           btn("reveal:" + f.key, "在" + fm() + "中显示") +
           btn("export:" + f.key, "另存为") +
-          "</div>" +
+          '</div><div class="file-error" role="status" aria-live="polite" aria-atomic="true" id="fileError-' +
+          f.key + '"></div><div id="file-' + f.key + '">正在核对附件…</div>' +
           (f.pending
             ? '<div class="movebox">已保存，原件待核对<br>' +
               esc(f.pending.source) +
@@ -680,6 +708,10 @@ function disableIndex(stamp) {
   revokeIndexView();
   return true;
 }
+function detailNotice(message = "") {
+  $("detailNotice").textContent = message;
+  $("dismissDetailNotice").hidden = !message;
+}
 function revokeIndexView() {
   // 已发出的预览或检索响应可能晚于清空确认到达，先让旧视图与模型任务失效。
   previewGeneration++;
@@ -691,7 +723,10 @@ function revokeIndexView() {
     $("indexState").innerHTML = "";
     lookup();
   }
-  if (modal === "detail") closeDialog();
+  if (modal === "detail") {
+    closeDialog();
+    detailNotice("索引预览不可用，已关闭资料详情。请在设置中核对索引状态。");
+  }
 }
 desktop.indexDisabled((stamp) => {
   const revoked = disableIndex(stamp);
@@ -699,7 +734,7 @@ desktop.indexDisabled((stamp) => {
   if (revoked && settingsView?.attached())
     refreshSettingsStatus();
 });
-function loadAttachments(r) {
+function loadAttachments(r, ordinary = false) {
   // 延迟展开属于建卡时的会话，不能在 toggle 到达时借用新库对同名键的权限。
   const generation = previewGeneration,
     index = indexGeneration,
@@ -727,7 +762,9 @@ function loadAttachments(r) {
       const writable = () => el.isConnected && el === $("file-" + key);
       if (staleOwner() || !writable()) return;
       try {
-        const t = await call("preview", { key: f.key, token, rev });
+        // 普通文件的示意图只使用清单字段。搜索结果、正文和图片仍需独立核权。
+        const metadataOnly = ordinary && detail && !r.deleted && !isText(f.name) && !isImg(f.name);
+        const t = metadataOnly ? undefined : await call("preview", { key: f.key, token, rev });
         if (staleOwner() || !writable()) return;
         el.innerHTML = isText(f.name)
           ? textView(f.name, t)
@@ -1600,7 +1637,7 @@ const invalidAttachments = new Set([
   "对象或权限变化，拒绝发布",
 ]);
 function reviewDetail(view, result) {
-  if (!result || blockedQuery(result)) return closeDialog();
+  if (!result || blockedQuery(result)) return revokeIndexView();
   for (const { key, error, partial } of result.errors) {
     if (partial === true || !invalidAttachments.has(error)) continue;
     const card = view.cards.get(key);
