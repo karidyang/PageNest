@@ -738,6 +738,11 @@ async function extract(f, live) {
     guard.owned(directory, true) === folderId && current() && valid(f) &&
     !Atomics.load(owner.dispute, 0) && live();
   if (!data || !same()) return withdrawn;
+  // 与 read-text.js:235 保持一致：在通过 valid/source 原件身份与 SHA-256 核验后，
+  // 对非受支持扩展名（含 .DS_Store 及无扩展名附件）直接返回暂不支持该格式，避免以空扩展名调用 parseTemporary 触发临时件参数异常。
+  const ext = require("node:path").extname(f.name).slice(1).toLowerCase();
+  if (!/^(pdf|jpe?g|png|docx?|xlsx?|txt|md|markdown)$/.test(ext))
+    return { error: "暂不支持该格式" };
   // 异步取票前退出原持有。主侧只接受本线程的专用一次性回复端口。
   return parseTemporary(f,data,live,async (path,verify)=>{
     if (!same()) return withdrawn;

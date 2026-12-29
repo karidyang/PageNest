@@ -16,6 +16,48 @@ const statIfPresent = (p) =>
     throw e;
   });
 const exists = async (p) => (await statIfPresent(p)) !== null;
+async function isBenignMacMeta(dir, name, useMetadata = false) {
+  if (process.platform !== "darwin" || name !== ".DS_Store") return false;
+  const target = join(dir, name);
+  try {
+    const st = useMetadata
+      ? await metadata.lstat(target, { bigint: true })
+      : await fs.lstat(target, { bigint: true });
+    return st.isFile() && !st.isSymbolicLink() && BigInt(st.nlink) === 1n;
+  } catch (e) {
+    if (e && e.code === "ENOENT") return false;
+    throw e;
+  }
+}
+async function filteredEntries(dir, useMetadata = false) {
+  const names = useMetadata ? await metadata.readdir(dir) : await fs.readdir(dir);
+  const kept = [];
+  for (const name of names) {
+    if (await isBenignMacMeta(dir, name, useMetadata)) continue;
+    kept.push(name);
+  }
+  return kept;
+}
+async function removeEmptyAttachmentDir(base, dir) {
+  const realBase = await fs.realpath(base);
+  const parentDir = await fs.realpath(dirname(dir));
+  if (parentDir !== realBase) return;
+  try {
+    await fs.rmdir(dir);
+    return;
+  } catch (e) {
+    if (e?.code !== "ENOTEMPTY" && e?.code !== "EEXIST") return;
+  }
+  if (process.platform !== "darwin") return;
+  const entries = await fs.readdir(dir).catch(() => null);
+  if (!entries || entries.length !== 1 || entries[0] !== ".DS_Store") return;
+  if (!(await isBenignMacMeta(dir, ".DS_Store", false))) return;
+  const ds = join(dir, ".DS_Store");
+  const st = await fs.lstat(ds, { bigint: true });
+  if (!st.isFile() || st.isSymbolicLink() || BigInt(st.nlink) !== 1n) return;
+  await fs.unlink(ds);
+  await fs.rmdir(dir);
+}
 const hash = (data) => createHash("sha256").update(data).digest("hex");
 const safeName = (n) =>
   typeof n === "string" &&
@@ -683,7 +725,7 @@ async function empty(root, budget, writes) {
   }
   await local(root);
   ensure(
-    !(await fs.readdir(root)).length,
+    !(await filteredEntries(root, false)).length,
     "请选择空目录，已有库请使用打开功能",
   );
   await fs.access(root, constants.W_OK);
@@ -1022,7 +1064,7 @@ class Library {
           await this.verify(f);
           await fs.unlink(p);
         }
-        await fs.rmdir(dirname(p)).catch(() => {});
+        await removeEmptyAttachmentDir(join(this.root, "files"), dirname(p)).catch(() => {});
       } catch (e) {
         if (e.code !== "ENOENT") throw e;
       }
@@ -1051,7 +1093,7 @@ class Library {
             );
           } else await fs.unlink(p);
         }
-        await fs.rmdir(dirname(p)).catch(() => {});
+        await removeEmptyAttachmentDir(join(this.root, "files"), dirname(p)).catch(() => {});
       } catch (e) {
         if (e.code !== "ENOENT") throw e;
       }
@@ -1661,4 +1703,6 @@ module.exports = {
   exists,
   ensure,
   read,
+  isBenignMacMeta,
+  filteredEntries,
 };

@@ -16,7 +16,27 @@ const {
   local,
   mapping,
   envelope,
+  filteredEntries: libraryFilteredEntries,
 } = require("./library");
+const filteredEntries =
+  libraryFilteredEntries ||
+  (async (dir) => {
+    const names = await metadata.readdir(dir);
+    if (process.platform !== "darwin") return names;
+    const kept = [];
+    for (const n of names) {
+      if (n === ".DS_Store") {
+        try {
+          const st = await metadata.lstat(join(dir, n), { bigint: true });
+          if (st.isFile() && !st.isSymbolicLink() && BigInt(st.nlink) === 1n) continue;
+        } catch (e) {
+          if (!e || e.code !== "ENOENT") throw e;
+        }
+      }
+      kept.push(n);
+    }
+    return kept;
+  });
 const { capacity, unknownHfs } = require("./capacity");
 const { held } = require("./holder-session");
 const { verified, inspect, rootId, bind, load } = require("./protection");
@@ -627,7 +647,7 @@ async function migrate(source, parent, p, authorize, witness, proof) {
       snapshot = join(parent, "snapshot-" + id),
       stage = join(parent, ".stage-" + id),
       target = join(parent, "Shiye-" + id, "library");
-    ensure(!(await metadata.readdir(parent)).length, "目标被占用");
+    ensure(!(await filteredEntries(parent, true)).length, "目标被占用");
     const registryBefore = await registryState(p);
     const space = await capacity(parent, p, db);
     const physical =
@@ -813,7 +833,7 @@ async function handoff(p, lib, delta, dest, confirm, deliver) {
     await local(d);
     await outsideLibraries(d);
     await privateDir(d);
-    ensure(!(await metadata.readdir(d)).length, "请选择独立的空目录");
+    ensure(!(await filteredEntries(d, true)).length, "请选择独立的空目录");
   }
   ensure(delta !== dest, "两个目录必须独立");
   const old = await verifySnapshot(r);
@@ -877,7 +897,7 @@ async function handoff(p, lib, delta, dest, confirm, deliver) {
     ensure(
       (await privateDir(delta)) === dId &&
         (await privateDir(dest)) === tId &&
-        !(await metadata.readdir(dest)).length,
+        !(await filteredEntries(dest, true)).length,
       "交接目标变化或已占用",
     );
     ensure(

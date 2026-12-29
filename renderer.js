@@ -1780,6 +1780,11 @@ function settingsPage() {
     '</span><div class="grow"><h3>回收站</h3><small>资料和附件一直保留，只有手动永久删除或清空后才会从磁盘移除。</small></div><button class="outline" data-a="go:trash">打开回收站</button></div></section>' +
     '<section class="setcard"><h3>本地备份与恢复</h3><p class="small">包含项目、资料、附件、收藏和回收站。请选择库外空目录，建议使用其他磁盘。</p><div class="row"><button class="primary" data-a="backup">完整备份</button><button class="outline" data-a="recover">恢复备份</button><button class="outline" data-a="open">打开已有库</button>' +
     '<span id="rollbackButton" hidden></span></div><p class="small" id="snapshotTime" hidden></p>' +
+    (typeof libraryActionError === "string" && libraryActionError
+      ? '<p class="liberr" id="settingsLibError" role="alert">' +
+        esc(libraryActionError) +
+        "</p>"
+      : "") +
     "</section></div>"
   );
 }
@@ -2075,14 +2080,36 @@ function refreshSettingsStatus() {
       }
       if (!modal && document.activeElement === $("settingsRebuild")?.nextElementSibling)
         revealRebuild(document.activeElement);
+      if (
+        !modal &&
+        typeof pendingLibErrorScroll === "boolean" &&
+        pendingLibErrorScroll &&
+        typeof revealSettingsLibError === "function"
+      ) {
+        pendingLibErrorScroll = false;
+        revealSettingsLibError();
+        if (typeof requestAnimationFrame === "function")
+          requestAnimationFrame(() => revealSettingsLibError());
+      }
     })
     .catch(() => {
       if (view.current()) status.textContent = "状态不可用";
+      if (
+        !modal &&
+        typeof pendingLibErrorScroll === "boolean" &&
+        pendingLibErrorScroll &&
+        typeof revealSettingsLibError === "function"
+      ) {
+        pendingLibErrorScroll = false;
+        revealSettingsLibError();
+      }
     });
 }
 
 function go(v, h = 0) {
   picks = null;
+  if (typeof libraryActionError === "string") libraryActionError = "";
+  if (typeof pendingLibErrorScroll === "boolean") pendingLibErrorScroll = false;
   closeDialog();
   page = v;
   here = h || 0;
