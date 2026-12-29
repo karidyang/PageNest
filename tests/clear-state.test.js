@@ -3678,7 +3678,7 @@ test("普通详情核准：明确拒绝、空答复和未知状态不能触发�
     const v = await fileDetail(["a.txt"], () => reply);
     await ordinaryClick(v);
     assert.deepEqual(v.calls.map(x => x.cmd), ["fileAccess"]);
-    assert.match(v.nodes["file-k0"].textContent, /无法核实/);
+    assert.match(v.nodes["file-k0"].textContent, /暂时无法确认这个文件的状态|请检查资料库后重新点开/);
     assert.equal(v.nodes["file-k0"].innerHTML, undefined);
   }
 });
@@ -3691,7 +3691,7 @@ test("普通详情核准：混合多件独立展开，单件拒绝不撤其余�
   await ordinaryClick(v);
   for (const panel of v.panels) await panel.expand();
   assert.deepEqual(v.calls.map(x => x.cmd), ["fileAccess"]);
-  assert.match(v.nodes["file-k0"].textContent, /无法核实/);
+  assert.match(v.nodes["file-k0"].textContent, /暂时无法确认这个文件的状态|请检查资料库后重新点开/);
   for (const key of ["k1", "k2"]) assert.match(v.nodes["file-" + key].textContent, /默认应用/);
   assert(v.panels.every(panel => panel.isConnected));
 });
@@ -4052,7 +4052,7 @@ test("搜索原件：自动定位图片或文本不发预览，面板有可键�
     const v = await fileDetail([name], () => assert.fail("自动定位不能申请许可"));
     await v.ui.showDetail(7, -1, 0, undefined, true);
     assert.deepEqual(v.calls, []);
-    assert.match(v.nodes.overlay.innerHTML, /这份附件已在资料库中.*<button[^>]*data-a="checkOriginal:7">核验并启用原件操作/);
+    assert.match(v.nodes.overlay.innerHTML, /这份附件已在资料库中.*<button[^>]*data-a="checkOriginal:7">重新检查文件/);
     assert.match(v.nodes["file-k0"].textContent, /请先点击/);
   }
 });
@@ -4230,4 +4230,385 @@ test("预览退持：整读后回执被撤销不能把已读字节交给搜索�
 
 test("预览退持：停建完成后原回执不可再用于搜索", async t => {
   await heldPreview(t, ["资料.txt"], 0, true, v => v.host.clear(false));
+});
+
+test("回归 R2：真实 order-host 与 store 对干净未完成接入返 uninitialized 且不误停发，篡改或残留必触发 stop", async (t) => {
+  const fs = require("node:fs"), os = require("node:os"), { randomUUID } = require("node:crypto");
+  const prevMask = process.umask(0o077);
+  t.after(() => process.umask(prevMask));
+  const P = require("../private.cjs"), R = require("../records.cjs");
+  const hostMod = require("../order-host.cjs");
+  const { hash } = require("../chunks");
+  async function setup(name) {
+    const base = fs.mkdtempSync(join(os.tmpdir(), "r2-" + name + "-"));
+    fs.chmodSync(base, 0o700);
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const controlRoot = join(base, "control"), profile = join(base, "profile"), libDir = join(base, "lib");
+    fs.mkdirSync(controlRoot, { mode: 0o700 });
+    fs.mkdirSync(profile, { mode: 0o700 });
+    const lib = await require("../library").Library.create(libDir);
+    const installation = hostMod.initialize(controlRoot, profile, () => true);
+    const profileId = P.directory(profile), rootEntity = P.directory(lib.root);
+    const part = R.part(lib.root, lib.db.id, null);
+    const regData = {
+      id: lib.db.id,
+      roots: { [lib.db.id]: { root: lib.root, identity: rootEntity, priorRoots: [], secret: lib.secret, rev: lib.db.rev, checksum: hash(lib.db) } },
+    };
+    const checksum = hash(regData), regFile = join(profile, "location-v2.json");
+    const row = P.freeze(R.describe(profile, lib.db.id, regData.roots[lib.db.id], false));
+    const writer = randomUUID(), session = randomUUID();
+    const derive = (role) => hash(JSON.stringify([role, installation, lib.db.id, rootEntity, part, profileId]));
+    const intent = P.freeze({
+      dir: profile, dirId: profileId, writer, request: randomUUID(), activeId: lib.db.id,
+      kind: "create", mode: "create", operation: null, prevStamp: null, prevChecksum: null, checksum, rows: [row],
+    });
+    let frameNow, stopped = 0;
+    const h = hostMod.create({
+      root: controlRoot, installation, profile, side: "main",
+      paired: () => true,
+      take: (method, input) => frameNow = Object.freeze({ method, input, facts: frameNow.facts, pin: frameNow.pin }),
+      live: () => true,
+      digest: (v) => hash(JSON.stringify(v)),
+      helper: (p, file) => Object.freeze({ profile: p, helper: file, identity: profileId, command: "config-lock-v1", ready: true, sha256: "a".repeat(64) }),
+      record: () => undefined,
+      onStop: () => { stopped++; },
+    });
+    const pin = Object.freeze({});
+    const regFacts = (stage) => Object.freeze({
+      side: "main", owner: true, held: true, exclusive: true, installation, dir: profile, dirId: profileId,
+      writer, activeId: lib.db.id, cause: stage, purpose: "registry", approved: true, closed: true, retired: true, fresh: true,
+    });
+    const prep = Object.freeze({ stage: "prepare", intent, stamp: null, root: lib.root, previousRoot: null });
+    frameNow = { facts: regFacts("prepare"), pin };
+    h.orderAuthority.registryUpdate(prep);
+    fs.writeFileSync(regFile, JSON.stringify({ data: regData, checksum }), { flag: "wx", mode: 0o600, flush: true });
+    const stamp = R.registryStamp(profile);
+    const commit = Object.freeze({ stage: "commit", intent, stamp, root: lib.root, previousRoot: null });
+    frameNow = { facts: regFacts("commit"), pin };
+    h.orderAuthority.registryUpdate(commit);
+    const probe = (customStamp = stamp) => {
+      const q = Object.freeze({ dir: profile, dirId: profileId, library: lib.db.id, root: lib.root, partition: part, entity: rootEntity, registry: customStamp, side: "main", writer, session, pending: null, purpose: "probe" });
+      frameNow = {
+        pin: Object.freeze({}),
+        facts: P.freeze({
+          side: "main", owner: true, held: true, exclusive: true, installation, dir: profile, dirId: profileId,
+          library: lib.db.id, root: lib.root, partition: part, partitions: [part], entity: rootEntity,
+          registry: customStamp, writer, session, purpose: "probe", permission: true, instance: null,
+          before: R.summary(row), lineage: derive("lineage"), access: derive("access"), cache: derive("cache"),
+          blocks: Object.fromEntries(R.barriers.map(k => [k, null])),
+        }),
+      };
+      return h.orderAuthority.localEvidence(q);
+    };
+    const dbPath = join(controlRoot, installation, "authority.sqlite");
+    return { base, profile, part, lib, installation, regFile, dbPath, probe, getStopped: () => stopped };
+  }
+  const clean = await setup("clean");
+  const reply = clean.probe();
+  assert.equal(reply.type, "library-denied");
+  assert.equal(reply.reason, "uninitialized");
+  assert.equal(clean.getStopped(), 0);
+  const { DatabaseSync } = require("node:sqlite");
+  for (const mode of ["only-w", "stray-history", "paused", "index", "corrupt-reg"]) {
+    const s = await setup(mode);
+    if (mode === "only-w" || mode === "stray-history") {
+      const db = new DatabaseSync(s.dbPath);
+      const k = JSON.stringify([s.installation, s.lib.db.id]);
+      if (mode === "only-w") db.prepare("INSERT INTO authority VALUES(?,?)").run(k, JSON.stringify({ key: k, version: 0 }));
+      else {
+        db.exec("PRAGMA foreign_keys = OFF");
+        db.prepare("INSERT INTO history VALUES(?,?,?,?,?)").run(k, 0, "birth", hash(""), JSON.stringify({ key: k, version: 0 }));
+      }
+      db.close();
+    } else if (mode === "paused") {
+      fs.writeFileSync(join(s.profile, "paused-" + s.part), "paused", { mode: 0o600 });
+    } else if (mode === "index") {
+      fs.mkdirSync(join(s.profile, "index-" + s.part), { mode: 0o700 });
+    } else {
+      fs.writeFileSync(s.regFile, "{}", { mode: 0o600 });
+    }
+    assert.throws(() => s.probe());
+    assert.equal(s.getStopped(), 1, mode + " must trigger stop");
+  }
+});
+
+test("回归 R3：activate 首次接入调用无创世 birthLibrary 并建空分区，异常残留拒建且零删改", async (t) => {
+  const fs = require("node:fs"), os = require("node:os");
+  const base = fs.mkdtempSync(join(os.tmpdir(), "r3-adopt-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const libDir = join(base, "lib"), profile = join(base, "profile");
+  fs.mkdirSync(profile, { mode: 0o700 });
+  const lib = await require("../library").Library.create(libDir);
+  lib.bound = true; lib.secret = "sec"; lib.warnings = [];
+  const calls = [], part = require("../records.cjs").part(lib.root, lib.db.id, null);
+  const partDir = join(profile, "index-" + part), stopFile = join(profile, "paused-" + part);
+  const index = {
+    profile, publishing: true, failures: new Set(), publicationSession: null,
+    paths: () => ({ id: part, dir: partDir, stop: stopFile }),
+    close: async () => {}, resume: async () => {},
+  };
+  let adoptFlag = true;
+  const ctx = {
+    config: profile, content: index, lib: null, dirty: false, closing: false, switchingLibrary: false,
+    accessToken: "", handoffs: new Map(), randomUUID: require("node:crypto").randomUUID,
+    win: { isDestroyed: () => false, webContents: { isDestroyed: () => false, isCrashed: () => false } },
+    models: { cancel() {} }, tickets: new Map(),
+    ensure: (ok, msg) => { if (!ok) throw Error(msg); },
+    message: (e) => e.message, hash: require("../chunks").hash,
+    allFiles: (db) => db.items.flatMap((r) => r.files || []),
+    protection: {
+      takeRelocation: () => false, takeUpgrade: () => false,
+      takeAdoption: () => { const v = adoptFlag; adoptFlag = false; return v; },
+      takeCreation: () => assert.fail("adopt must not takeCreation"),
+    },
+    guard: { requireOrder() {}, flush() {}, manifest: () => true },
+    managementCall: (_i, owner, op, details) => calls.push({ owner, op, genesis: details.genesis }),
+    require: (id) => require(id.startsWith("./") ? join("..", id) : id),
+  };
+  const src = readFileSync(join(__dirname, "..", "main.js"), "utf8");
+  vm.runInNewContext(src.slice(src.indexOf("async function activate("), src.indexOf("async function state(")), ctx);
+  await ctx.activate(lib);
+  assert.deepEqual(calls.map((c) => c.op), ["birthLibrary", "birth"]);
+  assert.equal(calls[0].genesis, undefined);
+  assert(fs.statSync(partDir).isDirectory() && fs.readdirSync(partDir).length === 0);
+  // Residual check must fail closed without deleting residual file
+  fs.rmSync(partDir, { recursive: true });
+  fs.writeFileSync(stopFile, "paused", { mode: 0o600 });
+  adoptFlag = true;
+  await assert.rejects(ctx.activate(lib), /历史索引残留或状态异常/);
+  assert.equal(index.publicationSession, null);
+  assert.equal(fs.readFileSync(stopFile, "utf8"), "paused");
+});
+
+test("回归 R4：.form-done 查看资料首击放行，合成事件与非 done 弹窗返回 gesture-required", async () => {
+  function doneBridge(selectorAllowed, trusted = true) {
+    const listeners = {}, calls = [], files = [{ key: "k", hash: "h" }];
+    let api, panel, origin;
+    const node = (action, cls = "") => ({
+      isConnected: true, dataset: { a: action }, parentElement: { dataset: {}, matches: () => false },
+      matches(s) {
+        if (s.includes(".dialog.form-done")) return selectorAllowed && action === "detail:7";
+        return s.includes(".file-actions") && /^(openFile|reveal|export):/.test(action);
+      },
+      closest(s) { return s === "button[data-a]" ? this : null; },
+    });
+    const doneBtn = node("detail:7");
+    const dom = {
+      querySelector(s) { return s.endsWith(".full") ? panel : s === "#overlay .dialog" ? origin : null; },
+      getElementById: (k) => k === "file-k" ? panel?.body : {},
+    };
+    origin = { isConnected: true };
+    vm.runInNewContext(readFileSync(join(__dirname, "..", "preload.js"), "utf8"), {
+      window: { document: dom, addEventListener(k, fn) { (listeners[k] ||= []).push(fn); } },
+      document: dom, crypto: require("node:crypto"),
+      MutationObserver: class { observe() {} disconnect() {} },
+      process: { isMainFrame: true, contextIsolated: true, sandboxed: true },
+      require: () => ({
+        contextBridge: { exposeInMainWorld(_, value) { api = value; } },
+        ipcRenderer: { async invoke(_ch, cmd, arg) {
+          calls.push({ cmd, arg });
+          return { data: { ticket: "d1", files: [{ key: "k", mode: "file-actions-only", stamp: "s" }] } };
+        } },
+      }),
+    });
+    dom.activeElement = doneBtn;
+    for (const type of ["pointerdown", "click"]) {
+      const ev = { target: doneBtn, type, eventPhase: 2, button: 0, pointerId: 1, isPrimary: true, detail: 1, isTrusted: trusted, composedPath: () => [doneBtn] };
+      for (const f of listeners[type]) f(ev);
+    }
+    const bind = api.prepareDetail(7, 1, "t", files);
+    if (bind) {
+      origin.isConnected = false;
+      const buttons = ["openFile", "reveal", "export"].map((k) => node(k + ":k"));
+      const body = { closest: () => ({ querySelectorAll: () => buttons }) };
+      panel = { body, buttons, isConnected: true, dataset: { record: "7", rev: "1" }, hasAttribute: () => false, contains: (b) => [body, ...buttons].includes(b) };
+      assert.equal(bind(), true);
+    } else {
+      panel = { isConnected: true, dataset: { record: "7", rev: "1" }, hasAttribute: () => false, contains: () => false };
+    }
+    return { api, calls };
+  }
+  const ok = doneBridge(true, true);
+  const res = await ok.api.request("fileAccess", { id: 7, rev: 1, files: [{ key: "k", hash: "h" }] }, "t");
+  assert.equal(ok.calls.length, 1);
+  assert.equal(res.data[0].mode, "file-actions-only");
+  for (const [allowed, trusted] of [[true, false], [false, true]]) {
+    const bad = doneBridge(allowed, trusted);
+    const r = await bad.api.request("fileAccess", { id: 7, rev: 1, files: [{ key: "k", hash: "h" }] }, "t");
+    assert.equal(bad.calls.length, 0);
+    assert.equal(r.reason, "gesture-required");
+  }
+});
+
+test("回归 R5：originalStatus 区分同步瞬态与未完成初始化，originalRoute 仍返 undefined", async (t) => {
+  const { i, lib, host } = await originalFixture(t);
+  assert.equal(typeof i.originalStatus, "function");
+  for (const patch of [
+    () => { i.starting = {}; },
+    () => { i.closing = Promise.resolve(); },
+    () => { i.resetting = {}; },
+    () => { i.temporaryJobs.add({}); },
+  ]) {
+    const saved = { s: i.starting, c: i.closing, r: i.resetting };
+    patch();
+    assert.equal(i.originalStatus(lib).reason, "index-syncing");
+    assert.equal(i.originalRoute(lib), undefined);
+    i.starting = saved.s; i.closing = saved.c; i.resetting = saved.r; i.temporaryJobs.clear();
+  }
+  await host.clear();
+  host.approve();
+  assert(await i.sync(lib, undefined, true));
+  i.rev = lib.db.rev + 1;
+  assert.equal(i.originalStatus(lib).reason, "index-syncing");
+  assert.equal(i.originalRoute(lib), undefined);
+  await host.clear();
+  i.stopping = true;
+  assert.equal(i.originalStatus(lib).reason, "index-pending-clear");
+  i.stopping = false;
+  i.isolated.add(i.paths(lib).stop);
+  assert.equal(i.originalStatus(lib).reason, "index-quarantined");
+  i.isolated.delete(i.paths(lib).stop);
+  host.guard.local.uninitialized = () => true;
+  host.guard.local.untracked = () => false;
+  const origStopState = i.stopState;
+  i.stopState = () => null;
+  assert.equal(i.originalStatus(lib).reason, "library-not-initialized");
+  assert.equal(i.originalRoute(lib), undefined);
+  i.stopState = origStopState;
+});
+
+test("回归 R6：fileAccess 返回独立原因码且不泄路径，UI 按可重试白话提示渲染内联按钮", async (t) => {
+  const { fs, root, lib, i, ctx, access, allow, act, request, host } = await originalFixture(t, ["图.jpg"]);
+  const firstPermit = await allow();
+  const file = await lib.file(lib.db.items[0].files[0]);
+  const data = await fs.readFile(file);
+  data[0] ^= 1;
+  await fs.writeFile(file, data);
+  assert.equal((await act(firstPermit, "openFile", 0)).error, "附件已变化，请重新检查后再打开");
+  const withPrior = request();
+  withPrior.files[0].prior = firstPermit.files[0].stamp;
+  const modPrior = await access(withPrior);
+  assert.equal(modPrior.files[0].reason, "file-modified");
+  assert(!JSON.stringify(modPrior).includes(root));
+  await fs.writeFile(file, Buffer.concat([data, Buffer.from("x")]));
+  const mod = await access();
+  assert.equal(mod.files[0].reason, "file-modified");
+  assert(!JSON.stringify(mod).includes(root));
+  await fs.unlink(file);
+  const miss = await access();
+  assert.equal(miss.files[0].reason, "file-missing");
+  assert(!JSON.stringify(miss).includes(root));
+  const mf = join(lib.root, "library.json"), rawMf = await fs.readFile(mf);
+  await fs.writeFile(mf, "{}");
+  const badMf = await access();
+  assert.equal(badMf.mode, "deny");
+  assert(!JSON.stringify(badMf).includes(root));
+  await fs.writeFile(mf, rawMf);
+  lib.db.stage = {};
+  const staged = await access();
+  assert.equal(staged.reason, "manifest-changed");
+  delete lib.db.stage;
+  i.starting = {};
+  assert.equal((await access()).reason, "index-syncing");
+  i.starting = null;
+  i.stopping = true;
+  assert.equal((await access()).reason, "index-pending-clear");
+  i.stopping = false;
+  i.isolated.add(i.paths(lib).stop);
+  assert.equal((await access()).reason, "index-quarantined");
+  i.isolated.delete(i.paths(lib).stop);
+  const origTurn = ctx.guard.orderTurn;
+  ctx.guard.orderTurn = () => Promise.reject(Object.assign(Error("busy"), { name: "Deferred" }));
+  ctx.guard.localYield = () => true;
+  assert.equal((await access()).reason, "lock-busy");
+  ctx.guard.orderTurn = origTurn;
+  host.guard.local.uninitialized = () => true;
+  host.guard.local.untracked = () => false;
+  assert.equal((await access()).reason, "library-not-initialized");
+
+  // UI check for all 11 reason codes + unknown + healthy
+  const retryable = new Set(["library-not-initialized", "gesture-required", "index-syncing", "lock-busy", "view-changed"]);
+  const allCodes = [
+    "library-not-initialized", "gesture-required", "index-syncing", "index-quarantined",
+    "index-pending-clear", "file-missing", "file-modified", "file-unreadable",
+    "manifest-changed", "lock-busy", "view-changed", "unexpected-code",
+  ];
+  const seenTexts = new Set();
+  for (const code of allCodes) {
+    const v = await fileDetail(["a.jpg"], () => ({ data: [{ key: "k0", mode: "deny", reason: code }] }));
+    v.nodes["fileRetry-k0"] = { isConnected: true, innerHTML: "" };
+    await ordinaryClick(v);
+    const text = v.nodes["file-k0"].textContent;
+    assert(!/无法核实|原件操作|核验/.test(text), code + ": " + text);
+    assert(!seenTexts.has(text), "duplicate text for " + code);
+    seenTexts.add(text);
+    const retryHtml = v.nodes["fileRetry-k0"].innerHTML;
+    if (retryable.has(code)) assert.match(retryHtml, /checkOriginal:7.*重新检查文件/);
+    else assert.equal(retryHtml, "", code + " must not show retry");
+  }
+  const ok = await fileDetail(["a.jpg"], () => originalReply("file-actions-only"));
+  ok.nodes["fileRetry-k0"] = { isConnected: true, innerHTML: "" };
+  await ordinaryClick(ok);
+  assert.equal(ok.nodes["fileRetry-k0"].innerHTML, "");
+});
+
+test("回归 R7：无手势 showDetail 明确提示 gesture-required 并渲染内联重试按钮", async () => {
+  const v = await fileDetail(["a.jpg"], () => assert.fail("无手势不得发送 IPC"));
+  v.nodes["fileRetry-k0"] = { isConnected: true, innerHTML: "" };
+  await v.ui.showDetail(7, -1, 0, undefined, false, true);
+  await attachmentTick();
+  assert.deepEqual(v.calls, []);
+  assert.match(v.nodes["file-k0"].textContent, /不是直接从资料列表点开/);
+  assert.match(v.nodes["fileRetry-k0"].innerHTML, /checkOriginal:7.*重新检查文件/);
+  const actionsSrc = readFileSync(join(__dirname, "..", "actions.js"), "utf8");
+  const rendererSrc = readFileSync(join(__dirname, "..", "renderer.js"), "utf8");
+  assert.equal((actionsSrc.match(/showDetail\([^;]*,\s*true\);/g) || []).length, 5);
+  assert.match(rendererSrc, /case "backDetail":\s*showDetail\(x, -1, 0, undefined, false, true\);/);
+  assert.match(rendererSrc, /case "detail":\s*showDetail\(x, -1, 0, pointer, false, !pointer\);/);
+  assert.match(rendererSrc, /showDetail\(x, -1, 0, undefined, false, true\);/);
+});
+
+test("回归 R8：详情底栏无孤立按钮、extInfo 映射完整、窄屏批量栏换行及按钮自适应高度", async () => {
+  const v = await fileDetail(["a.jpg"], () => originalReply("file-actions-only"));
+  v.ui.detail = (r) => v.ui.attachmentList(r) + '<div class="row actions"></div>';
+  await ordinaryClick(v);
+  assert.doesNotMatch(v.nodes.overlay.innerHTML, /checkOriginal/);
+  assert.match(v.nodes.overlay.innerHTML, /<div class="row actions"><\/div><\/div>$/);
+  const rendererSrc = readFileSync(join(__dirname, "..", "renderer.js"), "utf8");
+  const extOfFn = rendererSrc.slice(rendererSrc.indexOf("function extOf("), rendererSrc.indexOf("const directory ="));
+  const extInfoFn = rendererSrc.slice(rendererSrc.indexOf("function extInfo("), rendererSrc.indexOf("function fileCard("));
+  const extBox = {};
+  vm.runInNewContext(extOfFn + "\n" + extInfoFn + "\nthis.extInfo = extInfo;", extBox);
+  for (const ext of ["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "heic"])
+    assert.equal(extBox.extInfo("a." + ext).label, "图片");
+  assert.equal(extBox.extInfo("a.txt").label, "文本");
+  assert.equal(extBox.extInfo("a.md").label, "Markdown");
+  assert.equal(extBox.extInfo("a.markdown").label, "Markdown");
+  const css = readFileSync(join(__dirname, "..", "style.css"), "utf8");
+  assert.match(css, /\.btn,\s*\.outline\s*\{[^}]*min-height:\s*34px;[^}]*height:\s*auto;/);
+  assert.match(css, /\.primary,\s*\.forest\s*\{[^}]*min-height:\s*34px;[^}]*height:\s*auto;/);
+  assert.match(css, /\.form-detail \.full > \.actions\s*\{[^}]*flex-wrap:\s*wrap;/);
+  assert.match(css, /\.form-batch \.actions\s*\{[^}]*flex-wrap:\s*wrap;/);
+  assert.match(css, /@media \(max-width: 540px\) \{[\s\S]*\.form-batch \.actions[\s\S]*flex-wrap:\s*wrap;/);
+});
+
+test("回归 R9：同形黑话提示已白话化且不弱化阻断语义", async () => {
+  const actionsSrc = readFileSync(join(__dirname, "..", "actions.js"), "utf8");
+  const mainSrc = readFileSync(join(__dirname, "..", "main.js"), "utf8");
+  assert(!mainSrc.includes("升级快照归属无法核实"));
+  assert(!mainSrc.includes("停建登记未确认"));
+  assert(!mainSrc.includes("停建登记尚未核实"));
+  assert(!mainSrc.includes("当前附件或权限已变化"));
+  const box = { items: [{ deleted: 0, files: [{ key: "k1", name: "doc.pdf" }] }] };
+  vm.runInNewContext(
+    actionsSrc.slice(actionsSrc.indexOf("function indexIssues("), actionsSrc.indexOf("const retryingHere =")),
+    box,
+  );
+  const rawErr = "本次刷新未通过原件核验，索引未更新。请核对原件和读取权限。";
+  const parsed = box.indexIssues([{ key: "k1", error: rawErr }]);
+  assert.match(parsed.summary, /有 1 个文件未能读取或已被改动，搜索索引未更新/);
+  assert(!parsed.summary.includes("原件核验"));
+  const translated = box.issueReason({ key: "k1", error: rawErr }, false, "doc.pdf");
+  assert.match(translated, /这个文件未能读取或已被改动/);
+  assert(!translated.includes("原件核验"));
 });

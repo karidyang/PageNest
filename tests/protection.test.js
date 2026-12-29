@@ -459,3 +459,44 @@ test("C02 原生 JSON 同一位置字段乱序不影响块 ID", () => {
     chunks(f, [Object.fromEntries(Object.entries(part).reverse())], "p"),
   );
 });
+test("回归 R1：首次接入旧 v2 库标记 takeAdoption，历史残留拒建且零删改", async (t) => {
+  const base = await fs.mkdtemp(resolve(".test-adopt-"));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const { part } = require("../records.cjs");
+  const { registeredHost } = require("./phase2.cjs");
+  const a = join(base, "lib-a"), p = join(base, "prof-a");
+  await fs.mkdir(p, { mode: 0o700 });
+  const libA = await Library.create(a);
+  const hostA = registeredHost(p);
+  assert.equal(typeof hostA.takeAdoption, "function");
+  const opened = await hostA.registered(p, a, async () => true);
+  assert.equal(hostA.takeAdoption(opened), true);
+  assert.equal(hostA.takeAdoption(opened), false);
+  const reopened = await hostA.registered(p);
+  assert.equal(hostA.takeAdoption(reopened), false);
+  assert.equal(opened.db.id, libA.db.id);
+  for (const kind of ["paused", "index", "legacy"]) {
+    const b = join(base, "lib-" + kind), pk = join(base, "prof-" + kind);
+    await fs.mkdir(pk, { mode: 0o700 });
+    const libB = await Library.create(b);
+    const id = part(libB.root, libB.db.id, null);
+    let markerPath;
+    if (kind === "paused") {
+      markerPath = join(pk, "paused-" + id);
+      await fs.writeFile(markerPath, "paused", { mode: 0o600 });
+    } else if (kind === "index") {
+      const dir = join(pk, "index-" + id);
+      await fs.mkdir(dir, { mode: 0o700 });
+      markerPath = join(dir, "leftover.txt");
+      await fs.writeFile(markerPath, "keep", { mode: 0o600 });
+    } else {
+      markerPath = join(pk, "content-v1-" + id + ".sqlite");
+      await fs.writeFile(markerPath, "legacy", { mode: 0o600 });
+    }
+    const before = await fs.readFile(markerPath, "utf8");
+    const hostB = registeredHost(pk);
+    await assert.rejects(hostB.registered(pk, b, async () => true), /历史索引或保护文件残留/);
+    await assert.rejects(fs.lstat(join(pk, "location-v2.json")), { code: "ENOENT" });
+    assert.equal(await fs.readFile(markerPath, "utf8"), before);
+  }
+});
