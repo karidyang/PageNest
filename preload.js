@@ -131,10 +131,11 @@ window.addEventListener("click", e => {
 // 入口来源和系统动作均由隔离世界观察，页面不能通过普通参数声明“已点击”。
 // 搜索只能沿同步预览逐件核准，收藏只交接核对依据，不交接任何操作票。
 const fileCommands = new Set(["openFile", "reveal", "export"]);
+const previewReasons = new Set(["preview-indexing", "preview-encoding", "preview-index-stale"]);
 const fileReasons = new Set([
   "library-not-initialized", "gesture-required", "index-syncing", "index-quarantined",
   "index-pending-clear", "file-missing", "file-modified", "file-unreadable",
-  "manifest-changed", "lock-busy", "view-changed",
+  "manifest-changed", "lock-busy", "view-changed", ...previewReasons,
 ]);
 const filePanels = new WeakMap(), details = new WeakMap();
 const currentPanel = () => window.document?.querySelector("#overlay > .cover > .form-detail > .full");
@@ -293,7 +294,18 @@ async function previewRequest(arg, session) {
   // 单件撤回会以同名提示节点替换正文，原读回执不能绑定到替换节点。
   const body = query.search && document.getElementById("file-" + key);
   const reply = await ipcRenderer.invoke("library", "preview", query, session);
-  if (reply.error || !query.search) return reply;
+  if (reply.error) {
+    // 保持精确单键停用应答不变，同时对其他错误只转发白名单原因码，绝不外泄路径或原始异常。
+    if (reply.error === "索引已停用，不能读取附件预览" && Object.keys(reply).length === 1)
+      return reply;
+    const reason = fileReasons.has(reply.reason) ? reply.reason : undefined;
+    if (!query.search && current(view) && view.session === session && view.rev === rev &&
+        (!reason || !previewReasons.has(reason)))
+      view.stamps.delete(key);
+    if (reply.error === "资料库会话已变化") return { error: reply.error };
+    return reason ? { error: "附件已变化", reason } : { error: "附件已变化" };
+  }
+  if (!query.search) return reply;
   if (body !== document.getElementById("file-" + key)) {
     if (!current(view) && reply.ticket)
       ipcRenderer.invoke("library", "fileDismiss", reply.ticket, session).catch(() => {});

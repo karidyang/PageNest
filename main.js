@@ -615,7 +615,7 @@ async function dispatch(cmd, a, states) {
       });
       ensure(
         !(await exists(dest)),
-        "库内文件仍然存在，请先在文件管理器核对并移开异常文件",
+        "库内已存在同名文件「" + f.name + "」，为防止覆盖已停止自动替换。请先在文件管理器中核对或移开该文件，再重试或重新导入。",
       );
       await fs.copyFile(src, dest, 1);
       await lib.verify(f);
@@ -1474,7 +1474,7 @@ async function searchPreview(e, arg, session) {
     view.previews.set(key, attempt);
     view.files.delete(key);
     await guard.orderTurn();
-    if (view.previews.get(key) !== attempt) return { error: "附件已变化" };
+    if (view.previews.get(key) !== attempt) return { error: "附件已变化", reason: "view-changed" };
     Object.assign(view, checkOriginalView(view, e));
     if (view.route !== "preview") return denied;
     const entry = originalEntry(view, f, search.files[i].prior);
@@ -1482,7 +1482,7 @@ async function searchPreview(e, arg, session) {
     if (reply.error) return reply;
     checkOriginalView(view, e);
     if (view.previews.get(key) !== attempt || originalIdentity(view, f) !== entry.identity)
-      return { error: "附件已变化" };
+      return { error: "附件已变化", reason: "view-changed" };
     view.files.set(key, entry);
     return { data: reply.data, ticket: view.ticket, stamp: entry.stamp };
   } catch { return denied; }
@@ -1765,19 +1765,67 @@ async function libraryRequest(e, cmd, arg, session, action) {
       const current = () => senderCurrent() && content === index && lib === owner &&
         index.lib === owner && index.publicationSession === scope.session &&
         index.sameQuery(round) && activeFile(key, token, rev) === f && !index.blocked(owner);
+      const previewHints = new Set(["preview-indexing", "preview-encoding", "preview-index-stale"]);
+      const revokeOriginal = () => {
+        if (originalView?.owner === owner && originalView.session === session && originalView.rev === rev)
+          originalView.files.delete(key);
+      };
+      const stoppedReply = () =>
+        senderCurrent() && content === index && lib === owner &&
+        (index.rev === null || index.blocked(owner))
+          ? { error: "索引已停用，不能读取附件预览" }
+          : { error: "附件已变化", reason: "view-changed" };
+      const physicalFail = (err) => {
+        revokeOriginal();
+        const reason = err?.code === "ENOENT" || err?.code === "ENOTDIR"
+          ? "file-missing"
+          : err?.code === "EACCES" || err?.code === "EPERM"
+            ? "file-unreadable"
+            : "file-modified";
+        return { error: "附件已变化", reason };
+      };
+      // 仅在 current() 为真且主进程独立通过 guard.bytes 完整 SHA-256 核验后，才保留原件三按钮并返回白名单文案码；绝不透出未验正文。
+      const managedFallback = (hint) => {
+        if (!current()) { revokeOriginal(); return stoppedReply(); }
+        try { guard.bytes(owner.root, f); } catch (err) { return physicalFail(err); }
+        if (!current()) { revokeOriginal(); return stoppedReply(); }
+        return { error: "附件已变化", reason: previewHints.has(hint) ? hint : "preview-indexing" };
+      };
       let result;
       if (managed) {
         // 单件答复可能早于工作线程退持。共用原请求期限，等目录让出后仍用原回执同步重核。
         const until = process.hrtime.bigint() + 15000000000n;
         result = await index.request({ validate: key }, undefined, undefined, until);
-        await guard.orderTurn(until);
+        try {
+          await guard.orderTurn(until);
+        } catch (err) {
+          if (guard.orderBusy?.(err) || guard.localYield?.(err))
+            return managedFallback("preview-indexing");
+          revokeOriginal();
+          if (senderCurrent() && content === index && lib === owner &&
+              (index.rev === null || index.blocked(owner)))
+            return { error: "索引已停用，不能读取附件预览" };
+          throw err;
+        }
       }
-      ensure(current() && (!managed || result?.valid === true), "附件已变化");
-      const bytes = index.preview(scope, f, result);
-      ensure(bytes, "附件已变化");
+      if (!current()) { revokeOriginal(); return stoppedReply(); }
+      if (managed && result?.valid !== true) return managedFallback(result?.reason);
+      let bytes;
+      try {
+        bytes = index.preview(scope, f, result);
+      } catch (err) {
+        return physicalFail(err);
+      }
+      if (!bytes) {
+        if (managed) return managedFallback("preview-indexing");
+        try { guard.bytes(owner.root, f); } catch (err) { return physicalFail(err); }
+        revokeOriginal();
+        return { error: "附件已变化", reason: "view-changed" };
+      }
       const data = bytes.toString("utf8", 0, 2097152) +
         (bytes.length > 2097152 ? "\n… 内容较长，请另存查看全文" : "");
-      ensure(current() && (!managed || index.accepts(result, key)), "附件已变化");
+      if (!current()) { revokeOriginal(); return stoppedReply(); }
+      if (managed && !index.accepts(result, key)) return managedFallback("preview-indexing");
       return { data };
     }
     if (["clearIndex", "pauseIndex", "cancelPending"].includes(cmd)) {

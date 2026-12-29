@@ -968,10 +968,13 @@ class Library {
     for (const f of allFiles(this.db)) {
       try {
         const p = await this.file(f);
-        if ((await fs.stat(p)).size !== f.size) throw Error();
+        if ((await fs.stat(p)).size !== f.size) throw Object.assign(Error(), { code: "SIZE" });
         if (f.pending) await this.verify(f);
-      } catch {
-        this.warnings.push(f.name + " 缺失或已变化，请在详情重新定位");
+      } catch (e) {
+        const missing = e?.code === "ENOENT" || e?.code === "ENOTDIR";
+        this.warnings.push(
+          f.name + (missing ? " 缺失，请在详情重新定位" : " 已变化或损坏，请在详情核对原件"),
+        );
         continue;
       }
       if (f.pending) {

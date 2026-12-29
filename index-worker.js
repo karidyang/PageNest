@@ -1255,6 +1255,18 @@ function attachChoices(proof) {
   Object.assign(proof,{ serial, image, revision });
   return true;
 }
+// 仅在受管 validate 未通过时提供非授权分类线索；主进程仍须独立通过 guard.bytes 全文 SHA-256 核验后才采用文案。
+function validateHint(k) {
+  const f = active.get(k);
+  if (!f) return "preview-index-stale";
+  const r = records.get(k);
+  if (!r || inFlight === f || queue.includes(f) || refreshing.has(k) || staged(k) !== undefined)
+    return "preview-indexing";
+  const err = r.error || "";
+  if (err === "请转换为 UTF-8 文本" || err === "不支持的文本编码" || err === "未识别到文字")
+    return "preview-encoding";
+  return "preview-index-stale";
+}
 function receive({
   files,
   ticket: next,
@@ -1337,6 +1349,16 @@ function receive({
           ? { valid: !!records.get(validate)?.attempt && !records.get(validate).unconfirmed && authorized(active.get(validate)) }
           : excerpt(key, budget);
       });
+      if (typeof validate === "string" && result?.valid !== true) {
+        checkCache();
+        if (!fresh(round)) return;
+        return reply({
+          id,
+          result: current() && !Atomics.load(ticket.dispute, 0)
+            ? { ...denied, reason: validateHint(validate) }
+            : denied,
+        });
+      }
       const proof = receipt(id, nonce, result, one);
       if (mode === "ordinary" && proof) {
         // 空词也含进度。只给仍在本轮的实际来源签发逐件失效格，不向页面传送。
@@ -1355,7 +1377,12 @@ function receive({
       if ((mode === "managed" ? !attachChoices(proof) :
           proof?.sources.some(s => !piece(active.get(s.key), "retain", () => {}))) ||
           !current() || Atomics.load(ticket.dispute, 0))
-        return reply({ id, result: denied });
+        return reply({
+          id,
+          result: typeof validate === "string" && current() && !Atomics.load(ticket.dispute, 0)
+            ? { ...denied, reason: "preview-indexing" }
+            : denied,
+        });
       if (typeof q === "string") watchBuild(proof, result);
       reply({ id, result, proof });
     });
@@ -1381,7 +1408,13 @@ if (!ending) parentPort.on("message", async (packet) => {
   try { await guard.orderTurn(packet.until); }
   catch (error) {
     if (!guard.localYield(error)) return fault();
-    if (packet.id) parentPort.postMessage({id:packet.id,result:{failed:true,hits:[],errors:[]}});
+    if (packet.id) parentPort.postMessage({
+      id: packet.id,
+      result: {
+        failed: true, hits: [], errors: [],
+        ...(typeof packet.validate === "string" ? { reason: "preview-indexing" } : {}),
+      },
+    });
     return;
   }
   if (ending) return;

@@ -782,11 +782,12 @@ const fileAccessMessages = {
     retry: false,
   },
   "file-missing": {
-    text: "资料库里找不到这个文件，可能已被移动或删除，请先恢复原文件后重新点开。",
+    text: "资料库里找不到这个文件，可能已被移动或删除，可点击下方“重新定位”找回原文件。",
     retry: false,
+    relink: true,
   },
   "file-modified": {
-    text: "这个文件在外部被改动过，与保存时的记录不一致，请先确认文件来源后再处理。",
+    text: "这个文件在外部被改动过，与保存时的记录不一致，已禁止打开和自动覆盖。请先在文件管理器中确认来源，如有需要请另建资料重新导入。",
     retry: false,
   },
   "file-unreadable": {
@@ -810,6 +811,43 @@ const defaultFileAccessMessage = {
   text: "暂时无法确认这个文件的状态，请检查资料库后重新点开这条资料。",
   retry: false,
 };
+const previewOnlyMessages = {
+  "preview-indexing": {
+    text: "索引仍在处理中，暂不显示应用内预览，可直接用系统默认应用打开原件。",
+    retry: true,
+  },
+  "preview-encoding": {
+    text: "该文件不是 UTF-8 编码或暂无可提取文字，暂不支持应用内预览和全文搜索，可直接用系统默认应用打开原件。",
+    retry: false,
+  },
+  "preview-index-stale": {
+    text: "原文件完整未改动，但本机索引记录待核对，暂不显示应用内预览，可直接用系统默认应用打开原件。如需恢复预览，请到设置清空缓存后重建索引。",
+    retry: false,
+  },
+};
+function renderFileDenial(el, f, r, reason, showRetry) {
+  const info = Object.hasOwn(fileAccessMessages, reason)
+    ? fileAccessMessages[reason]
+    : defaultFileAccessMessage;
+  el.setAttribute?.("role", "status");
+  if (info.relink && !r.deleted) {
+    // 真实 DOM 中先设置 innerHTML 再设置 textContent 会清空子节点，故按宿主能力分支。
+    if (typeof document !== "undefined" && typeof el.replaceChildren === "function") {
+      const p = document.createElement("p");
+      p.className = "small";
+      p.textContent = info.text;
+      el.replaceChildren(p);
+      el.insertAdjacentHTML("beforeend", btn("relink:" + f.key, "重新定位"));
+    } else {
+      el.textContent = info.text;
+      el.innerHTML = '<p class="small">' + esc(info.text) + "</p>" + btn("relink:" + f.key, "重新定位");
+    }
+  } else {
+    el.textContent = info.text;
+    if (typeof el.replaceChildren !== "function" && el.innerHTML) el.innerHTML = "";
+  }
+  showRetry(!!info.retry);
+}
 function loadAttachments(r, ordinary = false, access, duplicate = false) {
   // 延迟展开属于建卡时的会话，不能在 toggle 到达时借用新库对同名键的权限。
   const generation = previewGeneration,
@@ -842,10 +880,10 @@ function loadAttachments(r, ordinary = false, access, duplicate = false) {
         rev !== settings.rev;
       const writable = () => el.isConnected && el === $("file-" + key);
       if (staleOwner() || !writable()) return;
+      let mode;
       try {
         // 核准答复只属于本次点击创建的面板。明确禁读仍走原有撤回，
         // 绝不在 preview 拒绝之后补取原件许可或改读图片。
-        let mode;
         if (access) {
           const choices = await access;
           if (staleOwner() || !writable()) return;
@@ -853,12 +891,7 @@ function loadAttachments(r, ordinary = false, access, duplicate = false) {
           mode = entry?.mode;
           if (mode !== "preview" && mode !== "file-actions-only") {
             const reason = entry?.reason || (!Array.isArray(choices) ? choices?.reason : undefined);
-            const info = Object.hasOwn(fileAccessMessages, reason)
-              ? fileAccessMessages[reason]
-              : defaultFileAccessMessage;
-            el.setAttribute?.("role", "status");
-            el.textContent = info.text;
-            showRetry(info.retry);
+            renderFileDenial(el, f, r, reason, showRetry);
             return;
           }
           if (mode === "file-actions-only") {
@@ -915,11 +948,21 @@ function loadAttachments(r, ordinary = false, access, duplicate = false) {
           if (detail) revokeIndexView();
           return;
         }
-        el.innerHTML =
-          '<p class="liberr">附件缺失或不可用 · ' +
-          esc(e.message) +
-          "</p>" +
-          btn("relink:" + f.key, "重新定位");
+        const reason = e?.reason;
+        if (Object.hasOwn(previewOnlyMessages, reason)) {
+          const info = previewOnlyMessages[reason];
+          // 仅普通详情已由 fileAccess 核准且主进程独立完成 guard.bytes 校验时启用原件三按钮；搜索未颁票时保持禁用。
+          if (ordinary && mode === "preview" && !r.deleted) {
+            for (const button of controls) button.disabled = false;
+          }
+          el.setAttribute?.("role", "status");
+          el.textContent = info.text;
+          if (typeof el.replaceChildren !== "function" && el.innerHTML) el.innerHTML = "";
+          showRetry(!!info.retry && ordinary && !r.deleted);
+          return;
+        }
+        for (const button of controls) button.disabled = true;
+        renderFileDenial(el, f, r, reason, showRetry);
       }
     };
     const panel = el.closest("details");

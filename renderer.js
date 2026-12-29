@@ -1739,6 +1739,7 @@ function settingsPage() {
     m.label +
     " 本机设置，不影响另一台电脑的资料库。</p>" +
     '<section class="setcard"><h3>隐私与索引缓存</h3><p class="small" id="privacyStatus">正在核对…</p><p class="small">本机明文索引仅用于检索。清空成功后保持停建，重启也不会自行恢复。清空保留原件和备份，不擦除系统快照。旧 DOC、XLS 仅按文件名搜索，请用可信软件另存为 DOCX、XLSX。图片仅 PNG、JPEG 支持识别，其他格式可保存，预览取决于系统。</p><div class="row index-cleanup"><button class="outline" data-a="pauseIndex">暂停并清理</button><button class="outline" data-a="clearIndex">清空本库缓存</button><button hidden id="cancelPending" class="outline" data-a="cancelPending">取消待确认清理</button></div>' +
+    '<p class="small warn" id="untrackedGuide" hidden>请先确认清空本库缓存，再重建索引。</p>' +
     rebuildControl("settingsRebuild", "primary") +
     '</section>' +
     // 先完整呈现本地索引说明，避免模型卡换行把授权条件挤出首屏。
@@ -1938,6 +1939,17 @@ function refreshSettingsStatus() {
   settingsView?.clear();
   const status = $("privacyStatus");
   const cancelPending = $("cancelPending");
+  const guide = $("untrackedGuide");
+  const rebuildBtn = $("settingsRebuild")?.nextElementSibling;
+  const clearBtn = cancelPending?.parentElement?.querySelector?.('[data-a="clearIndex"]');
+  const setUntrackedGuard = (needClearFirst) => {
+    if (guide) guide.hidden = !needClearFirst;
+    if (rebuildBtn) rebuildBtn.disabled = !!needClearFirst;
+    if (clearBtn?.classList) {
+      clearBtn.classList.toggle("primary", !!needClearFirst);
+      clearBtn.classList.toggle("outline", !needClearFirst);
+    }
+  };
   const slot = $("rollbackButton"),
     note = $("snapshotTime");
   const session = accessToken,
@@ -1982,6 +1994,7 @@ function refreshSettingsStatus() {
       slot.innerHTML = "";
       note.textContent = "";
       slot.hidden = note.hidden = true;
+      setUntrackedGuard(false);
       if (follow) focusSettingsStatus(status);
     },
   };
@@ -2006,6 +2019,7 @@ function refreshSettingsStatus() {
       // 旧问题只能先核销，不能当成新询问的确认令牌。
       for (const button of cancelPending.parentElement?.querySelectorAll?.('[data-a="pauseIndex"],[data-a="clearIndex"]') || [])
         button.hidden = r.awaiting === true;
+      setUntrackedGuard(r.awaiting !== true && r.untracked === true && r.firstIndex !== true);
       const migration = settings.migration;
       const snapshot =
         migration?.rule === 3 &&
