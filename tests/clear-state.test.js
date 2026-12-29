@@ -2552,7 +2552,7 @@ test("有权的当前预览和真正缺件仍保留原有提示", async () => {
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(el.innerHTML, "old");
   v.c.ctx.guard.bytes = () => {
-    throw Error("找不到文件");
+    throw Object.assign(Error("找不到文件"), { code: "ENOENT" });
   };
   v.ui.loadAttachments({ files: [f] });
   await new Promise((resolve) => setImmediate(resolve));
@@ -3330,12 +3330,19 @@ test("文件详情：独立通知先到，旧成功或拒读不能影响新面�
   }
 });
 
-test("文件详情：单件变更保留重新定位，不能误作整库停用", async () => {
-  const { show, nodes, ui } = await fileDetail(["a.txt"], () => ({ error: "附件已变化" }));
-  await show();
-  assert.equal(ui.modal, "detail");
-  assert.match(nodes["file-k0"].innerHTML, /重新定位/);
-  assert.equal(nodes.detailNotice.textContent, "");
+test("文件详情：单件缺件保留重新定位，改动或无原因码不显示重新定位且不误作整库停用", async () => {
+  const missing = await fileDetail(["a.txt"], () => ({ error: "附件已变化", reason: "file-missing" }));
+  await missing.show();
+  assert.equal(missing.ui.modal, "detail");
+  assert.match(missing.nodes["file-k0"].innerHTML, /重新定位/);
+  assert.equal(missing.nodes.detailNotice.textContent, "");
+  for (const reply of [{ error: "附件已变化", reason: "file-modified" }, { error: "附件已变化" }]) {
+    const v = await fileDetail(["a.txt"], () => reply);
+    await v.show();
+    assert.equal(v.ui.modal, "detail");
+    assert.doesNotMatch(v.nodes["file-k0"].innerHTML || "", /重新定位|liberr/);
+    assert.equal(v.nodes.detailNotice.textContent, "");
+  }
 });
 
 test("文件详情：系统拒绝和旧文件转换要求留在本件，未知错误不泄露路径", async () => {
@@ -4611,4 +4618,391 @@ test("回归 R9：同形黑话提示已白话化且不弱化阻断语义", async
   const translated = box.issueReason({ key: "k1", error: rawErr }, false, "doc.pdf");
   assert.match(translated, /这个文件未能读取或已被改动/);
   assert(!translated.includes("原件核验"));
+});
+
+async function managedPreviewDetail(name, previewReply) {
+  const buttons = [{ disabled: true }, { disabled: true }, { disabled: true }];
+  const v = await fileDetail([name], (cmd) =>
+    cmd === "fileAccess" ? originalReply("preview") : previewReply(),
+  );
+  v.nodes["fileRetry-k0"] = { isConnected: true, innerHTML: "" };
+  const origOpenDialog = v.ui.openDialog;
+  v.ui.openDialog = (kind, title, html) => {
+    origOpenDialog(kind, title, html);
+    const base = v.nodes["file-k0"].closest();
+    v.nodes["file-k0"].closest = () => Object.assign(base, { querySelectorAll: () => buttons });
+  };
+  return { ...v, buttons };
+}
+
+function loadWorkerValidateHint(overrides = {}) {
+  const src = readFileSync(join(__dirname, "..", "index-worker.js"), "utf8");
+  const start = src.indexOf("function validateHint(");
+  const end = src.indexOf("function receive({");
+  assert(start >= 0 && end > start, "missing validateHint helper");
+  const box = {
+    active: new Map(), records: new Map(), inFlight: null, queue: [],
+    refreshing: new Set(), staged: () => undefined,
+    ...overrides,
+  };
+  vm.runInNewContext(src.slice(start, end) + "\nthis.validateHint = validateHint;", box);
+  return box.validateHint;
+}
+
+test("回归 3Z9-1：B1 排队未入库、B4 并发推进与 B5 localYield 返回 preview-indexing 且普通详情保留三按钮与重试", async (t) => {
+  const f = { key: "k1" };
+  const hint = loadWorkerValidateHint({ active: new Map([["k1", f]]) });
+  assert.equal(hint("k1"), "preview-indexing");
+  const workerSrc = readFileSync(join(__dirname, "..", "index-worker.js"), "utf8");
+  assert.match(workerSrc, /typeof packet\.validate === "string" \? \{ reason: "preview-indexing" \} : \{\}/);
+  assert.match(workerSrc, /typeof validate === "string" && current\(\) && !Atomics\.load\(ticket\.dispute, 0\)\s*\?\s*\{ \.\.\.denied, reason: "preview-indexing" \}/);
+
+  const v = await originalFixture(t, ["aes.txt"]);
+  await waitOriginalText(v);
+  const req = { key: v.lib.db.items[0].files[0].key, token: "t", rev: v.lib.db.rev };
+  v.i.localMode = () => "managed";
+  v.i.request = async () => ({ failed: true, hits: [], errors: [], reason: "preview-indexing" });
+  const r1 = await v.c.call("preview", req);
+  assert.equal(r1.error, "附件已变化");
+  assert.equal(r1.reason, "preview-indexing");
+  assert(!r1.data);
+
+  v.i.request = async () => ({ valid: true });
+  v.i.accepts = () => false;
+  const r4 = await v.c.call("preview", req);
+  assert.equal(r4.error, "附件已变化");
+  assert.equal(r4.reason, "preview-indexing");
+  assert(!r4.data);
+
+  const origTurn = v.c.ctx.guard.orderTurn;
+  let turns = 0;
+  v.c.ctx.guard.orderTurn = async (...args) => {
+    if (++turns >= 2) throw Object.assign(Error("busy"), { name: "Deferred" });
+    return origTurn(...args);
+  };
+  v.c.ctx.guard.localYield = () => true;
+  const r5 = await v.c.call("preview", req);
+  v.c.ctx.guard.orderTurn = origTurn;
+  assert.equal(r5.reason, "preview-indexing");
+
+  const ui = await managedPreviewDetail("aes.txt", () => ({ error: "附件已变化", reason: "preview-indexing" }));
+  await ordinaryClick(ui);
+  assert.deepEqual(ui.buttons.map((b) => b.disabled), [false, false, false]);
+  assert.match(ui.nodes["file-k0"].textContent, /索引仍在处理中.*系统默认应用/);
+  assert.doesNotMatch(ui.nodes["file-k0"].innerHTML || "", /liberr|重新定位/);
+  assert.match(ui.nodes["fileRetry-k0"].innerHTML, /checkOriginal:7.*重新检查文件/);
+});
+
+test("回归 3Z9-2：B2 GBK 与纯空白 66B 文本返回 preview-encoding，普通详情启用三按钮且无重试/重新定位", async (t) => {
+  const f = { key: "k1" };
+  for (const err of ["请转换为 UTF-8 文本", "不支持的文本编码", "未识别到文字"]) {
+    const hint = loadWorkerValidateHint({ active: new Map([["k1", f]]), records: new Map([["k1", { error: err, unconfirmed: true }]]) });
+    assert.equal(hint("k1"), "preview-encoding");
+  }
+  const v = await originalFixture(t, ["aes.txt", "blank.txt"]);
+  await waitOriginalText(v);
+  const gbk = Buffer.concat([Buffer.from("c3dc", "hex"), Buffer.alloc(64, 0x61)]);
+  const blank = Buffer.alloc(66, 0x20);
+  const files = v.lib.db.items[0].files;
+  await v.fs.writeFile(await v.lib.file(files[0]), gbk);
+  await v.fs.writeFile(await v.lib.file(files[1]), blank);
+  await v.lib.commit((db) => {
+    db.items[0].files[0].size = gbk.length;
+    db.items[0].files[0].hash = require("node:crypto").createHash("sha256").update(gbk).digest("hex");
+    db.items[0].files[1].size = blank.length;
+    db.items[0].files[1].hash = require("node:crypto").createHash("sha256").update(blank).digest("hex");
+  });
+  await v.i.close();
+  v.host.register();
+  await v.host.clear();
+  v.host.approve();
+  assert(await v.i.sync(v.lib, undefined, true));
+  v.i.localMode = () => "managed";
+  v.i.request = async () => ({ failed: true, hits: [], errors: [], reason: "preview-encoding" });
+  const permit = await v.allow("preview");
+  for (let idx = 0; idx < 2; idx++) {
+    const r = await v.c.call("preview", { key: files[idx].key, token: "t", rev: v.lib.db.rev });
+    assert.equal(r.error, "附件已变化");
+    assert.equal(r.reason, "preview-encoding");
+    assert(!r.data);
+  }
+  assert.equal((await v.act(permit, "openFile", 0)).error, undefined);
+  assert.equal(v.calls[0][0], "open");
+
+  const ui = await managedPreviewDetail("aes.txt", () => ({ error: "附件已变化", reason: "preview-encoding" }));
+  await ordinaryClick(ui);
+  assert.deepEqual(ui.buttons.map((b) => b.disabled), [false, false, false]);
+  assert.match(ui.nodes["file-k0"].textContent, /不是 UTF-8 编码|暂无可提取文字/);
+  assert.doesNotMatch(ui.nodes["file-k0"].innerHTML || "", /liberr|重新定位/);
+  assert.equal(ui.nodes["fileRetry-k0"].innerHTML, "");
+});
+
+test("回归 3Z9-3：B3 chmod 元数据漂移返回 preview-index-stale，普通详情保留三按钮且无重新定位", async (t) => {
+  const f = { key: "k1" };
+  const hint = loadWorkerValidateHint({
+    active: new Map([["k1", f]]),
+    records: new Map([["k1", { error: "索引待核对", unconfirmed: true }]]),
+  });
+  assert.equal(hint("k1"), "preview-index-stale");
+  const v = await originalFixture(t, ["aes.txt"]);
+  await waitOriginalText(v);
+  const file = v.lib.db.items[0].files[0];
+  await v.fs.chmod(await v.lib.file(file), 0o644);
+  v.i.localMode = () => "managed";
+  v.i.request = async () => ({ failed: true, hits: [], errors: [], reason: "preview-index-stale" });
+  const r = await v.c.call("preview", { key: file.key, token: "t", rev: v.lib.db.rev });
+  assert.equal(r.reason, "preview-index-stale");
+  assert(!r.data);
+
+  const ui = await managedPreviewDetail("aes.txt", () => ({ error: "附件已变化", reason: "preview-index-stale" }));
+  await ordinaryClick(ui);
+  assert.deepEqual(ui.buttons.map((b) => b.disabled), [false, false, false]);
+  assert.match(ui.nodes["file-k0"].textContent, /原文件完整未改动.*索引记录待核对/);
+  assert.doesNotMatch(ui.nodes["file-k0"].innerHTML || "", /liberr|重新定位/);
+  assert.equal(ui.nodes["fileRetry-k0"].innerHTML, "");
+});
+
+test("回归 3Z9-4：B6 同长 1 字节篡改独立 SHA-256 失败后立即撤票禁三按钮且不显示重新定位", async (t) => {
+  const v = await originalFixture(t, ["aes.txt"]);
+  await waitOriginalText(v);
+  const file = v.lib.db.items[0].files[0];
+  const permit = await v.allow("preview");
+  const disk = await v.fs.readFile(await v.lib.file(file));
+  disk[0] ^= 1;
+  await v.fs.writeFile(await v.lib.file(file), disk);
+  v.i.localMode = () => "managed";
+  v.i.request = async () => ({ failed: true, hits: [], errors: [], reason: "preview-encoding" });
+  const r = await v.c.call("preview", { key: file.key, token: "t", rev: v.lib.db.rev });
+  assert.equal(r.error, "附件已变化");
+  assert.equal(r.reason, "file-modified");
+  assert((await v.act(permit, "openFile", 0)).error);
+
+  const ui = await managedPreviewDetail("aes.txt", () => ({ error: "附件已变化", reason: "file-modified" }));
+  await ordinaryClick(ui);
+  assert.deepEqual(ui.buttons.map((b) => b.disabled), [true, true, true]);
+  assert.match(ui.nodes["file-k0"].textContent, /外部被改动过.*禁止打开和自动覆盖/);
+  assert.doesNotMatch(ui.nodes["file-k0"].innerHTML || "", /liberr|重新定位/);
+});
+
+test("回归 3Z9-5：Loop 1 仅 file-missing 显示重新定位，relink 拒覆盖含文件名且零路径，recover 文案拆分", async (t) => {
+  const missAccess = await fileDetail(["aes.txt"], () => ({ data: [{ key: "k0", mode: "deny", reason: "file-missing" }] }));
+  missAccess.nodes["fileRetry-k0"] = { isConnected: true, innerHTML: "" };
+  await ordinaryClick(missAccess);
+  assert.match(missAccess.nodes["file-k0"].innerHTML, /relink:k0.*重新定位/);
+  assert.equal(missAccess.nodes["fileRetry-k0"].innerHTML, "");
+
+  const missPreview = await managedPreviewDetail("aes.txt", () => ({ error: "附件已变化", reason: "file-missing" }));
+  await ordinaryClick(missPreview);
+  assert.deepEqual(missPreview.buttons.map((b) => b.disabled), [true, true, true]);
+  assert.match(missPreview.nodes["file-k0"].innerHTML, /relink:k0.*重新定位/);
+
+  for (const code of ["file-modified", "file-unreadable", "preview-indexing", "preview-encoding", "preview-index-stale"]) {
+    const ui = await managedPreviewDetail("aes.txt", () => ({ error: "附件已变化", reason: code }));
+    await ordinaryClick(ui);
+    assert.doesNotMatch(ui.nodes["file-k0"].innerHTML || "", /重新定位|liberr/);
+  }
+
+  const v = await originalFixture(t, ["aes.txt"]);
+  const file = v.lib.db.items[0].files[0];
+  const srcPath = join(v.root, "copy-aes.txt");
+  await v.fs.copyFile(await v.lib.file(file), srcPath);
+  const mainSrc = readFileSync(join(__dirname, "..", "main.js"), "utf8");
+  const relinkBlock = mainSrc.slice(mainSrc.indexOf('case "relink": {'), mainSrc.indexOf('case "purge": {'));
+  let caught = "";
+  try {
+    await vm.runInNewContext(
+      "(async () => { switch (cmd) { " + relinkBlock + " } })()",
+      {
+        cmd: "relink", a: file.key, lib: v.lib, fs: v.fs,
+        findFile: () => file,
+        select: async () => srcPath,
+        stream: async () => file.hash,
+        exists: async () => true,
+        ensure: (ok, m) => { if (!ok) throw Error(m); },
+      },
+    );
+  } catch (e) { caught = e.message; }
+  assert.match(caught, /库内已存在同名文件「aes\.txt」/);
+  assert(!caught.includes(v.root));
+
+  const libSrc = readFileSync(join(__dirname, "..", "library.js"), "utf8");
+  assert.match(libSrc, /missing \? " 缺失，请在详情重新定位" : " 已变化或损坏，请在详情核对原件"/);
+  const target = await v.lib.file(file);
+  await v.fs.writeFile(target, "x");
+  v.lib.warnings = [];
+  await v.lib.recover();
+  assert.match(v.lib.warnings.join("\n"), /已变化或损坏，请在详情核对原件/);
+  assert.doesNotMatch(v.lib.warnings.join("\n"), /缺失，请在详情重新定位/);
+  await v.fs.unlink(target);
+  v.lib.warnings = [];
+  await v.lib.recover();
+  assert.match(v.lib.warnings.join("\n"), /缺失，请在详情重新定位/);
+});
+
+test("回归 3Z9-6：Loop 2 重定位换 inode 触发索引待核对后，preview 经 SHA-256 核验返回 preview-index-stale 且三按钮可用", async (t) => {
+  const v = await originalFixture(t, ["aes.txt"]);
+  await waitOriginalText(v);
+  const file = v.lib.db.items[0].files[0];
+  const target = await v.lib.file(file);
+  await v.fs.rename(target, target + ".bak");
+  await v.fs.copyFile(target + ".bak", target);
+  const hint = loadWorkerValidateHint({
+    active: new Map([[file.key, file]]),
+    records: new Map([[file.key, { error: "索引待核对", unconfirmed: true }]]),
+  });
+  const workerHint = hint(file.key);
+  assert.equal(workerHint, "preview-index-stale");
+  v.i.localMode = () => "managed";
+  v.i.request = async () => ({ failed: true, hits: [], errors: [], reason: workerHint });
+  const r = await v.c.call("preview", { key: file.key, token: "t", rev: v.lib.db.rev });
+  assert.equal(r.reason, "preview-index-stale");
+  assert(!r.data);
+  const ui = await managedPreviewDetail("aes.txt", () => r);
+  await ordinaryClick(ui);
+  assert.deepEqual(ui.buttons.map((b) => b.disabled), [false, false, false]);
+  assert.match(ui.nodes["file-k0"].textContent, /原文件完整未改动/);
+  assert.doesNotMatch(ui.nodes["file-k0"].textContent, /附件已变化/);
+  assert.doesNotMatch(ui.nodes["file-k0"].innerHTML || "", /重新定位|liberr/);
+});
+
+test("回归 3Z9-7：撤权停建仍返回精确单键停用应答，preload 过滤未知路径错误，搜索无票不启按钮", async (t) => {
+  const v = await originalFixture(t, ["aes.txt"]);
+  await waitOriginalText(v);
+  const file = v.lib.db.items[0].files[0];
+  const permit = await v.allow("preview");
+  v.i.localMode = () => "managed";
+  v.i.request = async () => {
+    v.i.isolated.add(v.i.paths(v.lib).stop);
+    return { failed: true, hits: [], errors: [], reason: "preview-encoding" };
+  };
+  const stopped = await v.c.call("preview", { key: file.key, token: "t", rev: v.lib.db.rev });
+  assert.deepEqual({ ...stopped }, { error: "索引已停用，不能读取附件预览" });
+  assert.equal(Object.keys(stopped).length, 1);
+  assert((await v.act(permit, "openFile", 0)).error);
+
+  const preloadSrc = readFileSync(join(__dirname, "..", "preload.js"), "utf8");
+  assert.match(preloadSrc, /const previewReasons = new Set\(\["preview-indexing", "preview-encoding", "preview-index-stale"\]\);/);
+  const deleted = [];
+  const view = {
+    search: false, session: "s", rev: 1,
+    stamps: new Map([["k0", "st0"]]),
+    files: [{ key: "k0" }],
+  };
+  const origDel = view.stamps.delete.bind(view.stamps);
+  view.stamps.delete = (k) => { deleted.push(k); return origDel(k); };
+  const pBox = {
+    isolated: () => true,
+    details: new WeakMap(),
+    currentPanel: () => panelObj,
+    current: () => true,
+    document: { getElementById: () => null },
+    ipcRenderer: { invoke: async () => nextReply },
+    fileReasons: new Set(["file-modified", "preview-encoding"]),
+    previewReasons: new Set(["preview-indexing", "preview-encoding", "preview-index-stale"]),
+    deniedFile: (r) => ({ error: "denied", ...(r ? { reason: r } : {}) }),
+    bindFile: () => false,
+  };
+  const panelObj = {};
+  pBox.details.set(panelObj, view);
+  let nextReply;
+  vm.runInNewContext(
+    preloadSrc.slice(preloadSrc.indexOf("async function previewRequest("), preloadSrc.indexOf("async function fileRequest(")) +
+      "\nthis.previewRequest = previewRequest;",
+    pBox,
+  );
+  nextReply = { error: "读取失败 /Users/alice/secret.txt", reason: "ENOENT:/Users/alice" };
+  const clean = await pBox.previewRequest({ key: "k0", token: "s", rev: 1 }, "s");
+  assert.deepEqual({ ...clean }, { error: "附件已变化" });
+  assert.equal(Object.keys(clean).length, 1);
+  assert.deepEqual(deleted, ["k0"]);
+  nextReply = { error: "索引已停用，不能读取附件预览" };
+  assert.equal(Object.is(await pBox.previewRequest({ key: "k0", token: "s", rev: 1 }, "s"), nextReply), true);
+
+  const searchUi = await fileDetail(["aes.txt"], () => ({ error: "附件已变化", reason: "preview-encoding" }));
+  const buttons = [{ disabled: true }, { disabled: true }, { disabled: true }];
+  searchUi.ui.openDialog = (kind, title, html) => {
+    searchUi.ui.modal = kind;
+    searchUi.nodes.overlay.innerHTML = html;
+    searchUi.nodes["file-k0"] = {
+      isConnected: true, querySelector: () => null,
+      closest: () => ({ open: true, isConnected: true, querySelectorAll: () => buttons }),
+    };
+    searchUi.nodes["fileRetry-k0"] = { isConnected: true, innerHTML: "" };
+  };
+  searchUi.nodes.overlay.querySelector = () => ({});
+  await searchUi.ui.showDetail(7, -1, 0, { detail: 1, pointerId: 2 });
+  await attachmentTick();
+  assert.deepEqual(buttons.map((b) => b.disabled), [true, true, true]);
+});
+
+test("回归 3Z9-8：设置页旧库 untracked 且非 firstIndex 时置灰重建并高亮清空，firstIndex 保持启用且保留 controls 结构", async () => {
+  const rendererSrc = readFileSync(join(__dirname, "..", "renderer.js"), "utf8");
+  const preloadSrc = readFileSync(join(__dirname, "..", "preload.js"), "utf8");
+  assert.match(rendererSrc, /id="untrackedGuide" hidden>请先确认清空本库缓存，再重建索引。/);
+  assert.match(preloadSrc, /text\.parentElement\.children\.length !== 2/);
+  const settingsPageFn = rendererSrc.slice(rendererSrc.indexOf("function settingsPage()"), rendererSrc.indexOf("function go("));
+  assert.match(settingsPageFn, /id="untrackedGuide" hidden[\s\S]*rebuildControl\("settingsRebuild", "primary"\)/);
+  assert.match(settingsPageFn, /rebuildControl\("settingsRebuild", "primary"\)/);
+
+  const runStatus = async (statusReply) => {
+    const classSet = new Set(["outline"]);
+    const clearBtn = {
+      hidden: false,
+      classList: {
+        toggle(cls, on) { if (on) classSet.add(cls); else classSet.delete(cls); },
+        has(cls) { return classSet.has(cls); },
+      },
+    };
+    const rebuildBtn = { disabled: false };
+    const guide = { hidden: true };
+    const nodes = {
+      privacyStatus: { isConnected: true, textContent: "", hasAttribute: () => false },
+      cancelPending: {
+        hidden: true,
+        parentElement: {
+          querySelector: (s) => (s.includes("clearIndex") ? clearBtn : null),
+          querySelectorAll: () => [clearBtn],
+        },
+      },
+      untrackedGuide: guide,
+      settingsRebuild: { nextElementSibling: rebuildBtn },
+      rollbackButton: { innerHTML: "", hidden: true },
+      snapshotTime: { textContent: "", hidden: true },
+    };
+    const box = {
+      $: (id) => nodes[id],
+      settingsView: undefined,
+      accessToken: "s", indexGeneration: 1, settings: { id: "lib", rev: 1 },
+      device: { lib: { path: "/tmp/lib" } }, page: "settings", switching: false,
+      modal: null, document: { activeElement: null },
+      checkingRollback: "checking", updatingIndex: () => false,
+      stoppingHere: new Map(), retryingHere: new Map(),
+      validProgress: () => true, indexProgress: () => "", indexIssues: () => ({ summary: "" }),
+      bindRebuildControl: () => {}, settingsForeground: () => false, focusSettingsStatus: () => {},
+      revealRebuild: () => {}, btn: () => "", call: async () => statusReply,
+    };
+    vm.runInNewContext(
+      rendererSrc.slice(rendererSrc.indexOf("function refreshSettingsStatus()"), rendererSrc.indexOf("function go(")) +
+        "\nthis.refreshSettingsStatus = refreshSettingsStatus;",
+      box,
+    );
+    await box.refreshSettingsStatus();
+    return { guide, rebuildBtn, clearBtn };
+  };
+
+  const adopted = await runStatus({ untracked: true, firstIndex: false, awaiting: false, paused: true, cache: "/c", size: 0, errors: [] });
+  assert.equal(adopted.rebuildBtn.disabled, true);
+  assert.equal(adopted.guide.hidden, false);
+  assert.equal(adopted.clearBtn.classList.has("primary"), true);
+  assert.equal(adopted.clearBtn.classList.has("outline"), false);
+
+  const fresh = await runStatus({ untracked: true, firstIndex: true, awaiting: false, paused: false, cache: "/c", size: 0, errors: [] });
+  assert.equal(fresh.rebuildBtn.disabled, false);
+  assert.equal(fresh.guide.hidden, true);
+  assert.equal(fresh.clearBtn.classList.has("outline"), true);
+
+  const cleared = await runStatus({ untracked: false, firstIndex: false, awaiting: false, paused: true, cache: "/c", size: 0, errors: [] });
+  assert.equal(cleared.rebuildBtn.disabled, false);
+  assert.equal(cleared.guide.hidden, true);
+  assert.equal(cleared.clearBtn.classList.has("outline"), true);
 });
