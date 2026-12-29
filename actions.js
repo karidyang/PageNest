@@ -21,7 +21,11 @@ const btn = (cmd, label, cls = "outline") =>
   esc(label) +
   "</button>";
 const unwrap = (r) => {
-  if (r.error) throw Error(r.error);
+  if (r.error) {
+    const err = Error(r.error);
+    if (typeof r.reason === "string") err.reason = r.reason;
+    throw err;
+  }
   return r.data;
 };
 let switching = false;
@@ -572,7 +576,7 @@ async function extra(cmd, x) {
       break;
     case "relink":
       await call(cmd, x);
-      showDetail(working);
+      showDetail(working, -1, 0, undefined, false, true);
       break;
     case "retry": {
       const result = await call(cmd, x);
@@ -580,13 +584,17 @@ async function extra(cmd, x) {
       showDetail(
         working,
         get(working).files.findIndex((f) => f.key === x),
+        0,
+        undefined,
+        false,
+        true,
       );
       if (result.warning) msg(result.warning);
       break;
     }
     case "reattach":
       await change(cmd, { id: working, key: x });
-      showDetail(working);
+      showDetail(working, -1, 0, undefined, false, true);
       break;
     case "retryAI":
       modelCache = null;
@@ -613,18 +621,21 @@ async function openAttachment(key, cmd) {
         status !== $("fileError-" + key) || opening.get(status) !== request) return;
     // 系统异常可能附带本地路径，只呈现可直接指导操作的提示。
     const reason = error?.message;
-    if (reason === "当前附件或权限已变化，请重新选择资料") {
+    if (reason === "资料或文件状态已变化，请重新点开这条资料" || reason === "当前附件或权限已变化，请重新选择资料") {
       revokeIndexView();
       detailNotice(reason);
       return;
     }
-    if (reason === "附件已变化，请重新核对原件") {
+    if (reason === "附件已变化，请重新检查后再打开" || reason === "附件已变化，请重新核对原件") {
       const body = $("file-" + key);
       body.replaceChildren();
+      const retryBox = $("fileRetry-" + key);
+      if (retryBox) retryBox.replaceChildren?.();
       for (const button of body.closest("details").querySelectorAll(".file-actions button"))
         button.disabled = true;
     }
     status.textContent = [
+      "附件已变化，请重新检查后再打开",
       "附件已变化，请重新核对原件",
       "文件操作失败，请检查附件或目标位置",
       "另存位置已存在，拒绝覆盖",
@@ -633,7 +644,7 @@ async function openAttachment(key, cmd) {
       "旧版文档请先转换",
       "为安全起见，该类型请在文件管理器中核对",
       "请等待当前任务结束",
-    ].includes(reason) ? reason : "无法打开文件，请核对附件是否完整、可访问。";
+    ].includes(reason) ? reason : "无法打开文件，请检查文件是否完整以及磁盘和访问权限。";
   }
 }
 function attachmentList(r) {
@@ -663,6 +674,7 @@ function attachmentList(r) {
           btn("export:" + f.key, "另存为") +
           '</div><div class="file-error" role="status" aria-live="polite" aria-atomic="true" id="fileError-' +
           f.key + '"></div><div id="file-' + f.key + '">正在核对附件…</div>' +
+          '<div class="file-retry" id="fileRetry-' + f.key + '"></div>' +
           (f.pending
             ? '<div class="movebox">已保存，原件待核对<br>' +
               esc(f.pending.source) +
@@ -748,6 +760,56 @@ desktop.indexDisabled((stamp) => {
   if (revoked && settingsView?.attached())
     refreshSettingsStatus();
 });
+const fileAccessMessages = {
+  "library-not-initialized": {
+    text: "这个资料库刚从其他配置打开，本机尚未完成接入初始化，请点击“重新检查文件”重试，或重新打开并确认此资料库。",
+    retry: true,
+  },
+  "gesture-required": {
+    text: "本次不是直接从资料列表点开的，为保护文件安全，操作按钮已暂时锁住，请点击“重新检查文件”启用。",
+    retry: true,
+  },
+  "index-syncing": {
+    text: "搜索索引正在同步，暂时无法检查和预览这个文件，请稍候点击“重新检查文件”。",
+    retry: true,
+  },
+  "index-quarantined": {
+    text: "本机索引已进入保护状态，为避免误读已锁住文件操作，请前往设置中的「隐私与索引缓存」查看详情。",
+    retry: false,
+  },
+  "index-pending-clear": {
+    text: "有尚未确认的清理操作，文件操作已暂停，请前往设置完成或取消清理。",
+    retry: false,
+  },
+  "file-missing": {
+    text: "资料库里找不到这个文件，可能已被移动或删除，请先恢复原文件后重新点开。",
+    retry: false,
+  },
+  "file-modified": {
+    text: "这个文件在外部被改动过，与保存时的记录不一致，请先确认文件来源后再处理。",
+    retry: false,
+  },
+  "file-unreadable": {
+    text: "没有读取这个文件的权限，请检查磁盘连接或系统访问权限后再试。",
+    retry: false,
+  },
+  "manifest-changed": {
+    text: "资料库清单已被外部修改或损坏，请重新打开资料库或从备份核对恢复。",
+    retry: false,
+  },
+  "lock-busy": {
+    text: "另一个后台任务正在使用资料库，请稍候点击“重新检查文件”。",
+    retry: true,
+  },
+  "view-changed": {
+    text: "当前资料或窗口状态已变化，请点击“重新检查文件”或重新从列表点开。",
+    retry: true,
+  },
+};
+const defaultFileAccessMessage = {
+  text: "暂时无法确认这个文件的状态，请检查资料库后重新点开这条资料。",
+  retry: false,
+};
 function loadAttachments(r, ordinary = false, access, duplicate = false) {
   // 延迟展开属于建卡时的会话，不能在 toggle 到达时借用新库对同名键的权限。
   const generation = previewGeneration,
@@ -759,6 +821,11 @@ function loadAttachments(r, ordinary = false, access, duplicate = false) {
   for (const [position, f] of r.files.entries()) {
     const { key, hash } = f;
     const el = $("file-" + key);
+    const showRetry = (visible) => {
+      const box = $("fileRetry-" + key);
+      if (!box || box.isConnected === false) return;
+      box.innerHTML = visible && !r.deleted ? btn("checkOriginal:" + r.id, "重新检查文件") : "";
+    };
     const load = async () => {
       const staleOwner = () =>
         switching ||
@@ -782,14 +849,21 @@ function loadAttachments(r, ordinary = false, access, duplicate = false) {
         if (access) {
           const choices = await access;
           if (staleOwner() || !writable()) return;
-          mode = Array.isArray(choices) && choices.find(v => v?.key === key)?.mode;
+          const entry = Array.isArray(choices) ? choices.find(v => v?.key === key) : undefined;
+          mode = entry?.mode;
           if (mode !== "preview" && mode !== "file-actions-only") {
+            const reason = entry?.reason || (!Array.isArray(choices) ? choices?.reason : undefined);
+            const info = Object.hasOwn(fileAccessMessages, reason)
+              ? fileAccessMessages[reason]
+              : defaultFileAccessMessage;
             el.setAttribute?.("role", "status");
-            el.textContent = "当前附件或权限无法核实，请核对资料库后重新选择。";
+            el.textContent = info.text;
+            showRetry(info.retry);
             return;
           }
           if (mode === "file-actions-only") {
             for (const button of controls) button.disabled = false;
+            showRetry(false);
             el.setAttribute?.("role", "status");
             el.textContent = "本地索引未就绪，暂不显示应用内预览，可直接用系统默认应用打开原件。";
             return;
@@ -802,6 +876,7 @@ function loadAttachments(r, ordinary = false, access, duplicate = false) {
         if (mode === "preview" || (!ordinary && !r.deleted && detail && desktop.searchReady?.(key, token))) {
           for (const button of controls) button.disabled = false;
         }
+        showRetry(false);
         el.innerHTML = isText(f.name)
           ? textView(f.name, t)
           : isImg(f.name)
@@ -833,6 +908,7 @@ function loadAttachments(r, ordinary = false, access, duplicate = false) {
         }
         // 片段在预览容器外，替换卡片正文时也须撤回它。
         panel.querySelector?.(".hitContext")?.remove();
+        showRetry(false);
         // 预览拒读可能先于停建通知。立即撤下同窗其他副本，但不能猜测主进程代次。
         if (e.cause === previewStopped) {
           el.innerHTML = '<p class="small">' + esc(e.message) + "</p>";
@@ -850,7 +926,9 @@ function loadAttachments(r, ordinary = false, access, duplicate = false) {
     const controls = panel.querySelectorAll?.(".file-actions button") || [];
     for (const button of controls) button.disabled = true;
     if (duplicate) {
-      el.textContent = "请先点击“核验并启用原件操作”。";
+      el.setAttribute?.("role", "status");
+      el.textContent = "这份文件已在资料库中，请先点击下方“重新检查文件”以启用打开和另存按钮。";
+      showRetry(true);
       continue;
     }
     if (panel.open) load();
@@ -1530,7 +1608,7 @@ async function runMerge(token) {
         "已恢复 " + result.ids.length + " 条资料及原目录",
       );
     else {
-      showDetail(selected);
+      showDetail(selected, -1, 0, undefined, false, true);
       msg("已合并为 1 条组合资料 · " + row.files.length + " 个附件");
     }
   } catch (error) {
@@ -1580,7 +1658,7 @@ async function undoSplit(token) {
     const r = get(id);
     selected = id;
     go(r.p < 0 ? "inbox" : "p" + r.p, r.dir);
-    showDetail(id);
+    showDetail(id, -1, 0, undefined, false, true);
     msg("已撤销拆分，恢复 1 条组合资料 · " + r.files.length + " 个附件");
   } catch (e) {
     const error = document.querySelector(".split-undo [role=alert]");
@@ -1703,6 +1781,8 @@ function reviewDetail(view, result) {
     message.className = "liberr";
     message.textContent = error;
     for (const button of panel.querySelectorAll?.(".file-actions button") || []) button.disabled = true;
+    const retryBox = $("fileRetry-" + key);
+    if (retryBox) retryBox.replaceChildren?.();
     body.replaceWith(message);
     withdrawnPreviews.set(body, message);
   }
@@ -1798,7 +1878,8 @@ function indexIssues(errors) {
     // 中断仅说明更新未完成。不能反推旧代可读，也不能因为旧错误或待核就判断没有索引。
     if (e.refreshInterrupted === true) interrupted++;
     // 设置只展示汇总。仅按本轮固定回包保留未更新原因，避免再算进普通待核项。
-    else if (e.error === "本次刷新未通过原件核验，索引未更新。请核对原件和读取权限。") unchecked++;
+    else if (e.error === "本次刷新未通过原件核验，索引未更新。请核对原件和读取权限。" ||
+      e.error === "这个文件未能读取或已被改动，搜索索引未更新，请检查原文件和访问权限。") unchecked++;
     else if (e.error === "本次刷新解析超时，索引未更新。") timedOut++;
     else if (e.error === "本次刷新未完成，索引未更新。") unfinished++;
     else if (files.has(e.key)) {
@@ -1809,7 +1890,7 @@ function indexIssues(errors) {
   }
   const summary = [
     interrupted && "本次刷新中断，" + interrupted + " 项未更新",
-    unchecked && "本次刷新 " + unchecked + " 项未通过原件核验，索引未更新",
+    unchecked && "有 " + unchecked + " 个文件未能读取或已被改动，搜索索引未更新",
     timedOut && "本次刷新 " + timedOut + " 项解析超时，索引未更新",
     unfinished && "本次刷新 " + unfinished + " 项未完成，索引未更新",
     filePartial && filePartial + " 个附件部分完成",
@@ -1838,6 +1919,8 @@ function issueReason(e, partial, name) {
   let reason = e.error;
   if (reason === "本次刷新读取已中断，未更新索引，请核对权限后重建")
     reason = "索引状态待核对。";
+  if (reason === "本次刷新未通过原件核验，索引未更新。请核对原件和读取权限。")
+    reason = "这个文件未能读取或已被改动，搜索索引未更新，请检查原文件和访问权限。";
   // 撤权、版本或身份不符都可能返回同一句，不能把重建当成恢复访问的办法。
   if (reason === "附件已变化，请重建") reason = "附件状态待核对，请检查原件和读取权限。";
   // 历史原因附带的操作指令没有本轮资格证明。只保留事实，仍由同一请求入口交主侧核对。

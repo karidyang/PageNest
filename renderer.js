@@ -992,6 +992,17 @@ function extInfo(n) {
       ppt: ["演示文稿", "#C43E1C", "doc"],
       pptx: ["演示文稿", "#C43E1C", "doc"],
       zip: ["压缩包", "#616161", "doc"],
+      jpg: ["图片", "#7A4FBF", "doc"],
+      jpeg: ["图片", "#7A4FBF", "doc"],
+      png: ["图片", "#7A4FBF", "doc"],
+      gif: ["图片", "#7A4FBF", "doc"],
+      webp: ["图片", "#7A4FBF", "doc"],
+      bmp: ["图片", "#7A4FBF", "doc"],
+      avif: ["图片", "#7A4FBF", "doc"],
+      heic: ["图片", "#7A4FBF", "doc"],
+      txt: ["文本", "#5C5C5C", "doc"],
+      md: ["Markdown", "#5C5C5C", "doc"],
+      markdown: ["Markdown", "#5C5C5C", "doc"],
     },
     m = map[x] || ["文件", "#616161", "doc"];
   return { x: (x || "FILE").toUpperCase(), label: m[0], c: m[1], shape: m[2] };
@@ -2384,7 +2395,7 @@ function syncKind() {
 function freshFiles() {
   return draft.filter((f) => f.ticket);
 }
-async function showDetail(id, attach = -1, occurrence = 0, pointer, duplicate = false) {
+async function showDetail(id, attach = -1, occurrence = 0, pointer, duplicate = false, requireGesture = false) {
   if (switching || !accessToken) return;
   const fromSearch = modal === "search" ||
     (modal === "detail" && !!$("overlay").querySelector(".full[data-search]"));
@@ -2472,22 +2483,29 @@ async function showDetail(id, attach = -1, occurrence = 0, pointer, duplicate = 
   persist();
   detailNotice();
   const renewable = !r.deleted && r.files.length;
-  const recheck = renewable ? btn("checkOriginal:" + r.id, "核验并启用原件操作") : "";
+  const recheck = renewable ? btn("checkOriginal:" + r.id, "重新检查文件") : "";
   openDialog(
     "detail",
     "资料详情",
     '<div class="line"></div><div class="full" data-record="' + r.id + '" data-rev="' +
       settings.rev + '"' + (fromSearch ? " data-search" : "") + ">" +
-      (duplicate && renewable ? '<p role="status">这份附件已在资料库中。请核验后使用原件操作。</p>' + recheck : "") +
-      detail(r) + (duplicate ? "" : recheck) + "</div>",
+      (duplicate && renewable
+        ? '<div class="duplicate-banner"><p role="status">这份附件已在资料库中，确认无误后可点击按钮启用文件操作。</p>' + recheck + "</div>"
+        : "") +
+      detail(r) + "</div>",
     true,
   );
   const renewed = bind?.();
   rememberDetailClick(pointer);
   const ordinary = !fromSearch && !snippet && !r.deleted;
-  const access = ordinary && !duplicate && (pointer || renewed) && r.files.length
-    ? call("fileAccess", { id: r.id, rev: settings.rev,
-        files: r.files.map(({ key, hash }) => ({ key, hash })) }).catch(() => null)
+  const access = ordinary && !duplicate && r.files.length
+    ? (pointer || renewed
+        ? call("fileAccess", { id: r.id, rev: settings.rev,
+            files: r.files.map(({ key, hash }) => ({ key, hash })) })
+            .catch((e) => ({ mode: "deny", reason: e?.reason }))
+        : requireGesture
+          ? Promise.resolve({ mode: "deny", reason: "gesture-required" })
+          : undefined)
     : undefined;
   loadAttachments(r, ordinary, access, duplicate);
   if (attach >= 0) {
@@ -2783,7 +2801,7 @@ async function act(a, submit, pointer) {
       previewSplit(r);
       break;
     case "backDetail":
-      showDetail(x);
+      showDetail(x, -1, 0, undefined, false, true);
       break;
     case "splitConfirm":
       await confirmSplit(r);
@@ -2940,7 +2958,7 @@ async function act(a, submit, pointer) {
       detailNotice();
       break;
     case "detail":
-      showDetail(x, -1, 0, pointer);
+      showDetail(x, -1, 0, pointer, false, !pointer);
       break;
     case "close":
       guard();
@@ -2985,7 +3003,7 @@ async function act(a, submit, pointer) {
       render();
       if (modal === "search") lookup();
       if (panel?.isConnected && modal === "detail" && round === dialogRound &&
-          working === r.id && settings.rev === before + 1) await showDetail(x);
+          working === r.id && settings.rev === before + 1) await showDetail(x, -1, 0, undefined, false, true);
       break;
     }
     case "del":

@@ -384,10 +384,20 @@ function storage(root,installation,profile,record,side="main"){
   }
   // 建立独立宿主时深核整库。短事务继续核对模式、登记、全史及前值。
   open(false,db=>verify(db,reg,true));
-  function current(db,library){
+  function current(db,library,allowUninitialized=false){
     const g=registry(db,reg,profile,true,side==="worker");
     need(g.last.now.activeId===library);
-    return snapshot(db,...keysFor(reg,library,R.rowOf(g.last.now,library)),reg,profile,side==="worker",false,g);
+    const row=R.rowOf(g.last.now,library),[k,c]=keysFor(reg,library,row);
+    // 仅主侧只读探测可识别“仅有登记、尚无任何控制行与历史”的干净未完成接入态。
+    if(allowUninitialized===true&&side==="main"&&!row.instance&&!row.upgrade&&
+      !db.prepare("SELECT 1 FROM retired_instances WHERE k=?").get(k)&&
+      !db.prepare("SELECT 1 FROM authority WHERE k IN (?,?)").get(k,c)&&
+      !db.prepare("SELECT 1 FROM history WHERE k IN (?,?)").get(k,c)&&
+      tables.every(t=>!db.prepare("SELECT 1 FROM "+t+" WHERE k=?").get(k))&&
+      !db.prepare("SELECT 1 FROM partition_stock WHERE k=?").get(k)&&
+      !db.prepare("SELECT 1 FROM stock_events WHERE k=?").get(k))
+      return {uninitialized:true,key:k,reg:g};
+    return snapshot(db,k,c,reg,profile,side==="worker",false,g);
   }
   function publish(library,run){
     need(side==="worker"&&!section&&typeof run==="function");
@@ -406,11 +416,11 @@ function storage(root,installation,profile,record,side="main"){
       }finally{section=undefined}
     },true);
   }
-  function read(library){
-    if(section){need(section.library===library);return section.s}
+  function read(library,allowUninitialized=false){
+    if(section){need(!allowUninitialized&&section.library===library);return section.s}
     return open(false,db=>{
     db.exec("BEGIN");
-    try{return current(db,library)}finally{db.exec("ROLLBACK")}
+    try{return current(db,library,allowUninitialized===true&&side==="main")}finally{db.exec("ROLLBACK")}
   })}
   function transition(x,prior,verify,f){
     const i=x.intent;

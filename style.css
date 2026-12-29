@@ -216,8 +216,9 @@ p {
 }
 .btn,
 .outline {
-  height: 34px;
-  padding: 0 14px;
+  min-height: 34px;
+  height: auto;
+  padding: 5px 14px;
   background: rgba(255, 255, 255, 0.9);
   border: 1px solid var(--stroke-ctrl);
   border-bottom-color: var(--stroke-ctrl-bottom);
@@ -238,8 +239,9 @@ p {
 .btn.accent,
 .primary,
 .forest {
-  height: 34px;
-  padding: 0 16px;
+  min-height: 34px;
+  height: auto;
+  padding: 5px 16px;
   background: var(--accent);
   color: #fff;
   font-weight: 600;
@@ -1582,6 +1584,28 @@ summary::-webkit-details-marker {
 /* 矮窗里操作栏不能覆盖附件按钮，详情随正文一起滚动。 */
 .form-detail .full > .actions {
   position: static;
+  flex-wrap: wrap;
+}
+.form-detail .duplicate-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+}
+.form-detail .duplicate-banner p {
+  flex: 1 1 200px;
+  min-width: 0;
+  line-height: 1.5;
+}
+.form-detail .file-retry:empty {
+  display: none;
+}
+.form-detail .file-retry {
+  margin-top: 8px;
 }
 .detail-notice {
   display: flex;
@@ -1626,11 +1650,17 @@ summary::-webkit-details-marker {
   overscroll-behavior: contain;
   scrollbar-width: thin;
 }
-.form-capture .actions,
-.form-batch .actions {
+.form-capture .actions {
   position: static;
   flex: none;
   flex-wrap: nowrap;
+  margin: 0 -24px;
+  padding: 16px 24px;
+}
+.form-batch .actions {
+  position: static;
+  flex: none;
+  flex-wrap: wrap;
   margin: 0 -24px;
   padding: 16px 24px;
 }
@@ -2585,13 +2615,17 @@ summary::-webkit-details-marker {
   }
 }
 @media (max-width: 540px) {
-  .form-capture .actions small {
+  .form-capture .actions small,
+  .form-batch .actions small {
     display: none;
   }
-  .form-capture .actions {
+  .form-capture .actions,
+  .form-batch .actions {
     justify-content: flex-end;
+    flex-wrap: wrap;
   }
-  .form-capture .actions button {
+  .form-capture .actions button,
+  .form-batch .actions button {
     white-space: normal;
     height: auto;
     min-height: 34px;

@@ -738,10 +738,22 @@ async function registered(p, root, confirm, protect = (run) => run()) {
       require("./guard").bindingFailed(registry(p), false, scope);
       throw error;
     }
+    if (!old && !moving) {
+      const part = require("./records.cjs").part(root, db.id, null),
+        F = require("node:fs");
+      const legacyPrefix = "content-v1-" + part + ".sqlite";
+      ensure(
+        !F.lstatSync(join(p, "paused-" + part), { throwIfNoEntry: false }) &&
+          !F.lstatSync(join(p, "index-" + part), { throwIfNoEntry: false }) &&
+          !F.readdirSync(p).some((n) => n.startsWith(legacyPrefix)),
+        "检测到该资料库的历史索引或保护文件残留，已停止接入初始化，请保留现场核对",
+      );
+    }
     if (moving) approval.confirmed = require("node:crypto").randomUUID();
     await bindScoped(p, target, null, Object.freeze(approval), atomic, scope);
     const opened=await registered(p,root);
     if (moving) relocated.add(opened);
+    else adopted.add(opened);
     return opened;
   }
   ensure(
@@ -821,10 +833,11 @@ function checkPools(stages, volumes, pools) {
     }
   }
 }
-// 迁址的初建资格只随同一次登记返回的原库对象，不根据缺件或路径猜测。
-const relocated=new WeakSet(), upgraded=new WeakSet();
+// 迁址与首次接入的初建资格只随同一次登记返回的原库对象，不根据缺件或路径猜测。
+const relocated=new WeakSet(), upgraded=new WeakSet(), adopted=new WeakSet();
 function takeUpgrade(lib) { return upgraded.delete(lib); }
 function takeRelocation(lib) { return relocated.delete(lib); }
+function takeAdoption(lib) { return adopted.delete(lib); }
 async function upgrade(source, parent, p, authorize, witness) {
   await load(p);
   await local(source);
@@ -858,7 +871,7 @@ async function exportFile(source, target, expected, beforeCopy) {
   );
 }
 Object.assign(module.exports, {
-  registered, takeRelocation, takeUpgrade,
+  registered, takeRelocation, takeUpgrade, takeAdoption,
   create, takeCreation, firstClear, takeFirst, update,
   rootId,
   checkPools,

@@ -131,9 +131,17 @@ window.addEventListener("click", e => {
 // 入口来源和系统动作均由隔离世界观察，页面不能通过普通参数声明“已点击”。
 // 搜索只能沿同步预览逐件核准，收藏只交接核对依据，不交接任何操作票。
 const fileCommands = new Set(["openFile", "reveal", "export"]);
+const fileReasons = new Set([
+  "library-not-initialized", "gesture-required", "index-syncing", "index-quarantined",
+  "index-pending-clear", "file-missing", "file-modified", "file-unreadable",
+  "manifest-changed", "lock-busy", "view-changed",
+]);
 const filePanels = new WeakMap(), details = new WeakMap();
 const currentPanel = () => window.document?.querySelector("#overlay > .cover > .form-detail > .full");
-const deniedFile = () => ({ error: "请从当前详情的附件按钮操作" });
+const deniedFile = (reason) => ({
+  error: "请从当前详情的附件按钮操作",
+  ...(fileReasons.has(reason) ? { reason } : {}),
+});
 const isolated = () => process.isMainFrame && process.contextIsolated && process.sandboxed;
 let filePress, fileClick;
 function searchSelection() {
@@ -158,6 +166,9 @@ function fileDown(e) {
   } else if (action === "detail:" + row.dataset.id && row.matches("#body .entry, #body .tile") &&
       !document.querySelector("#overlay .dialog")) {
     filePress = { button, action, start: e, id: Number(row.dataset.id) };
+  } else if (/^detail:[0-9]+$/.test(action) &&
+      button.matches("#overlay > .cover > .dialog.form-done button[data-a^='detail:']")) {
+    filePress = { button, action, start: e, id: Number(action.split(":")[1]), done: true };
   } else if (panel?.contains(button) && (action === "fav:" + panel.dataset.record ||
       action === "checkOriginal:" + panel.dataset.record)) {
     filePress = { button, action, start: e, panel, id: Number(panel.dataset.record) };
@@ -221,6 +232,8 @@ function prepareDetail(id, rev, session, files) {
   let search, prior;
   if (p?.search && p.id === id && takeClick()) {
     search = true;
+  } else if (p?.done && p.id === id && takeClick()) {
+    search = false;
   } else if (p?.panel === old && old && p.action === "checkOriginal:" + id && takeClick()) {
     if (view && (!current(view) || view.id !== id || view.rev !== rev || view.session !== session)) return;
     search = old.hasAttribute("data-search");
@@ -305,17 +318,17 @@ async function fileRequest(cmd, arg, session) {
   if (!view && p && !p.panel && !p.search && Number.isSafeInteger(p.id) && p.id === arg.id)
     view = attachPanel(panel, p.id, arg.rev, session, arg.files);
   if (!current(view) || view.search || view.asked || view.session !== session ||
-      view.id !== arg.id || view.rev !== arg.rev) return deniedFile();
+      view.id !== arg.id || view.rev !== arg.rev) return deniedFile("gesture-required");
   view.asked = true;
   const reply = await ipcRenderer.invoke("library", cmd,
     { id: view.id, rev: view.rev, files: view.files }, session);
-  const { ticket, files } = reply?.data || {};
-  if (!ticket || !Array.isArray(files)) return deniedFile();
+  const { ticket, files, reason } = reply?.data || {};
+  if (!ticket || !Array.isArray(files)) return deniedFile(reason);
   view.ticket = ticket;
-  if (!current(view)) { dismiss(view); return deniedFile(); }
+  if (!current(view)) { dismiss(view); return deniedFile("view-changed"); }
   for (const f of files)
-    if (f.mode !== "deny" && !bindFile(view, f.key, ticket, f.stamp)) return deniedFile();
-  return { data: files.map(({ key, mode }) => ({ key, mode })) };
+    if (f.mode !== "deny" && !bindFile(view, f.key, ticket, f.stamp)) return deniedFile("view-changed");
+  return { data: files.map(({ key, mode, reason }) => fileReasons.has(reason) ? { key, mode, reason } : { key, mode }) };
 }
 
 contextBridge.exposeInMainWorld("desktop", {

@@ -166,9 +166,13 @@ function factory(options){
         R.here(f);
         need(live(frame)===true&&!stopped&&(f.writer===null?main&&f.early===true&&q.stop:f.held===true));
       }else verify();
-      const read=()=>{
-        const s=sampled??db.read(f.library),w=s.w,a=s.control;
+      const read=(allowUninitialized=false)=>{
+        const permitMissing=allowUninitialized===true&&!sampled&&name==="localEvidence"&&main&&
+          (f.purpose==="probe"||f.purpose==="publish")&&q.pending===null&&!q.stop&&!f.ongoing&&f.writer!==null;
+        const s=sampled??db.read(f.library,permitMissing);
         sampled=undefined;
+        if(permitMissing&&s.uninitialized===true)return s;
+        const w=s.w,a=s.control;
         R.bound(f,w,true,s.reg);
         need(["birth","block","begin","pre","landed","sealed","finish","settled"].includes(w.stage)&&
           Number.isSafeInteger(w.seq)&&w.seq>=0&&typeof a.revoked==="boolean"&&Array.isArray(a.active)&&
@@ -438,12 +442,24 @@ function factory(options){
   }
   function localEvidence(q){
     return call("localEvidence",q,undefined,({f,pin,read,deny})=>{
-      const s=read(),w=s.w,op=w.operation,probe=f.purpose==="probe";
+      const probe=f.purpose==="probe";
       const ordinary=probe||f.purpose==="publish"||!main;
       need(["publish","probe","first","negative","enroll","cleared","update","found"].includes(f.purpose));
       // 仅主侧独立分类段允许询问未知前序。它不接受交接、动作、写请求或调用方自报的目的。
       if(probe)need(main&&f.writer&&q.purpose==="probe"&&q.pending===null&&!q.stop&&!f.ongoing);
-      else need(q.purpose===undefined&&q.pending===w.pending);
+      else need(q.purpose===undefined);
+      const s=read(main&&(probe||f.purpose==="publish")&&q.pending===null&&!q.stop&&!f.ongoing&&f.writer!==null);
+      if(s.uninitialized===true){
+        need(main&&(probe||f.purpose==="publish")&&q.pending===null&&!q.stop&&!f.ongoing&&f.permission===true);
+        need(R.barriers.every(k=>f.blocks[k]===null));
+        need(P.absent(P.path.join(f.dir,"paused-"+f.partition)));
+        need(P.absent(P.path.join(f.dir,"index-"+f.partition)));
+        need(!P.fs.readdirSync(f.dir).some(n=>n.startsWith("content-v1-"+f.partition+".sqlite")));
+        need(R.pair(f,{key:s.key,head:null,copy:null,seq:0,history:"untracked"},digest)===null);
+        return deny({w:{history:"untracked",version:0,pending:null,head:null,copy:null}},"uninitialized");
+      }
+      const w=s.w,op=w.operation;
+      if(!probe)need(q.pending===w.pending);
       if(!main){
         const actor=s.rows.activity.get(f.lease);
         need(f.purpose==="publish"&&!q.stop&&s.control.active.includes(f.lease)&&

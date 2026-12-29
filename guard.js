@@ -572,7 +572,9 @@ function libraryDenied(a, query) {
   check(fixedData(a, ["type","reason","query","writer","pending","readers"]) &&
     !a.then && a.query === query && a.writer === query.writer &&
     Array.isArray(a.readers) && Object.isFrozen(a.readers) && a.readers.length === 0 &&
-    ["untracked","pending-review","ineligible-review","revoked","blocked"].includes(a.reason) &&
+    (["untracked","pending-review","ineligible-review","revoked","blocked"].includes(a.reason) ||
+      (a.reason === "uninitialized" && query.side === "main" && query.pending === null && !query.stop &&
+        (query.purpose === "probe" || query.purpose === undefined))) &&
     (a.pending === null || label(a.pending)) &&
     (query.purpose === "review-clear" || a.pending === query.pending ||
       (query.purpose === "probe" && query.side === "main" && query.pending === null)));
@@ -842,6 +844,7 @@ function localIndex(scope, { existing, acquire }, phase, probe) {
         return Object.freeze({ dir, dirId, library, instance:now.lib?.instance, partition, owner, publisher, order, lease,
           assertHeld:locked, classify() {
             if (probe.untracked && position.reason === "untracked" && position.pending === null) throw probe.untracked;
+            if (probe.uninitialized && position.reason === "uninitialized" && position.pending === null) throw probe.uninitialized;
             throw Error("本库暂不可用");
           },
           leave() { try { return locked(); } finally { release(); } } });
@@ -1145,6 +1148,13 @@ const local = Object.freeze({ ...boundLocal,
   untracked(scope) {
     const target = Object.freeze({ ...scope }), refusal = Object.freeze({});
     probes.set(target,{denied:false,untracked:refusal});
+    try { boundLocal.route(target); return false; }
+    catch (error) { return error === refusal && !isolated; }
+    finally { probes.delete(target); }
+  },
+  uninitialized(scope) {
+    const target = Object.freeze({ ...scope }), refusal = Object.freeze({});
+    probes.set(target,{denied:false,uninitialized:refusal});
     try { boundLocal.route(target); return false; }
     catch (error) { return error === refusal && !isolated; }
     finally { probes.delete(target); }

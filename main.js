@@ -110,6 +110,7 @@ async function confirm(message, detail) {
 async function activate(next, created, initial, origin) {
   if (protection.takeRelocation(next)) initial="relocate";
   if (protection.takeUpgrade(next)) initial="upgrade";
+  if (protection.takeAdoption?.(next)) { created = next; initial = "adopt"; }
   let enabled = true;
   if (!next.bound) {
     try {
@@ -161,6 +162,18 @@ async function activate(next, created, initial, origin) {
   if (created || initial) {
     try {
       ensure(enabled && index.publishing && !index.failures.has(index.paths(next).stop),"首库存前序不可用");
+      if (initial === "adopt") {
+        const { id: part, dir, stop } = index.paths(next), P = require("./private.cjs");
+        const legacyPrefix = "content-v1-" + part + ".sqlite";
+        ensure(
+          !next.db.stage && !next.db.garbage && !next.db.pending && !next.db.tasks?.length &&
+          !allFiles(next.db).some(f => f.pending || f.signature) &&
+          guard.manifest(next.root, hash(next.db)) &&
+          P.absent(stop) && P.absent(dir) &&
+          !P.fs.readdirSync(config).some(n => n.startsWith(legacyPrefix)),
+          "目标资料库存在历史索引残留或状态异常，已停止自动接入初始化，请保留现场核对",
+        );
+      }
       const genesis = origin && created === next && !initial ? protection.takeCreation(next,config,origin) : undefined;
       if (created) managementCall(index,next,"birthLibrary",{created,genesis});
       else ensure(next.bound && (initial==="upgrade" ? !!next.db.migration : initial==="relocate" && next.instance),
@@ -240,7 +253,7 @@ function activeFile(key, token, rev) {
   ensure(f, "附件已失效");
   return f;
 }
-const snapshotWarning = "升级快照归属无法核实，请重开当前库核对。";
+const snapshotWarning = "升级快照的来源未能确认，请重新打开当前资料库核对。";
 async function snapshotBinding(owner, final = true) {
   try {
     // 退役目录可能在当前库外。以开库时核过的退役记录约束完整路径，不能只比目录名。
@@ -1243,7 +1256,7 @@ async function requestClear(cmd, reply) {
       previous: enroll ? null : request, request: randomUUID() });
   } catch {
     if (same()) index.publicationSession = null;
-    throw Error("缓存清理已结束，停建登记未确认。请保留现场核对，勿重复提交");
+    throw Error("索引缓存已清理，但停止记录尚未确认，请保留现场并核对，勿重复操作");
   }
   return true;
 }
@@ -1340,36 +1353,68 @@ ipcMain.handle("local-rebuild-activate", (e, entry, session, request, notice) =>
 // 只有隔离预加载在原卡片的真实点击中发起查询。许可只归当前窗口的
 // 这一份详情，不能把路径、清单或排序持有交给页面，也不能跨等待借用持有。
 let originalView;
-const originalChanged = "当前附件或权限已变化，请重新选择资料";
+const originalChanged = "资料或文件状态已变化，请重新点开这条资料";
+function denyReason(reason, text = originalChanged) {
+  const err = Error(text);
+  err.reason = reason;
+  return err;
+}
 function checkOriginalView(view, e) {
   const { owner, db, index, frame, session, registration, route } = view;
-  ensure(originalView === view && !closing && win === view.window && inShell(e, frame) &&
-    typeof view.frameToken === "string" && view.frameToken.trim() &&
-    frame.frameToken === view.frameToken && queryPage === view.page &&
-    currentSession(session) && lib === owner && owner.root === view.root && owner.db === db &&
-    owner.secret === view.secret && db.rev === view.rev && content === index && index.profile === config &&
-    index.publicationSession === view.publish && index.sameQuery(view.round) &&
-    index.publication === view.publication && !handoffs.has(index.paths(owner).stop), originalChanged);
-  guard.requireOrder(config);
-  const now = hash(guard.registration(config, owner));
-  const policy = index.originalRoute(owner);
-  ensure(["untracked", "cleared", "unsynced", "preview"].includes(policy) &&
-    (!route || (route === policy && registration === now)), originalChanged);
+  if (originalView !== view || closing || win !== view.window || !inShell(e, frame) ||
+      typeof view.frameToken !== "string" || !view.frameToken.trim() ||
+      frame.frameToken !== view.frameToken || queryPage !== view.page ||
+      !currentSession(session) || lib !== owner || owner.root !== view.root || owner.db !== db ||
+      owner.secret !== view.secret || db.rev !== view.rev || content !== index || index.profile !== config ||
+      index.publicationSession !== view.publish || !index.sameQuery(view.round) ||
+      index.publication !== view.publication)
+    throw denyReason("view-changed");
+  if (handoffs.has(index.paths(owner).stop)) throw denyReason("index-pending-clear");
+  try { guard.requireOrder(config); }
+  catch (err) {
+    throw denyReason(guard.orderBusy?.(err) || guard.localYield?.(err) ? "lock-busy" : "index-quarantined");
+  }
+  let now;
+  try { now = hash(guard.registration(config, owner)); }
+  catch { throw denyReason("manifest-changed"); }
+  const status = typeof index.originalStatus === "function"
+    ? index.originalStatus(owner)
+    : { route: index.originalRoute(owner) };
+  const policy = status?.route;
+  if (!["untracked", "cleared", "unsynced", "preview"].includes(policy))
+    throw denyReason(status?.reason || "index-quarantined");
+  if (route && (route !== policy || registration !== now))
+    throw denyReason("view-changed");
   return { route: policy, registration: now };
 }
 function originalIdentity(view, f) {
   const { record, db, owner } = view;
-  ensure(!record.deleted && db.items.includes(record) && record.files.includes(f) &&
-    /^[a-f0-9]{64}$/.test(f.hash) && Number.isSafeInteger(f.size) && f.size >= 0 &&
-    activeFile(f.key, view.session, view.rev) === f, originalChanged);
-  return guard.sourceIdentity(owner.root, f.key, f.name, f.size);
+  if (record.deleted || !db.items.includes(record) || !record.files.includes(f) ||
+      !/^[a-f0-9]{64}$/.test(f.hash) || !Number.isSafeInteger(f.size) || f.size < 0)
+    throw denyReason("view-changed");
+  if (!lib || switchingLibrary || accessToken !== view.session || lib.db.rev !== view.rev)
+    throw denyReason("view-changed");
+  if (!guard.manifest(lib.root, hash(lib.db)))
+    throw denyReason("manifest-changed");
+  if (activeFile(f.key, view.session, view.rev) !== f)
+    throw denyReason("view-changed");
+  try {
+    return guard.sourceIdentity(owner.root, f.key, f.name, f.size);
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") throw denyReason("file-missing");
+    if (err?.code === "EACCES" || err?.code === "EPERM") throw denyReason("file-unreadable");
+    throw denyReason("file-modified");
+  }
 }
 function beginOriginalView(e, arg, session) {
   const owner = lib, index = content, db = owner.db, frame = e.senderFrame;
   const record = db.items.find(r => r.id === arg.id);
-  ensure(!busy && currentSession(session) && inShell(e, frame) && record && !record.deleted &&
-    arg.rev === db.rev && record.files.length && Array.isArray(arg.files) && arg.files.length === record.files.length &&
-    record.files.every((f, i) => f.key === arg.files[i].key && f.hash === arg.files[i].hash), originalChanged);
+  if (busy) throw denyReason("lock-busy");
+  if (!currentSession(session) || !inShell(e, frame) || !record || record.deleted ||
+      arg.rev !== db.rev || !record.files.length || !Array.isArray(arg.files) ||
+      arg.files.length !== record.files.length ||
+      !record.files.every((f, i) => f.key === arg.files[i].key && f.hash === arg.files[i].hash))
+    throw denyReason("view-changed");
   return originalView = {
     owner, db, record, index, frame, session, window: win, frameToken: frame.frameToken,
     page: queryPage, root: owner.root, secret: owner.secret, rev: db.rev, round: index.queryScope(),
@@ -1382,26 +1427,29 @@ function beginOriginalView(e, arg, session) {
 function originalEntry(view, f, prior) {
   const identity = originalIdentity(view, f);
   const stamp = hash([view.session, view.frameToken, view.route, view.record.id, f.key, f.hash, identity]);
-  ensure(prior === undefined || prior === stamp, originalChanged);
+  if (prior !== undefined && prior !== stamp) throw denyReason("file-modified");
   return { f, identity, stamp };
 }
 async function fileAccess(e, arg, session) {
   originalView = undefined;
   try {
     const view = beginOriginalView(e, arg, session);
-    await guard.orderTurn();
-    ensure(!busy, originalChanged);
+    try { await guard.orderTurn(); }
+    catch (err) {
+      throw denyReason(guard.orderBusy?.(err) || guard.localYield?.(err) ? "lock-busy" : "index-quarantined");
+    }
+    if (busy) throw denyReason("lock-busy");
     Object.assign(view, checkOriginalView(view, e));
     const files = view.record.files.map((f, i) => {
       try {
         const entry = originalEntry(view, f, arg.files[i].prior);
         view.files.set(f.key, entry);
         return { key: f.key, stamp: entry.stamp, mode: view.route === "preview" ? "preview" : "file-actions-only" };
-      } catch { return { key: f.key, mode: "deny" }; }
+      } catch (err) { return { key: f.key, mode: "deny", reason: err?.reason || "file-modified" }; }
     });
     checkOriginalView(view, e);
     return { data: { ticket: view.ticket, files } };
-  } catch { return { data: { mode: "deny" } }; }
+  } catch (err) { return { data: { mode: "deny", reason: err?.reason || "index-quarantined" } }; }
 }
 // 搜索没有仅操作模式。先保留这一面板的身份，再走原预览的完整读取核验。
 // 未展开、已撤回、失败或乱序答复的附件均不写入可操作集合。
@@ -1509,7 +1557,7 @@ async function useOriginal(e, cmd, arg, session) {
       if (verifying || originalIdentity(view, f) !== identity) throw Error();
     } catch {
       view.files.delete(f.key);
-      return { error: "附件已变化，请重新核对原件" };
+      return { error: "附件已变化，请重新检查后再打开" };
     }
     const reason = [
       "无法打开文件，请检查默认应用或在文件管理器中显示",
@@ -2021,7 +2069,7 @@ async function libraryRequest(e, cmd, arg, session, action) {
       catch {
         skipSync = true;
         content.publicationSession = null;
-        data.warnings.push("清理或停建登记尚未核实，已禁用索引。请保留现场核对。");
+        data.warnings.push("上次清理或停止记录尚未确认，已暂时停用搜索索引，请保留现场核对。");
       }
     }
     if (cmd === "purge") {

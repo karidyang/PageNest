@@ -674,34 +674,73 @@ class ContentIndex {
   }
   // 只查当下登记，不发起同步或重建。停建和未建都要有各自的正证，
   // 不能把任意一次 blocked、缺件或主机异常解释成可操作原件。
-  originalRoute(lib) {
+  originalStatus(lib) {
     const { id, stop, dir, legacy, cancelling } = this.paths(lib);
     const dispute = this.disputes.get(id);
-    if (this.lib !== lib || !this.publishing || !this.publicationSession?.(lib) ||
-        this.closing || this.closeFailure || this.stopping || this.starting || this.resetting ||
-        this.temporaryJobs.size || this.failures.has(stop) || this.unavailable.has(stop) ||
+    if (this.lib !== lib) return { reason: "view-changed" };
+    if (!this.publishing || !this.publicationSession?.(lib) ||
+        this.closeFailure || this.failures.has(stop) || this.unavailable.has(stop) ||
         this.awaitingRetry.has(stop) || this.isolated.has(stop) || (dispute && Atomics.load(dispute, 0)) ||
-        !this.liveCache(stop) || !this.priorIntact(lib) || lib.db.stage || lib.db.garbage ||
+        !this.liveCache(stop) || !this.priorIntact(lib) ||
         present(cancelling) || suffixes.some(s => present(legacy + s)) ||
-        (this.epoch?.length > 1 && Atomics.load(this.epoch, 1) < 0)) return;
-    const state = this.stopState(lib);
-    if (state && state !== "paused" && state !== "found-v1") return;
-    if (!state && this.foundingRoute(lib) === "found") {
-      if (this.rev == null && !this.publication && check(dir, true) &&
-          !fs.readdirSync(dir).length) return "untracked";
-      return;
+        (this.epoch?.length > 1 && Atomics.load(this.epoch, 1) < 0))
+      return { reason: "index-quarantined" };
+    if (lib.db.stage || lib.db.garbage) return { reason: "manifest-changed" };
+    if (this.stopping) return { reason: "index-pending-clear" };
+    if (this.closing || this.starting || this.resetting || this.temporaryJobs.size)
+      return { reason: "index-syncing" };
+    let state;
+    try { state = this.stopState(lib); }
+    catch { return { reason: "index-quarantined" }; }
+    if (state === "clearing" || state === "question") return { reason: "index-pending-clear" };
+    if (state && state !== "paused" && state !== "found-v1") return { reason: "index-quarantined" };
+    const busyError = e => guard.orderBusy?.(e) || guard.localYield?.(e);
+    if (!state) {
+      let founding;
+      try { founding = this.foundingRoute(lib) === "found"; }
+      catch (e) { return { reason: busyError(e) ? "lock-busy" : "index-quarantined" }; }
+      if (founding) {
+        try {
+          if (this.rev == null && !this.publication && check(dir, true) && !fs.readdirSync(dir).length)
+            return { route: "untracked" };
+        } catch {}
+        return { reason: "index-quarantined" };
+      }
+      if (typeof guard.local.uninitialized === "function") {
+        let missing = false;
+        try { missing = guard.local.uninitialized(this.localScope(lib)); }
+        catch (e) { return { reason: busyError(e) ? "lock-busy" : "index-quarantined" }; }
+        if (missing) return { reason: "library-not-initialized" };
+      }
     }
-    const route = this.rebuildRoute(lib);
+    let route;
+    try { route = this.rebuildRoute(lib); }
+    catch (e) { return { reason: busyError(e) ? "lock-busy" : "index-quarantined" }; }
     if (route === "cleared") {
-      if (state === "paused" && this.rev == null && !this.publication &&
-          check(dir, true) && !fs.readdirSync(dir).length) return "cleared";
-      return;
+      try {
+        if (state === "paused" && this.rev == null && !this.publication &&
+            check(dir, true) && !fs.readdirSync(dir).length)
+          return { route: "cleared" };
+      } catch {}
+      return { reason: "index-quarantined" };
     }
-    if ((route !== "managed" && route !== "ordinary") || this.blocked(lib) ||
-        this.localMode(lib) !== route) return;
+    if (route !== "managed" && route !== "ordinary")
+      return { reason: "index-quarantined" };
+    let local;
+    try { local = this.localMode(lib); }
+    catch (e) { return { reason: busyError(e) ? "lock-busy" : "index-quarantined" }; }
+    if (local !== route) return { reason: "index-quarantined" };
+    if (this.rev !== null && this.rev !== lib.db.rev) return { reason: "index-syncing" };
+    if (this.blocked(lib)) return { reason: "index-quarantined" };
     if (this.rev === null && route === "managed" && !this.live && !this.worker && !this.publication)
-      return "unsynced";
-    if (this.rev === lib.db.rev && this.rev !== null && this.canPublish()) return "preview";
+      return { route: "unsynced" };
+    if (this.rev === null) return { reason: "index-syncing" };
+    if (this.canPublish()) return { route: "preview" };
+    return { reason: "index-quarantined" };
+  }
+  originalRoute(lib) {
+    try { return this.originalStatus(lib).route; }
+    catch { return; }
   }
   foundingRoute(lib) {
     const {stop}=this.paths(lib);
