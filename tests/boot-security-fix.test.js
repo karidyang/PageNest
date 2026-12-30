@@ -171,12 +171,30 @@ test("BF-3：main.js 启动错误分类、stderr 输出与 ppid===1 弹窗防卡
   assert.doesNotMatch(src, /catch\s*\{\s*app\.quit\(\);\s*return;\s*\}/);
   assert.match(src, /try\s*\{\s*installer\.boot\(config\);\s*\}\s*catch\s*\(\w+\)\s*\{\s*handleBootFailure\(/);
 
-  // 1) 目录/权限错误分类
+  // 1) 应用安装路径/权限错误分类
   const pathErr = formatBootError(Error("目录核验"));
   assert.equal(pathErr.category, "path");
   assert.equal(pathErr.title, "拾页无法启动");
   assert.match(pathErr.detail, /\/Applications|~\/Applications/);
   assert.match(pathErr.detail, /0777|所有人可写/);
+
+  // 1b) 个人用户目录/配置目录权限核验失败（含 private.cjs 抛出的「拒绝不完整证明」等）
+  for (const rawMsg of [
+    "拒绝不完整证明",
+    "配置目录不符",
+    "配置目录属性异常",
+    "系统支持目录属性异常",
+    "类型、链接或权限不符",
+    "派生实体不安全",
+  ]) {
+    const profErr = formatBootError(Error(rawMsg));
+    assert.equal(profErr.category, "profile", `${rawMsg} 应归类为 profile`);
+    assert.equal(profErr.title, "拾页无法启动");
+    assert.match(profErr.detail, /个人用户目录|配置目录/);
+    assert.match(profErr.detail, /Library\/Application Support/);
+    assert.match(profErr.detail, /同组|所有人可写|权限/);
+    assert.doesNotMatch(profErr.detail, /重新解压|检查应用安装位置/, `${rawMsg} 不得误导为重装/重新解压`);
+  }
 
   // 2) 完整性/签名错误分类（同时验证不泄露绝对路径）
   const intErr = formatBootError(Error("Command failed: /usr/bin/codesign --verify /Volumes/Secret/拾页.app"));

@@ -2642,12 +2642,22 @@ function formatBootError(error) {
   const raw = String(error?.message || error || "").split(/\r?\n/)[0].trim();
   const brief = sanitizeBootReason(error);
   const title = "拾页无法启动";
-  if (/目录核验|配置目录|系统支持目录|用户主目录|环境改向|控制根冲突|路径不规范|发行目录|权限|属主|私有实体|目录参数|目录锚|祖先实体|用户或掩码|EACCES|EPERM/i.test(raw)) {
+  if (/拒绝不完整证明|配置目录|配置身份|系统支持目录|用户主目录|类型、链接或权限不符|派生实体不安全|私有实体|属主或主组|环境改向|用户或掩码/i.test(raw)) {
+    return {
+      category: "profile",
+      title,
+      detail:
+        "个人用户目录或配置目录（~/Library/Application Support/拾页）及其上级目录权限未通过本地安全核验" +
+        (brief ? "（" + brief + "）" : "") +
+        "。\n\n请检查当前用户主目录及 ~/Library/Application Support 的归属与权限（上级目录不可同组或所有人可写，配置目录须仅本人可读写 0700），并避免改向 HOME/XDG 等配置环境变量后重试。",
+    };
+  }
+  if (/目录核验|控制根冲突|路径不规范|发行目录|权限|目录参数|目录锚|祖先实体|EACCES|EPERM/i.test(raw)) {
     return {
       category: "path",
       title,
       detail:
-        "应用安装路径或个人配置目录未通过本地安全核验" +
+        "应用安装路径未通过本地安全核验" +
         (brief ? "（" + brief + "）" : "") +
         "。\n\n请将「拾页.app」移至「应用程序」（/Applications）或个人目录 ~/Applications，避免放在所有人可写（如 0777）目录或放宽应用包自身权限后重试。",
     };
@@ -2668,7 +2678,7 @@ function formatBootError(error) {
     detail:
       "启动安全初始化失败" +
       (brief ? "（" + brief + "）" : "") +
-      "。\n\n请检查应用安装位置权限，或重新解压「拾页.app」后再试。",
+      "。\n\n请检查应用安装路径与个人配置目录权限，或重新解压「拾页.app」后再试。",
   };
 }
 function handleBootFailure(error, deps = {}) {
