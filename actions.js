@@ -255,7 +255,7 @@ function setupDialog() {
   openDialog(
     "setup",
     "创建" + device.label + "本机资料库",
-    '<p class="small intro">请选择本地文件夹。资料和附件都保存在这里，不上传。</p>' +
+    '<div class="setup-brand"><img class="setup-brand-mark" src="assets/svg/pagenest-logo-mark-fullbleed.svg" width="32" height="32" alt="" aria-hidden="true" draggable="false"><p class="small intro">请选择本地文件夹。资料和附件都保存在这里，不上传。</p></div>' +
       (setup.error
         ? '<p class="liberr">' +
           esc(setup.error) +

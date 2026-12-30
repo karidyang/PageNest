@@ -929,7 +929,7 @@ function head() {
   const traffic = "<span class=traffic></span>",
     caps = "<span class=caption-btns></span>";
   const appIcon =
-    '<svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill="url(#app-g)"/><rect x="6" y="5.5" width="8.5" height="11" rx="1.8" fill="#fff" opacity=".62"/><rect x="9.5" y="7.5" width="8.5" height="11" rx="1.8" fill="#fff"/><path d="M11.8 11.2h4M11.8 14h2.8" stroke="#0067C0" stroke-width="1.4" stroke-linecap="round"/></svg>';
+    '<img class="app-mark-img" src="assets/svg/pagenest-logo-mark-fullbleed.svg" width="22" height="22" alt="" aria-hidden="true" draggable="false">';
   $("head").innerHTML =
     '<div class="tb-left">' +
     (win ? "" : traffic) +

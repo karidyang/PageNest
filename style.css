@@ -322,6 +322,16 @@ p {
   width: 26px;
   height: 26px;
   margin-left: 2px;
+  flex: none;
+}
+.app-mark-img {
+  display: block;
+  width: 22px;
+  height: 22px;
+  border-radius: 5.5px;
+  box-shadow: 0 1px 2px rgba(14, 59, 151, 0.22);
+  pointer-events: none;
+  user-select: none;
 }
 .app-name {
   font-size: 14px;
@@ -2169,11 +2179,30 @@ summary::-webkit-details-marker {
 .form-setup > .row:first-child > .ic {
   display: none;
 }
+.form-setup .setup-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 10px 0 6px;
+}
+.form-setup .setup-brand-mark {
+  flex: none;
+  display: block;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  box-shadow: 0 2px 6px rgba(14, 59, 151, 0.2);
+  pointer-events: none;
+  user-select: none;
+}
 .form-setup .intro {
   margin: 8px 0 4px;
   color: var(--text-2);
   line-height: 1.65;
   font-size: 14px;
+}
+.form-setup .setup-brand .intro {
+  margin: 0;
 }
 
 .notice {

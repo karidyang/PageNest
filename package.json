@@ -28,6 +28,7 @@
     "yauzl": "3.4.0"
   },
   "productName": "拾页",
+  "icon": "assets/macos/PageNest.icns",
   "private": true,
   "engines": {
     "node": ">=22.12"

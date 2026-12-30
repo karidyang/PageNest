@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="拾页 PageNest macOS 菜单栏单色剪影">
+  <!-- 透明底纯黑单色 Template 图标：顶/左等宽 86px 透明间距、同心圆角、放大折角保证 16px/22px 锐利 -->
+  <g fill="#000000">
+    <!-- 后页轮廓：严格同心圆角 L 弧（与前页左/顶间距均为精确 86px） -->
+    <path d="M 190 704 L 190 250 A 84 84 0 0 1 274 166 L 598 166" fill="none" stroke="#000000" stroke-width="64" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <!-- 前页主体：left=308 top=284 right=842 bottom=866，右上切出 232x232 折角凹槽 -->
+    <path d="M 372 284 L 610 284 L 610 458 A 58 58 0 0 0 668 516 L 842 516 L 842 802 A 64 64 0 0 1 778 866 L 372 866 A 64 64 0 0 1 308 802 L 308 348 A 64 64 0 0 1 372 284 Z"/>
+
+    <!-- 放大折角三角：与凹槽两侧均保持精确 82px 透明间距 -->
+    <path d="M 692 284 A 14 14 0 0 1 716 274 L 836 394 A 14 14 0 0 1 826 418 L 726 418 A 34 34 0 0 1 692 384 Z"/>
+  </g>
+</svg>

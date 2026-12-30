@@ -7,7 +7,7 @@ const {
   shell,
   ipcMain,
   Menu,
-
+  nativeImage,
   protocol,
 } = require("electron");
 const { join, dirname, sep } = require("node:path");
@@ -2273,12 +2273,18 @@ else
         { role: "windowMenu" },
       ]),
     );
+    const appIcon = nativeImage.createFromPath(
+      join(__dirname, "assets", "png", "pagenest-icon-512.png"),
+    );
+    if (process.platform === "darwin" && app.dock && !appIcon.isEmpty())
+      app.dock.setIcon(appIcon);
     win = new BrowserWindow({
       width: 1280,
       height: 860,
       minWidth: 620,
       minHeight: 600,
       title: "拾页",
+      ...(!appIcon.isEmpty() ? { icon: appIcon } : {}),
       autoHideMenuBar: true,
       titleBarStyle: "hidden",
       trafficLightPosition: { x: 14, y: 17 },
