@@ -36,6 +36,8 @@ const { ContentIndex } = require("./content");
 const protection = require("./protection");
 const organizeTemplates = require("./organize-templates");
 const organizeEngine = require("./organize-engine");
+const organizeAi = require("./organize-ai");
+const organizeAiTokens = new organizeAi.OrganizeAiTokenStore();
 let models,
   selectedCLI,
   content,
@@ -135,6 +137,7 @@ async function activate(next, created, initial, origin) {
   models.cancel();
   tickets.clear();
   if (typeof organizeEngine !== "undefined") organizeEngine.clearSessionCache();
+  if (typeof organizeAiTokens !== "undefined") organizeAiTokens.clearAll();
   await content.close();
   // 登记、根身份和迁移预检通过后才允许按库续清，失败仍可查看原件并重试。
   if (!content.publishing) {
@@ -845,13 +848,205 @@ ipcMain.handle("models", async (e, cmd, a = {}, session) => {
             return { error: "已取消启用" };
         }
         if (!currentSession(session)) return { error: sessionError };
+        if (typeof organizeAiTokens !== "undefined") organizeAiTokens.clearAll();
         return { data: await models.save(mode, config, key) };
       }
       case "clear":
+        if (typeof organizeAiTokens !== "undefined") organizeAiTokens.clearAll();
         return { data: await models.save("off", {}, "", true) };
       case "cancel":
         models.cancel();
+        if (typeof organizeAiTokens !== "undefined") organizeAiTokens.clearAll();
         return { data: true };
+      case "organizeAiTreePreview": {
+        const current = lib,
+          db = current?.db;
+        if (!current || !db) return { error: "请先打开资料库" };
+        const includeContent = a.includeContent === true;
+        if (includeContent && (content.blocked(current) || content.stopState(current))) {
+          return { error: "索引已停用，请先重建" };
+        }
+        let excerpts;
+        if (includeContent) {
+          const targetItems = db.items.filter(
+            (r) =>
+              !r.deleted &&
+              r.p === a.projectIndex &&
+              (a.includeSubfolders === true || (r.dir || 0) === 0),
+          );
+          excerpts = await organizeAi.collectRedactedExcerpts(current, targetItems);
+          if (!currentSession(session) || lib !== current || lib.db !== db) {
+            return { error: sessionError };
+          }
+          if (content.blocked(current) || content.stopState(current)) {
+            return { error: "附件授权已失效" };
+          }
+        }
+        const preview = organizeAi.buildOrganizeTreePreview(db, a.projectIndex, {
+          includeSubfolders: a.includeSubfolders === true,
+          includeContent,
+          includeNoteAndTags: a.includeNoteAndTags !== false,
+          excerpts,
+        });
+        const confirmToken = organizeAiTokens.issue({
+          kind: "tree",
+          libraryId: db.id,
+          rev: db.rev,
+          session,
+          projectIndex: a.projectIndex,
+          payloadDigest: preview.payloadDigest,
+          data: { preview },
+        });
+        return { data: { ...preview, confirmToken, modelMode: models.config.mode } };
+      }
+      case "organizeAiTreeRun": {
+        const current = lib,
+          db = current?.db;
+        if (!current || !db) return { error: "请先打开资料库" };
+        const data = await organizeAi.runOrganizeAiTree({
+          models,
+          tokenStore: organizeAiTokens,
+          confirmToken: a.confirmToken,
+          libraryId: db.id,
+          rev: db.rev,
+          session,
+          payloadDigest: a.payloadDigest,
+        });
+        if (!currentSession(session)) return { error: sessionError };
+        if (lib !== current || lib.db !== db) {
+          return { error: "资料已变化，请重新分析" };
+        }
+        return { data };
+      }
+      case "organizeAiClassifyPreview": {
+        const current = lib,
+          db = current?.db;
+        if (!current || !db) return { error: "请先打开资料库" };
+        const includeContent = a.includeContent === true;
+        if (includeContent && (content.blocked(current) || content.stopState(current))) {
+          return { error: "索引已停用，请先重建" };
+        }
+        let templateFolders;
+        let slots;
+        if (Array.isArray(a.aiFolders) && a.aiFolders.length) {
+          slots = organizeAi.resolveAiTreeSlots(a.aiFolders, db.folders, a.projectIndex);
+          templateFolders = organizeAi.buildTemplateFoldersFromAiTree(
+            a.aiFolders,
+            db.folders,
+            a.projectIndex,
+          );
+        } else if (Array.isArray(a.templateFolders) && a.templateFolders.length) {
+          templateFolders = a.templateFolders;
+          slots = organizeTemplates.resolveTemplateFolders(
+            templateFolders,
+            db.folders,
+            a.projectIndex,
+          );
+        } else {
+          const tpl = await organizeTemplates.getTemplate(
+            config,
+            a.templateId || "general-5",
+          );
+          if (!currentSession(session) || lib !== current || lib.db !== db) {
+            return { error: sessionError };
+          }
+          templateFolders = tpl.folders;
+          slots = organizeTemplates.resolveTemplateFolders(
+            templateFolders,
+            db.folders,
+            a.projectIndex,
+          );
+        }
+        const candidates = slots.map((s) => ({
+          id: s.slotId,
+          name: s.name,
+          shortLabel: s.shortLabel,
+        }));
+        let excerpts;
+        if (includeContent) {
+          const idSet =
+            Array.isArray(a.targetItemIds) && a.targetItemIds.length
+              ? new Set(a.targetItemIds)
+              : null;
+          const targetItems = db.items.filter(
+            (r) =>
+              !r.deleted &&
+              r.p === a.projectIndex &&
+              (idSet
+                ? idSet.has(r.id)
+                : a.includeSubfolders === true || (r.dir || 0) === 0),
+          );
+          excerpts = await organizeAi.collectRedactedExcerpts(current, targetItems);
+          if (!currentSession(session) || lib !== current || lib.db !== db) {
+            return { error: sessionError };
+          }
+          if (content.blocked(current) || content.stopState(current)) {
+            return { error: "附件授权已失效" };
+          }
+        }
+        const preview = organizeAi.buildOrganizeClassifyPreview(
+          db,
+          a.projectIndex,
+          candidates,
+          a.targetItemIds,
+          {
+            includeSubfolders: a.includeSubfolders === true,
+            includeContent,
+            includeNoteAndTags: a.includeNoteAndTags !== false,
+            excerpts,
+          },
+        );
+        const confirmToken = organizeAiTokens.issue({
+          kind: "classify",
+          libraryId: db.id,
+          rev: db.rev,
+          session,
+          projectIndex: a.projectIndex,
+          payloadDigest: preview.payloadDigest,
+          data: {
+            preview,
+            templateFolders,
+            slots,
+            options: {
+              includeSubfolders: a.includeSubfolders === true,
+              renameFiles: a.renameFiles !== false,
+              renameCompositeFiles: a.renameCompositeFiles !== false,
+              extractContent: a.extractContent !== false,
+            },
+          },
+        });
+        return { data: { ...preview, confirmToken, modelMode: models.config.mode } };
+      }
+      case "organizeAiClassifyRun": {
+        const current = lib,
+          db = current?.db;
+        if (!current || !db) return { error: "请先打开资料库" };
+        const data = await organizeAi.runOrganizeAiClassify({
+          lib: current,
+          models,
+          tokenStore: organizeAiTokens,
+          confirmToken: a.confirmToken,
+          libraryId: db.id,
+          rev: db.rev,
+          session,
+          payloadDigest: a.payloadDigest,
+          checkSession: () =>
+            currentSession(session) && lib === current && lib.db === db,
+          onBatchProgress: (idx, total) => {
+            if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+              win.webContents.send(
+                "progress",
+                `正在 AI 分类 (${idx}/${total} 批)…`,
+              );
+            }
+          },
+        });
+        if (!currentSession(session)) return { error: sessionError };
+        if (lib !== current || lib.db !== db) {
+          return { error: "资料已变化，请重新分析" };
+        }
+        return { data };
+      }
       case "list":
       case "test":
       case "suggest": {
@@ -910,7 +1105,10 @@ function currentSender(e, session) {
   );
 }
 ipcMain.on("cancel", (e, session) => {
-  if (currentSender(e, session)) cancelled = true;
+  if (currentSender(e, session)) {
+    cancelled = true;
+    if (typeof organizeAiTokens !== "undefined") organizeAiTokens.clearAll();
+  }
 });
 ipcMain.on("dirty", (e, v, session) => {
   if (currentSender(e, session)) dirty = v;
@@ -1186,6 +1384,7 @@ async function requestClear(cmd, reply, options = {}) {
   const disable = () => {
     models.cancel();
     if (typeof organizeEngine !== "undefined") organizeEngine.clearSessionCache();
+    if (typeof organizeAiTokens !== "undefined") organizeAiTokens.clearAll();
     content.suspend();
     // 通知和请求应答可能先后颠倒。两路都带撤权当刻的会话和代次，不能在收尾后重取。
     reply.disabled = { token: accessToken, generation: content.generation };
@@ -2503,6 +2702,7 @@ else
     const disconnect = () => {
       content.publicationSession = null;
       if (typeof organizeEngine !== "undefined") organizeEngine.clearSessionCache();
+      if (typeof organizeAiTokens !== "undefined") organizeAiTokens.clearAll();
       if (content.live || content.temporaryJobs.size) content.close();
       cancelMigration();
       models.cancel();

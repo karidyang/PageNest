@@ -26,6 +26,7 @@ const include = [
   "library.js",
   "organize-templates.js",
   "organize-engine.js",
+  "organize-ai.js",
   "protection.js",
   "capacity.js",
   "migration.js",
@@ -174,7 +175,7 @@ function exact(dir, names) {
 target(version, process.platform, process.arch);
 target(version, process.argv[2] ?? platform, process.argv[3] ?? arch);
 if (process.argv.length > 4) throw Error("不接受额外构建参数");
-if (new Set(include).size !== 45 || include.length !== 45) throw Error("运行文件清单不完整");
+if (new Set(include).size !== 46 || include.length !== 46) throw Error("运行文件清单不完整");
 // 待签清单由同一冻结底本产生，不能在运行打包器时自行接受陌生输入。
 const originals = new Map(Object.entries({
   "actions.js": "f401f645e7db921bceeadab411457612904306b992804511fba242e34097fd83",
@@ -199,20 +200,21 @@ const originals = new Map(Object.entries({
   "ledger.cjs": "be3fffc6a94e19fad435fe095a7e0d4917ca5a78642793c9d755768cc7cdb38a",
   "library.js": "3c9bf80e4af55ea371a7ac4b70f2fff6a945af704abcde7afcdaa94c06c13304",
   "local-files.cjs": "aa46c2c728d91ce28e583414c915226d1675233c8b96f7ee9e6344f47f224fd0",
-  "main.js": "e3386b5e96374a3258e4bdf56d026e2f8b613a8a9ed9b5c65dcacbebe82d1d6a",
+  "main.js": "c99026b049fa37ebdeaee6661e87e5b307686a4d7edda15a9f3c925f8393f6ec",
   "migration.js": "24a187a46d42ffbbcb43d47308493e298f65eaf83eedb1522009e16d648ee1ac",
   "model-cli.js": "7c2a8728e937018e8a9459c908a43322bcd975fb7a2ff7020f2c4682ec9c52cf",
   "model-ui.js": "7ecc0c75067c8ca11059270ba72a341e03d6ee3eeeb42a0d0d99b8c7654c0ae0",
   "order-host.cjs": "0fbba7375d9e90ac92a5cb3a0e3b1998d2f339a77d5b1a4ebd11e4eb2ef051e0",
-  "order-install.cjs": "bcc70dd8101abcd487695ad8e14c2e2f34f6ef6e83ee84e7b768912a83153c8d",
+  "order-install.cjs": "ca7de8a6ac76a2a94524b41915b7bac38d5f66e855d91d46e00c37007ae864d4",
   "order-wiring.cjs": "d50992411a61cc10461352aa3ecebb9e207fdf0cfb56b0343f316302e0fac7f0",
+  "organize-ai.js": "3149575cdbe554ffe2c88afafd80ed5ce38b5dd3c591f52a7ec2fa5829a303f4",
   "organize-engine.js": "bc84fddbed8717e0d345ee98780f8d19b9139a83a5b72d0a8c07d316f4561aeb",
   "organize-templates.js": "34ca641e61aae4b36f3a087429099b0a5830c92c00ef27c5160369da24538473",
   "package.json": "edb0c26801db3b7392d1186b109fd96c9aa4bbfa11574016bd7c5cefe1eae51b",
   "preload.js": "964d3431f02b175657e09c5b30f9670189b00dda856c07262d3042e13e46707a",
   "private.cjs": "da24ef4bd64fc87d9602c30b634c59aa7cf426b57220275a019bbdedcb05b6b2",
   "protection.js": "097e25e2a2fbf866ad266acd4dc066101e43009a881da838f06b28d9b90088e0",
-  "providers.js": "50a01fff87c7364611c81b0faa3bdde0a3373d740efededcf85ed028b1c05550",
+  "providers.js": "8c5296f3dd429bfc353ced981af695b685a96cc3d947b82593334263512880ea",
   "read-session.js": "00ef72d8ee724cd80713209f578403142093e1a79147d409d5adf3f43e801248",
   "read-text.js": "d052f444bbcc025aab006e3b56bc4f01a165bcb78d6eb249bf0e84cad9b561fc",
   "rebuild-action.cjs": "4cdd8a57343eaf4afccaa351ad45c431b9c6d0aa5f421374c210ff0b61d9a0ab",
@@ -312,7 +314,7 @@ const options = {
           execFileSync("/usr/bin/codesign", ["--verify", "--strict", targetFile], { stdio: "ignore" });
         }
         const manifestNames = [...include.filter((n) => n !== "order-install.cjs"), ...generatedProducts].sort();
-        if (manifestNames.length !== 48) throw Error("自构建清单项数不符");
+        if (manifestNames.length !== 49) throw Error("自构建清单项数不符");
         const manifestFiles = {};
         for (const name of manifestNames) {
           manifestFiles[name] = digest(path.join(dir, name), undefined, signedNative.has(name));
