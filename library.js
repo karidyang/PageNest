@@ -1710,38 +1710,95 @@ class Library {
     return Library.open(target);
   }
   async copyIndependent(src, dest, expectedHash, progress) {
-    // 严禁硬链接（nlink 必须恒为 1n）：优先尝试 APFS CoW 克隆，不支持或异常时回退流复制。
+    // 严禁跟随符号链接或硬链接：先以 O_RDONLY | O_NOFOLLOW 打开源句柄并核验普通文件且 nlink === 1n。
+    const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+    const hSrc = await fs.open(src, constants.O_RDONLY | noFollow);
     let cloned = false;
-    if (typeof constants.COPYFILE_FICLONE === "number") {
-      try {
-        await fs.copyFile(
-          src,
-          dest,
-          constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
-        );
-        if (process.platform !== "win32") await fs.chmod(dest, 0o600);
-        const h = await fs.open(dest, "r+");
+    try {
+      const srcSt = await hSrc.stat({ bigint: true });
+      ensure(srcSt.isFile() && srcSt.nlink === 1n, "源附件类型或链接数异常");
+      const sameStamp = (a, b) =>
+        a.dev === b.dev &&
+        a.ino === b.ino &&
+        a.size === b.size &&
+        a.mtimeNs === b.mtimeNs &&
+        a.ctimeNs === b.ctimeNs;
+
+      if (typeof constants.COPYFILE_FICLONE === "number") {
         try {
-          await h.sync();
-        } finally {
-          await h.close();
+          const beforeLstat = await fs.lstat(src, { bigint: true });
+          ensure(
+            beforeLstat.isFile() && beforeLstat.nlink === 1n && sameStamp(beforeLstat, srcSt),
+            "源附件在复制前发生变化",
+          );
+          await fs.copyFile(
+            src,
+            dest,
+            constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
+          );
+          const afterLstat = await fs.lstat(src, { bigint: true });
+          ensure(
+            afterLstat.isFile() && afterLstat.nlink === 1n && sameStamp(afterLstat, srcSt),
+            "源附件在克隆期间发生变化",
+          );
+          if (process.platform !== "win32") await fs.chmod(dest, 0o600);
+          const hDest = await fs.open(dest, constants.O_RDWR | noFollow);
+          try {
+            const dstSt = await hDest.stat({ bigint: true });
+            ensure(dstSt.isFile() && dstSt.nlink === 1n, "复制实体链接数异常");
+            await hDest.sync();
+          } finally {
+            await hDest.close();
+          }
+          const actualHash = await stream(dest);
+          ensure(actualHash === expectedHash, "克隆附件校验失败");
+          cloned = true;
+          progress?.(Number(srcSt.size));
+        } catch (err) {
+          if (err && err.code === "EEXIST") throw err;
+          await fs.unlink(dest).catch(() => {});
         }
-        const st = await fs.lstat(dest, { bigint: true });
-        ensure(st.isFile() && st.nlink === 1n, "复制实体链接数异常");
-        const actualHash = await stream(dest);
-        ensure(actualHash === expectedHash, "克隆附件校验失败");
-        cloned = true;
-        progress?.(Number(st.size));
-      } catch (err) {
-        if (err && err.code === "EEXIST") throw err;
-        await fs.unlink(dest).catch(() => {});
       }
-    }
-    if (!cloned) {
-      const actualHash = await stream(src, dest, progress);
-      ensure(actualHash === expectedHash, "复制附件校验失败");
-      const st = await fs.lstat(dest, { bigint: true });
-      ensure(st.isFile() && st.nlink === 1n, "复制实体链接数异常");
+      if (!cloned) {
+        // 回退流复制直接从已持有的 O_NOFOLLOW 源句柄读取，并独占不跟随创建目标文件。
+        const hDest = await fs.open(
+          dest,
+          constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow,
+          0o600,
+        );
+        try {
+          const h = createHash("sha256");
+          const buf = Buffer.allocUnsafe(262144);
+          let offset = 0;
+          let copied = 0;
+          for (;;) {
+            const { bytesRead } = await hSrc.read(buf, 0, buf.length, offset);
+            if (!bytesRead) break;
+            const slice = buf.subarray(0, bytesRead);
+            h.update(slice);
+            let written = 0;
+            while (written < bytesRead) {
+              const r = await hDest.write(slice, written, bytesRead - written);
+              written += r.bytesWritten;
+            }
+            offset += bytesRead;
+            copied += bytesRead;
+            progress?.(copied);
+          }
+          await hDest.sync();
+          const dstSt = await hDest.stat({ bigint: true });
+          ensure(dstSt.isFile() && dstSt.nlink === 1n, "复制实体链接数异常");
+          const actualHash = h.digest("hex");
+          ensure(actualHash === expectedHash, "复制附件校验失败");
+        } catch (err) {
+          await fs.unlink(dest).catch(() => {});
+          throw err;
+        } finally {
+          await hDest.close();
+        }
+      }
+    } finally {
+      await hSrc.close();
     }
   }
   async applyAutoOrganize(plan, opts = {}) {

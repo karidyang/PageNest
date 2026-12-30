@@ -27,9 +27,12 @@ const IMG_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".av
 const SHEET_EXTS = new Set([".xlsx", ".xls", ".csv"]);
 
 // 会话级纯内存摘录缓存：绝不落盘任何新缓存文件，切换库/停建/退出即清空。
+// 引入单调递增代次 cacheGen，杜绝在途异步提取在 clearSessionCache() 后迟到回填。
 const sessionExcerptCache = new Map();
+let cacheGen = 0;
 
 function clearSessionCache() {
+  cacheGen++;
   sessionExcerptCache.clear();
 }
 
@@ -37,7 +40,8 @@ function getSessionCacheSize() {
   return sessionExcerptCache.size;
 }
 
-function cacheSet(cacheKey, value) {
+function cacheSet(cacheKey, value, gen) {
+  if (gen !== undefined && gen !== cacheGen) return;
   if (sessionExcerptCache.size >= MAX_SESSION_CACHE_ENTRIES) {
     const oldest = sessionExcerptCache.keys().next().value;
     if (oldest !== undefined) sessionExcerptCache.delete(oldest);
@@ -65,6 +69,7 @@ function extractFirstHeading(text) {
  * 先经 lib.verify(f) 验证原件完整性，再只读读取或调用 read-text.js（8s 超时，截断 <=800 字）。
  */
 async function extractReadOnlySnippet(lib, f, opts = {}) {
+  const gen = cacheGen;
   const timeoutMs = opts.timeoutMs ?? EXCERPT_TIMEOUT_MS;
   const maxChars = opts.maxChars ?? MAX_EXCERPT_CHARS;
   const readTextImpl = opts.readTextFn || readText;
@@ -77,7 +82,7 @@ async function extractReadOnlySnippet(lib, f, opts = {}) {
   const ext = path.extname(f.name || "").toLowerCase();
   if (!SUPPORTED_READ_EXTS.has(ext)) {
     const empty = Object.freeze({ text: "", ocr: false, firstHeading: "", source: "unsupported" });
-    cacheSet(cacheKey, empty);
+    cacheSet(cacheKey, empty, gen);
     return empty;
   }
 
@@ -86,6 +91,9 @@ async function extractReadOnlySnippet(lib, f, opts = {}) {
     verifiedPath = await lib.verify(f);
   } catch {
     return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "verify-failed" });
+  }
+  if (gen !== cacheGen) {
+    return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "stale" });
   }
 
   if (TEXT_EXTS.has(ext)) {
@@ -111,7 +119,7 @@ async function extractReadOnlySnippet(lib, f, opts = {}) {
       firstHeading: extractFirstHeading(text),
       source: "text",
     });
-    cacheSet(cacheKey, result);
+    cacheSet(cacheKey, result, gen);
     return result;
   }
 
@@ -137,7 +145,7 @@ async function extractReadOnlySnippet(lib, f, opts = {}) {
     );
     if (!parsed || parsed.error || !Array.isArray(parsed.parts)) {
       const fallback = Object.freeze({ text: "", ocr: false, firstHeading: "", source: "empty" });
-      cacheSet(cacheKey, fallback);
+      cacheSet(cacheKey, fallback, gen);
       return fallback;
     }
     const ocr = parsed.parts.some((p) => p.source === "ocr" || p.sources?.includes("ocr"));
@@ -152,7 +160,7 @@ async function extractReadOnlySnippet(lib, f, opts = {}) {
       firstHeading: extractFirstHeading(joined),
       source: ocr ? "ocr" : "extract",
     });
-    cacheSet(cacheKey, result);
+    cacheSet(cacheKey, result, gen);
     return result;
   } catch {
     return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "timeout" });
@@ -420,8 +428,16 @@ function guardWindowsReserved(stem) {
   return stem;
 }
 
+const MIN_STEM_UTF8_BYTES = 12;
+
+function canFitStandardFileName(ext, maxBytes = MAX_FILENAME_UTF8_BYTES) {
+  const lockedExt = ext ? String(ext).toLowerCase() : "";
+  return maxBytes - Buffer.byteLength(lockedExt, "utf8") >= MIN_STEM_UTF8_BYTES;
+}
+
 /**
  * 构建单个规范文件名（严守扩展名锁定、safeName、NFC、<=180 UTF-8 字节）。
+ * 若锁定扩展名过长导致 180 字节内无法容纳有效核心名，返回空字符串由上层跳过改名并保留原文件名。
  */
 function buildStandardFileName({
   datePrefix,
@@ -433,6 +449,12 @@ function buildStandardFileName({
   maxBytes = MAX_FILENAME_UTF8_BYTES,
 }) {
   const lockedExt = ext ? ext.toLowerCase() : "";
+  const extBytes = Buffer.byteLength(lockedExt, "utf8");
+  const stemBudget = maxBytes - extBytes;
+  if (stemBudget < MIN_STEM_UTF8_BYTES) {
+    return "";
+  }
+
   const safeDate = sanitizeSegment(datePrefix) || extractDatePrefix([], Date.now());
   const safeCat = sanitizeSegment(categoryLabel);
   const safeVer = version ? sanitizeSegment(version) : "";
@@ -449,19 +471,36 @@ function buildStandardFileName({
 
   // 预留 prefix_ + core + tail + ext 的总字节上限 <= maxBytes
   const fixedBytes =
-    Buffer.byteLength((prefix ? prefix + "_" : "") + tail + lockedExt, "utf8");
-  const coreBudget = Math.max(12, maxBytes - fixedBytes);
-  core = truncateUtf8Safe(core, coreBudget) || "文档";
+    Buffer.byteLength((prefix ? prefix + "_" : "") + tail, "utf8") + extBytes;
+  const coreBudget = maxBytes - fixedBytes;
+  if (coreBudget >= 4) {
+    core = truncateUtf8Safe(core, coreBudget) || "文档";
+  } else {
+    core = truncateUtf8Safe(core, Math.max(4, stemBudget - Buffer.byteLength(tail, "utf8"))) || "文";
+  }
 
   let stem = (prefix ? prefix + "_" : "") + core + tail;
   stem = guardWindowsReserved(stem).normalize("NFC");
-  // 若前缀+尾部叠加仍逼近上限，再次对 stem 做安全字节收口
-  const stemBudget = Math.max(16, maxBytes - Buffer.byteLength(lockedExt, "utf8"));
-  stem = truncateUtf8Safe(stem, stemBudget).replace(/[. ]+$/g, "") || "文件";
+  // 严格遵守 stemBudget，绝不越过 maxBytes
+  if (Buffer.byteLength(stem, "utf8") > stemBudget) {
+    const tailBytes = Buffer.byteLength(tail, "utf8");
+    const headBudget = stemBudget - tailBytes;
+    if (headBudget >= 4) {
+      const head = truncateUtf8Safe((prefix ? prefix + "_" : "") + core, headBudget).replace(/[-.\s_]+$/g, "") || "文件";
+      stem = guardWindowsReserved(head + tail).normalize("NFC");
+    }
+    stem = truncateUtf8Safe(stem, stemBudget).replace(/[. ]+$/g, "") || "";
+  }
+  if (!stem) return "";
 
   const fullName = (stem + lockedExt).normalize("NFC");
+  if (Buffer.byteLength(fullName, "utf8") > maxBytes) return "";
   if (!safeName(fullName)) {
-    const safeFallback = (safeDate + "_文档" + tail + lockedExt).normalize("NFC");
+    const fallbackStem = truncateUtf8Safe(safeDate + "_文档" + tail, stemBudget).replace(/[. ]+$/g, "");
+    const safeFallback = (fallbackStem + lockedExt).normalize("NFC");
+    if (!fallbackStem || Buffer.byteLength(safeFallback, "utf8") > maxBytes || !safeName(safeFallback)) {
+      return "";
+    }
     return safeFallback;
   }
   return fullName;
@@ -763,7 +802,7 @@ function resolveBatchRenameConflicts(db, plans) {
       ) {
         seq++;
         const suffix = pad2(seq);
-        candidate = buildStandardFileName({
+        const nextCand = buildStandardFileName({
           datePrefix: fp.renameParts.datePrefix,
           categoryLabel: fp.renameParts.categoryLabel,
           coreName: fp.renameParts.coreName,
@@ -771,6 +810,14 @@ function resolveBatchRenameConflicts(db, plans) {
           ext,
           seqSuffix: fp.renameParts.baseSeq ? `${fp.renameParts.baseSeq}_${suffix}` : suffix,
         });
+        if (!nextCand) {
+          fp.willRename = false;
+          fp.blockedByLongExt = true;
+          fp.skipReason = "扩展名过长，已保留原文件名";
+          candidate = fp.beforeName;
+          break;
+        }
+        candidate = nextCand;
         if (seq > 999) break;
       }
       fp.afterName = candidate;
@@ -893,8 +940,8 @@ async function planOfflineOrganize(lib, options = {}) {
       itemVersion = derived.version;
 
       const blockedByPending = !!f.pending;
-      const willRename = renameFiles && !blockedByPending;
-      const proposedName = willRename
+      const canRenameBase = renameFiles && !blockedByPending;
+      const builtName = canRenameBase
         ? buildStandardFileName({
             datePrefix,
             categoryLabel,
@@ -902,7 +949,12 @@ async function planOfflineOrganize(lib, options = {}) {
             version: derived.version,
             ext,
           })
-        : f.name;
+        : "";
+      const blockedByLongExt =
+        canRenameBase &&
+        (!builtName || Buffer.byteLength(builtName, "utf8") > MAX_FILENAME_UTF8_BYTES);
+      const willRename = canRenameBase && !blockedByLongExt;
+      const proposedName = willRename ? builtName : f.name;
       filePlans.push({
         key: f.key,
         hash: f.hash,
@@ -912,7 +964,12 @@ async function planOfflineOrganize(lib, options = {}) {
         afterName: proposedName,
         willRename: willRename && proposedName !== f.name,
         blockedByPending,
-        skipReason: blockedByPending ? "原件待核对，保持原文件名" : "",
+        blockedByLongExt,
+        skipReason: blockedByPending
+          ? "原件待核对，保持原文件名"
+          : blockedByLongExt
+            ? "扩展名过长，已保留原文件名"
+            : "",
         wasMeaningless: derived.wasMeaningless,
         renameParts: {
           datePrefix,
@@ -956,8 +1013,8 @@ async function planOfflineOrganize(lib, options = {}) {
             : derived.coreName;
         const seqStr = pad2(idx + 1);
         const blockedByPending = !!f.pending;
-        const willRename = renameFiles && renameCompositeFiles && !blockedByPending;
-        const proposedName = willRename
+        const canRenameBase = renameFiles && renameCompositeFiles && !blockedByPending;
+        const builtName = canRenameBase
           ? buildStandardFileName({
               datePrefix,
               categoryLabel,
@@ -966,7 +1023,12 @@ async function planOfflineOrganize(lib, options = {}) {
               ext,
               seqSuffix: seqStr,
             })
-          : f.name;
+          : "";
+        const blockedByLongExt =
+          canRenameBase &&
+          (!builtName || Buffer.byteLength(builtName, "utf8") > MAX_FILENAME_UTF8_BYTES);
+        const willRename = canRenameBase && !blockedByLongExt;
+        const proposedName = willRename ? builtName : f.name;
         filePlans.push({
           key: f.key,
           hash: f.hash,
@@ -976,9 +1038,14 @@ async function planOfflineOrganize(lib, options = {}) {
           afterName: proposedName,
           willRename: willRename && proposedName !== f.name,
           blockedByPending,
+          blockedByLongExt,
           skipReason: blockedByPending
             ? "原件待核对，保持原文件名"
-            : (!renameCompositeFiles ? "组合资料已关闭子附件改名" : ""),
+            : !renameCompositeFiles
+              ? "组合资料已关闭子附件改名"
+              : blockedByLongExt
+                ? "扩展名过长，已保留原文件名"
+                : "",
           wasMeaningless: derived.wasMeaningless,
           renameParts: {
             datePrefix,
@@ -1077,6 +1144,7 @@ module.exports = Object.freeze({
   extractVersionAndClean,
   stripNoiseWords,
   isMeaninglessName,
+  canFitStandardFileName,
   buildStandardFileName,
   buildStandardTitle,
   deriveReadableCoreName,

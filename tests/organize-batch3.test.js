@@ -388,3 +388,119 @@ test("B3-3：入口按钮、持久化撤销条、脚本加载与双视口响应�
   assert.match(css, /\.dialog\.wide\.form-organize/);
   assert.match(css, /@media \(max-width: 740px\)/);
 });
+
+test("B3-4（P2-2）：超长扩展名（. + 180 个 a）保留原名时不误拦，手改 >180B 新名照常拦截", () => {
+  const longName = "doc." + "a".repeat(180);
+  const dbItems = [
+    { id: 1, p: 1, dir: 0, deleted: false, title: "长扩展文档", files: [{ key: "k1", name: longName }] },
+    { id: 2, p: 1, dir: 0, deleted: false, title: "普通文档", files: [{ key: "k2", name: "a.txt" }] },
+  ];
+
+  // 未改名（blockedByLongExt, willRename: false）必须安全通过 UI 校验
+  const kept = organizeUi.validateReviewPlan(
+    [
+      {
+        id: 1,
+        selected: true,
+        targetDir: 0,
+        targetSlotId: "tpl:0",
+        afterTitle: "20260415_立项商务_长扩展文档",
+        files: [
+          {
+            key: "k1",
+            beforeName: longName,
+            afterName: longName,
+            willRename: false,
+            blockedByLongExt: true,
+            skipReason: "扩展名过长，已保留原文件名",
+          },
+        ],
+      },
+    ],
+    dbItems,
+    1,
+  );
+  assert.equal(kept.valid, true, "未改名保留原超长扩展文件名时 UI 不得误拦");
+
+  // 若用户手工改名为 >180 字节的新名，则照常红字拦截
+  const editedTooLong = organizeUi.validateReviewPlan(
+    [
+      {
+        id: 2,
+        selected: true,
+        targetDir: 0,
+        targetSlotId: "tpl:0",
+        afterTitle: "普通文档",
+        files: [
+          {
+            key: "k2",
+            beforeName: "a.txt",
+            afterName: "字".repeat(65) + ".txt",
+            willRename: true,
+          },
+        ],
+      },
+    ],
+    dbItems,
+    1,
+  );
+  assert.equal(editedTooLong.valid, false);
+  assert.match(editedTooLong.rowErrors.get(2)[0], /超出 180 字节上限/);
+});
+
+test("B3-5（P2-3）：关闭旧向导并重开新向导后，旧向导迟到异步响应被彻底忽略不污染新状态", async () => {
+  let resolveFirstList;
+  let listCount = 0;
+  const { sandbox, dialogs } = loadBrowserWizard({
+    call: async (cmd) => {
+      if (cmd === "organizeTemplatesList") {
+        listCount++;
+        if (listCount === 1) {
+          return new Promise((resolve) => {
+            resolveFirstList = resolve;
+          });
+        }
+        return {
+          builtin: [
+            {
+              id: "fresh-tpl",
+              name: "新向导模板_FRESH",
+              description: "fresh",
+              folders: [{ name: "01_新目录", shortLabel: "新目录" }],
+            },
+          ],
+          custom: [],
+          warning: "",
+        };
+      }
+      return {};
+    },
+  });
+
+  // 1) 启动向导 #1（挂起在 organizeTemplatesList）
+  const p1 = sandbox.organizeAction("openAutoOrganize");
+  // 2) 关闭向导 #1 并立即重开向导 #2
+  sandbox.cleanupOrganizeWizard();
+  const p2 = sandbox.organizeAction("openAutoOrganize");
+  await p2;
+  const countAfterSecond = dialogs.length;
+  assert.match(dialogs.at(-1).html, /新向导模板_FRESH/);
+
+  // 3) 放行旧向导 #1 的迟到响应（带污染模板名），验证完全被丢弃且不重绘覆盖新向导
+  resolveFirstList({
+    builtin: [
+      {
+        id: "stale-tpl",
+        name: "旧向导迟到模板_STALE",
+        description: "stale",
+        folders: [{ name: "01_旧目录", shortLabel: "旧目录" }],
+      },
+    ],
+    custom: [],
+    warning: "",
+  });
+  await p1;
+  assert.equal(dialogs.length, countAfterSecond, "旧向导迟到响应绝不能触发重绘");
+  assert.doesNotMatch(dialogs.at(-1).html, /旧向导迟到模板_STALE/);
+  assert.match(dialogs.at(-1).html, /新向导模板_FRESH/);
+});

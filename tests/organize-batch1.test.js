@@ -1158,3 +1158,473 @@ test("B1-9：main.js 新增 6 个整理 IPC 路由 fail-closed（无会话/错�
     assert.ok(!transitionLine[1].includes(cmd), `${cmd} 绝不可进入免会话 transition 白名单`);
   }
 });
+
+// ============================================================
+// 10. 盲审 P2-1 / P2-2 / P2-3 与真实 protection.update() + O_NOFOLLOW 回归
+// ============================================================
+
+test("B1-10（P2-1）：设置页打开弹窗期间延后重排 1000ms，不丢弃轮询；关闭弹窗后立即收敛至已开启且 view.clear 零泄漏", async () => {
+  const rendererSrc = fssync.readFileSync(join(__dirname, "..", "renderer.js"), "utf8");
+  const startFn = rendererSrc.indexOf("function fmtCacheSize(");
+  const endFn = rendererSrc.indexOf("function settingsPage(");
+  const startBuild = rendererSrc.indexOf("function buildPrivacyState(");
+  const endClose = rendererSrc.indexOf("function options(");
+  assert.ok(startFn > 0 && endFn > startFn && startBuild > 0 && endClose > startBuild);
+
+  const timers = new Map();
+  let nextTimerId = 1;
+  const scheduledDelays = [];
+  const replies = [
+    { working: true, done: 1, total: 3, paused: false, failed: false, awaiting: false, errors: [], cache: "/c", size: 1024 },
+    { working: false, done: 3, total: 3, paused: false, failed: false, awaiting: false, errors: [], cache: "/c", size: 4096 },
+  ];
+  let callIdx = 0;
+
+  const nodes = {
+    privacyStatus: { isConnected: true, textContent: "", hasAttribute: () => false },
+    privacyBadge: { textContent: "", className: "" },
+    privacyActions: { innerHTML: "" },
+    privacyDetailsBody: { innerHTML: "" },
+    rollbackButton: { innerHTML: "", hidden: true, querySelector: () => null },
+    snapshotTime: { textContent: "", hidden: true },
+    overlay: { innerHTML: "", inert: false, querySelector: () => null },
+    guard: { innerHTML: "" },
+    body: { parentNode: { inert: false } },
+    toast: { inert: false },
+    side: { inert: false },
+    head: { inert: false },
+  };
+
+  const ctx = {
+    $: (id) => nodes[id] || { innerHTML: "", textContent: "", inert: false },
+    esc: (s) => String(s ?? ""),
+    ic: () => "",
+    btn: () => "",
+    settingsView: undefined,
+    accessToken: "s-p2-modal",
+    indexGeneration: 1,
+    settings: { id: "lib-p2-modal", rev: 1 },
+    device: { lib: { path: "/tmp/lib" } },
+    page: "settings",
+    switching: false,
+    modal: "",
+    picks: null,
+    working: 0,
+    draft: [],
+    perFile: [],
+    draftModel: null,
+    rec: null,
+    initialForm: "",
+    plan: [],
+    discarding: false,
+    purgeIds: null,
+    lookupTimer: null,
+    searchOpener: null,
+    rollbackSearch: null,
+    document: { activeElement: null },
+    checkingRollback: "核对中",
+    updatingIndex: () => false,
+    stoppingHere: new Map(),
+    retryingHere: new Map(),
+    validProgress: (r) => Number.isInteger(r?.done) && Number.isInteger(r?.total),
+    indexIssues: () => ({ summary: "" }),
+    bindRebuildControl: () => {},
+    settingsForeground: () => false,
+    focusSettingsStatus: () => {},
+    revealRebuild: () => {},
+    clearRebuildMessage: () => {},
+    clearNotice: () => {},
+    stopAnalysis: () => {},
+    stopProbe: () => {},
+    desktop: { dirty: () => {} },
+    URL: { revokeObjectURL: () => {} },
+    call: async (cmd) => {
+      if (cmd !== "indexStatus") return {};
+      const r = replies[Math.min(callIdx, replies.length - 1)];
+      callIdx++;
+      return r;
+    },
+    setTimeout: (fn, delay) => {
+      const id = nextTimerId++;
+      scheduledDelays.push(delay);
+      timers.set(id, { fn, delay });
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+    },
+  };
+
+  vm.runInNewContext(
+    rendererSrc.slice(startFn, endFn) +
+      "\n" +
+      rendererSrc.slice(startBuild, endClose) +
+      "\nthis.refreshSettingsStatus = refreshSettingsStatus;\nthis.closeDialog = closeDialog;",
+    ctx,
+  );
+
+  // 1) 首次返回 working=true，调度 500ms 轮询
+  await ctx.refreshSettingsStatus();
+  assert.equal(nodes.privacyBadge.textContent, "建立中");
+  assert.equal(timers.size, 1);
+  assert.equal(scheduledDelays[0], 500);
+
+  // 2) 打开模型配置弹窗（modal="models"），触发定时器：绝不能永久丢弃轮询，应以 1000ms 延后重排
+  ctx.modal = "models";
+  const firstTimer = [...timers.values()][0];
+  timers.clear();
+  await firstTimer.fn();
+  assert.equal(callIdx, 1, "弹窗开启期间不发额外 indexStatus 查询");
+  assert.equal(timers.size, 1, "弹窗开启期间必须保留 1000ms 延后轮询定时器");
+  assert.equal(scheduledDelays[1], 1000);
+
+  // 3) 路径 A：仅清空 modal（不经 closeDialog），触发延后定时器仍能自动收敛至「已开启」
+  ctx.modal = "";
+  const deferredTimer = [...timers.values()][0];
+  timers.clear();
+  await deferredTimer.fn();
+  assert.equal(callIdx, 2);
+  assert.equal(nodes.privacyBadge.textContent, "已开启");
+  assert.equal(timers.size, 0, "收敛后自动停止轮询");
+
+  // 4) 路径 B：验证 closeDialog() 关闭弹窗时立即触发静默查询并收敛，且 view.clear() 无残留定时器
+  callIdx = 0;
+  await ctx.refreshSettingsStatus();
+  assert.equal(nodes.privacyBadge.textContent, "建立中");
+  assert.equal(timers.size, 1);
+  ctx.modal = "models";
+  ctx.closeDialog();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(nodes.privacyBadge.textContent, "已开启");
+  assert.equal(timers.size, 0);
+
+  // view.clear() 在 working 状态下彻底清理定时器
+  callIdx = 0;
+  await ctx.refreshSettingsStatus();
+  assert.equal(timers.size, 1);
+  ctx.settingsView.clear();
+  assert.equal(timers.size, 0);
+});
+
+test("B1-11（P2-2）：超长扩展名（. + 180 个 a）自动跳过规范改名并保留原文件名，绝不生成 >180B 名称", async (t) => {
+  const longExt = "." + "a".repeat(180);
+  assert.equal(engine.canFitStandardFileName(longExt), false);
+  const built = engine.buildStandardFileName({
+    datePrefix: "20260415",
+    categoryLabel: "立项商务",
+    coreName: "测试合同",
+    version: "",
+    ext: longExt,
+  });
+  assert.equal(built, "", "超长扩展名无法在 180B 内生成规范名时应返回空串由上层跳过");
+
+  // 边界可容纳扩展名仍严格 <= 180 UTF-8 字节
+  const fitExt = "." + "a".repeat(160);
+  const fitName = engine.buildStandardFileName({
+    datePrefix: "20260415",
+    categoryLabel: "立项商务",
+    coreName: "非常长的中文核心名称测试截断效果",
+    version: "v2",
+    ext: fitExt,
+  });
+  assert.ok(fitName.endsWith(fitExt));
+  assert.ok(Buffer.byteLength(fitName, "utf8") <= engine.MAX_FILENAME_UTF8_BYTES);
+
+  // 在完整 planOfflineOrganize 中验证跳过改名并输出清晰中文依据
+  const root = await makeTempDir("org-longext-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const lib = await Library.create(join(root, "lib"), "sec-longext");
+  await lib.commit((db) => {
+    db.projects.push({ n: "超长扩展名项目", k: 0 });
+  });
+  const longName = "采购合同" + longExt;
+  await addFileItem(lib, root, {
+    name: longName,
+    content: "合同条款正文",
+    created: new Date(2026, 3, 15).getTime(),
+  });
+  const tpl = templates.BUILTIN_TEMPLATES.find((x) => x.id === "general-5");
+  const plan = await engine.planOfflineOrganize(lib, {
+    projectIndex: 0,
+    templateFolders: tpl.folders,
+    extractContent: false,
+    nowYear: 2026,
+  });
+  assert.equal(plan.items.length, 1);
+  const fp = plan.items[0].files[0];
+  assert.equal(fp.blockedByLongExt, true);
+  assert.equal(fp.willRename, false);
+  assert.equal(fp.afterName, longName);
+  assert.equal(fp.skipReason, "扩展名过长，已保留原文件名");
+});
+
+test("B1-12（P2-3）：异步摘录挂起期间调用 clearSessionCache() 后，迟到结果绝不回填缓存", async (t) => {
+  const root = await makeTempDir("org-cachegen-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const txtPath = join(root, "memo.txt");
+  await fs.writeFile(txtPath, "迟到异步摘录绝不能污染清空后的会话缓存", "utf8");
+
+  engine.clearSessionCache();
+  assert.equal(engine.getSessionCacheSize(), 0);
+
+  let releaseVerify;
+  const verifyGate = new Promise((resolve) => {
+    releaseVerify = resolve;
+  });
+  const fakeLib = {
+    verify: async () => {
+      await verifyGate;
+      return txtPath;
+    },
+  };
+  const fakeFile = {
+    key: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    hash: "b".repeat(64),
+    name: "memo.txt",
+    size: 128,
+  };
+
+  // 启动异步提取（挂起在 lib.verify）
+  const pending = engine.extractReadOnlySnippet(fakeLib, fakeFile);
+  // 提取未完成时切库/停建触发 clearSessionCache()
+  engine.clearSessionCache();
+  // 放行 verify
+  releaseVerify();
+  const res = await pending;
+  assert.equal(res.source, "stale");
+  assert.equal(engine.getSessionCacheSize(), 0, "迟到回执绝不可回填已清空的会话缓存");
+});
+
+test("B1-13：真实冻结件 protection.update() 集成测试（正常整理、冷启撤销、中途 EIO 回滚）及 O_NOFOLLOW 拒软链", async (t) => {
+  const root = await makeTempDir("org-prot-update-");
+  const profile = join(root, "profile");
+  await fs.mkdir(profile, { mode: 0o700 });
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  // 构造包装真实冻结件 protection.js 的本地守卫环境（复用原 protection.js 全量源码，不改动任何冻结件）
+  const { hash: chunkHash } = require("../chunks");
+  const protPath = require.resolve("../protection");
+  const load = require("node:module").createRequire(protPath);
+  const regFile = join(profile, "location-v2.json");
+  const readStamp = () => {
+    const s = fssync.lstatSync(regFile, { bigint: true, throwIfNoEntry: false });
+    if (!s) return null;
+    return [s.dev, s.ino, s.size, s.ctimeNs, s.mtimeNs].join(":");
+  };
+  let held = null;
+  let pending = false;
+  let currentStamp = null;
+  const mockGuard = {
+    bindingScope(p) {
+      assert.equal(p, regFile);
+      return { path: p };
+    },
+    requireOrder(p) {
+      assert.equal(p, profile);
+      assert.equal(pending, false);
+      assert.equal(currentStamp, readStamp());
+    },
+    bindingFailed() {},
+    async beforeBinding(p) {
+      assert.equal(p, regFile);
+      assert.equal(held, null);
+      return () => assert.equal(held, null);
+    },
+    publicationOrder(p) {
+      this.requireOrder(p);
+      assert.equal(held, null);
+      const leave = () => {
+        assert.equal(held, leave);
+        held = null;
+      };
+      return (held = leave);
+    },
+    registrationStamp(p) {
+      assert.equal(p, profile);
+      assert.ok(held);
+      return readStamp();
+    },
+    registration(p, owner) {
+      assert.equal(p, profile);
+      const raw = JSON.parse(fssync.readFileSync(regFile, "utf8"));
+      const row = raw.data.roots[owner.db.id];
+      return {
+        rev: row.rev,
+        digest: row.checksum,
+        stamp: readStamp(),
+        row: chunkHash([owner.db.id, row]),
+        root: row.root,
+        identity: row.identity,
+      };
+    },
+    local: {
+      history() {
+        throw Error("untracked-local-update");
+      },
+      untracked() {
+        return true;
+      },
+    },
+    registrationTransition(p, leave, before, record) {
+      this.requireOrder(p);
+      assert.equal(held, leave);
+      assert.equal(record.checksum, chunkHash(record.data));
+      const prev = currentStamp ? JSON.parse(fssync.readFileSync(regFile, "utf8")) : null;
+      assert.equal(before, prev && chunkHash(prev.data));
+      const digest = chunkHash(record);
+      pending = true;
+      return (next) => {
+        assert.equal(held, leave);
+        assert.equal(pending, true);
+        assert.equal(next, readStamp());
+        assert.equal(chunkHash(JSON.parse(fssync.readFileSync(regFile, "utf8"))), digest);
+        currentStamp = next;
+        pending = false;
+      };
+    },
+  };
+  const isolatedProt = { exports: {} };
+  vm.compileFunction(fssync.readFileSync(protPath, "utf8"), ["module", "require"], {
+    filename: protPath,
+  })(isolatedProt, (name) => (name === "./guard" ? mockGuard : load(name)));
+  const realProtection = isolatedProt.exports;
+
+  // 创建资料库并完成真实 protection.bind()
+  const lib = await Library.create(join(root, "lib"), "sec-prot-upd");
+  await realProtection.bind(profile, lib);
+
+  const makeIndexStub = (owner) => {
+    const sess = (x) => x === owner;
+    return {
+      profile,
+      lib: owner,
+      publicationSession: sess,
+      live: null,
+      stopState: () => null,
+      localScope: (x) => ({
+        profile,
+        root: x.root,
+        library: x.db.id,
+        digest: chunkHash(x.db),
+        session: sess,
+      }),
+    };
+  };
+
+  // 先用真实 protection.update() 提交新增项目与样本文件
+  const idx0 = makeIndexStub(lib);
+  let upd = realProtection.update(idx0, lib, () => true);
+  await lib.commit((db) => {
+    db.projects.push({ n: "真实登记测试项目", k: 0 });
+  });
+  await upd();
+
+  const r1 = await (async () => {
+    const u = realProtection.update(idx0, lib, () => true);
+    const rec = await addFileItem(lib, root, {
+      name: "采购合同最终版.txt",
+      content: "真实 protection.update 合同测试",
+      created: new Date(2026, 3, 15).getTime(),
+    });
+    await u();
+    return rec;
+  })();
+
+  // 1) 正常整理（CoW 新 UUID 磁盘改名 + 单次 protection.update() + 双次消费拒止）
+  const tpl = templates.BUILTIN_TEMPLATES.find((x) => x.id === "general-5");
+  const plan = await engine.planOfflineOrganize(lib, {
+    projectIndex: 0,
+    templateFolders: tpl.folders,
+    extractContent: false,
+    nowYear: 2026,
+  });
+  const updApply = realProtection.update(idx0, lib, () => true);
+  const applied = await lib.applyAutoOrganize({
+    projectIndex: 0,
+    templateId: tpl.id,
+    templateName: tpl.name,
+    foldersToCreate: plan.foldersToCreate,
+    items: plan.items.map((p) => ({
+      id: p.id,
+      moveRev: p.moveRev,
+      targetP: p.targetP,
+      targetDir: p.targetDir,
+      targetSlotId: p.targetSlotId,
+      afterTitle: p.afterTitle,
+      files: p.files.map((f) => ({ key: f.key, afterName: f.afterName })),
+    })),
+  });
+  assert.equal(lib.db.stage, undefined);
+  assert.equal(lib.db.garbage, undefined);
+  await updApply();
+  assert.throws(() => updApply(), /登记沿革已消费/);
+  assert.equal(mockGuard.registration(profile, lib).rev, lib.db.rev);
+  await realProtection.inspect(lib.root, "library.json");
+
+  // 2) 冷重启后执行 undoAutoOrganize + 真实 protection.update()
+  const reopened = await Library.open(lib.root);
+  reopened.secret = lib.secret;
+  const idxReopen = makeIndexStub(reopened);
+  const updUndo = realProtection.update(idxReopen, reopened, () => true);
+  const undone = await reopened.undoAutoOrganize(applied.batch);
+  assert.equal(undone.restoredCount, 1);
+  assert.equal(reopened.db.stage, undefined);
+  assert.equal(reopened.db.garbage, undefined);
+  await updUndo();
+  assert.equal(mockGuard.registration(profile, reopened).rev, reopened.db.rev);
+  await realProtection.inspect(reopened.root, "library.json");
+
+  // 3) 中途复制 EIO 失败 -> clearStage() 归零 stage/garbage + 真实 protection.update() 登记回补
+  const plan2 = await engine.planOfflineOrganize(reopened, {
+    projectIndex: 0,
+    templateFolders: tpl.folders,
+    extractContent: false,
+    nowYear: 2026,
+  });
+  const revBeforeEio = reopened.db.rev;
+  const updEio = realProtection.update(idxReopen, reopened, () => true);
+  await assert.rejects(
+    reopened.applyAutoOrganize(
+      {
+        projectIndex: 0,
+        templateId: tpl.id,
+        templateName: tpl.name,
+        foldersToCreate: plan2.foldersToCreate,
+        items: plan2.items.map((p) => ({
+          id: p.id,
+          moveRev: p.moveRev,
+          targetP: p.targetP,
+          targetDir: p.targetDir,
+          targetSlotId: p.targetSlotId,
+          afterTitle: p.afterTitle,
+          files: p.files.map((f) => ({ key: f.key, afterName: f.afterName })),
+        })),
+      },
+      {
+        copyFileFn: async () => {
+          throw Object.assign(Error("模拟磁盘 EIO"), { code: "EIO" });
+        },
+      },
+    ),
+    /模拟磁盘 EIO/,
+  );
+  assert.equal(reopened.db.stage, undefined, "EIO 回滚后 stage 必须归零");
+  assert.equal(reopened.db.garbage, undefined, "EIO 回滚后 garbage 必须归零");
+  assert.ok(reopened.db.rev > revBeforeEio);
+  await updEio();
+  assert.equal(mockGuard.registration(profile, reopened).rev, reopened.db.rev);
+  await realProtection.inspect(reopened.root, "library.json");
+
+  // 4) copyIndependent 显式 O_NOFOLLOW：拒绝符号链接源
+  const realSrc = join(root, "real-src.txt");
+  const symSrc = join(root, "sym-src.txt");
+  const destCopy = join(root, "dest-copy.txt");
+  await fs.writeFile(realSrc, "hello");
+  await fs.symlink(realSrc, symSrc);
+  await assert.rejects(
+    reopened.copyIndependent(symSrc, destCopy, "a".repeat(64)),
+    (err) => err && (err.code === "ELOOP" || /链接|符号/.test(err.message)),
+  );
+  assert.equal(fssync.existsSync(destCopy), false);
+});

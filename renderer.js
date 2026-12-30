@@ -2161,7 +2161,9 @@ function refreshSettingsStatus() {
   const view = {
     timer: null,
     pollCount: 0,
+    working: false,
     lastActionsHtml: null,
+    resumePoll: null,
     current: () =>
       !view.invalid &&
       generation === indexGeneration &&
@@ -2194,6 +2196,7 @@ function refreshSettingsStatus() {
       const follow = view.available && view.attached() && settingsForeground() &&
         document.activeElement === slot.querySelector('button[data-a="rollbackCopy"]');
       view.invalid = true;
+      view.working = false;
       view.available = false;
       view.lastActionsHtml = null;
       status.textContent = "";
@@ -2257,7 +2260,9 @@ function refreshSettingsStatus() {
       if (typeof clearTimeout === "function") clearTimeout(view.timer);
       view.timer = null;
     }
-    if (isWorking(r) && view.current() && typeof setTimeout === "function") {
+    const stillWorking = isWorking(r);
+    view.working = stillWorking;
+    if (stillWorking && view.current() && typeof setTimeout === "function") {
       view.pollCount++;
       const delay = view.pollCount > 10 ? 1000 : 500;
       view.timer = setTimeout(poll, delay);
@@ -2268,10 +2273,16 @@ function refreshSettingsStatus() {
     view.timer = null;
     if (
       !view.current() ||
-      modal ||
       stoppingHere.has(session) ||
       retryingHere.has(session)
     ) {
+      return;
+    }
+    if (modal) {
+      // 弹窗开启期间暂缓查询，改为 1000ms 温和延后重排，避免关闭弹窗后永久停更。
+      if (view.working && typeof setTimeout === "function") {
+        view.timer = setTimeout(poll, 1000);
+      }
       return;
     }
     try {
@@ -2289,6 +2300,7 @@ function refreshSettingsStatus() {
       if (r?.reason !== undefined) throw Error("状态不可用");
       applyStatus(r, true);
     } catch {
+      view.working = false;
       if (view.current()) {
         const fallback = buildPrivacyState(null, settings.migration);
         setBadge(fallback.badge, fallback.badgeClass);
@@ -2302,6 +2314,23 @@ function refreshSettingsStatus() {
         if (actionsChanged) bindRebuildControl("settingsRebuild");
       }
     }
+  };
+
+  view.resumePoll = () => {
+    if (
+      !view.current() ||
+      !view.working ||
+      modal ||
+      stoppingHere.has(session) ||
+      retryingHere.has(session)
+    ) {
+      return;
+    }
+    if (view.timer !== null) {
+      if (typeof clearTimeout === "function") clearTimeout(view.timer);
+      view.timer = null;
+    }
+    poll();
   };
 
   return call("indexStatus")
@@ -2423,6 +2452,7 @@ function closeDialog() {
   rec = null;
   initialForm = "";
   plan = [];
+  settingsView?.resumePoll?.();
 }
 function options(n, h = 0) {
   function option(p, d = 0) {

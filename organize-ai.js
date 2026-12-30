@@ -951,8 +951,8 @@ function mergeAiClassifyIntoPlan(
       itemVersion = derived.version;
 
       const blockedByPending = !!f.pending;
-      const willRename = renameFiles && !blockedByPending;
-      const proposedName = willRename
+      const canRenameBase = renameFiles && !blockedByPending;
+      const builtName = canRenameBase
         ? organizeEngine.buildStandardFileName({
             datePrefix,
             categoryLabel,
@@ -960,11 +960,22 @@ function mergeAiClassifyIntoPlan(
             version: derived.version,
             ext,
           })
-        : f.name;
+        : "";
+      const blockedByLongExt =
+        canRenameBase &&
+        (!builtName || Buffer.byteLength(builtName, "utf8") > organizeEngine.MAX_FILENAME_UTF8_BYTES);
+      const willRename = canRenameBase && !blockedByLongExt;
+      const proposedName = willRename ? builtName : f.name;
       fp.proposedName = proposedName;
       fp.afterName = proposedName;
       fp.willRename = willRename && proposedName !== f.name;
       fp.blockedByPending = blockedByPending;
+      fp.blockedByLongExt = blockedByLongExt;
+      fp.skipReason = blockedByPending
+        ? "原件待核对，保持原文件名"
+        : blockedByLongExt
+          ? "扩展名过长，已保留原文件名"
+          : "";
       fp.conflictAdjusted = false;
       fp.renameParts = {
         datePrefix,
@@ -1011,9 +1022,9 @@ function mergeAiClassifyIntoPlan(
           : derived.coreName || itemCoreName;
         const seqStr = pad2(idx + 1);
         const blockedByPending = !!f.pending;
-        const willRename =
+        const canRenameBase =
           renameFiles && renameCompositeFiles && !blockedByPending;
-        const proposedName = willRename
+        const builtName = canRenameBase
           ? organizeEngine.buildStandardFileName({
               datePrefix,
               categoryLabel,
@@ -1022,17 +1033,25 @@ function mergeAiClassifyIntoPlan(
               ext,
               seqSuffix: seqStr,
             })
-          : f.name;
+          : "";
+        const blockedByLongExt =
+          canRenameBase &&
+          (!builtName || Buffer.byteLength(builtName, "utf8") > organizeEngine.MAX_FILENAME_UTF8_BYTES);
+        const willRename = canRenameBase && !blockedByLongExt;
+        const proposedName = willRename ? builtName : f.name;
         fp.proposedName = proposedName;
         fp.afterName = proposedName;
         fp.willRename = willRename && proposedName !== f.name;
         fp.blockedByPending = blockedByPending;
+        fp.blockedByLongExt = blockedByLongExt;
         fp.conflictAdjusted = false;
         fp.skipReason = blockedByPending
           ? "原件待核对，保持原文件名"
           : !renameCompositeFiles
             ? "组合资料已关闭子附件改名"
-            : "";
+            : blockedByLongExt
+              ? "扩展名过长，已保留原文件名"
+              : "";
         fp.renameParts = {
           datePrefix,
           categoryLabel,
