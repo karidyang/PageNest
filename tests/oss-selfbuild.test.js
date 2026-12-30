@@ -56,7 +56,7 @@ test("unbuilt order-install.cjs fails closed without SELF_BUILD_MANIFEST", () =>
   );
 });
 
-test("build.js pins 43 originals, order-native.mm, relocated scripts, and removes legacy CLT 27.2 digests", () => {
+test("build.js pins 45 originals, order-native.mm, relocated scripts, and removes legacy CLT 27.2 digests", () => {
   const buildSrc = fs.readFileSync(path.join(root, "build.js"), "utf8");
   const nativeSrcHash = sha256(path.join(root, "order-native.mm"));
   assert.ok(buildSrc.includes(nativeSrcHash), "build.js must pin order-native.mm");
@@ -64,7 +64,7 @@ test("build.js pins 43 originals, order-native.mm, relocated scripts, and remove
   const originals = JSON.parse(
     buildSrc.split("const originals = new Map(Object.entries(")[1].split("));")[0],
   );
-  assert.equal(Object.keys(originals).length, 43);
+  assert.equal(Object.keys(originals).length, 45);
   for (const [rel, expected] of Object.entries(originals)) {
     assert.equal(sha256(path.join(root, rel)), expected, `originals pin mismatch: ${rel}`);
   }

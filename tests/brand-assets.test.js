@@ -52,7 +52,7 @@ test("build.js pins all runtime assets and macOS PageNest.icns", () => {
       .split("const originals = new Map(Object.entries(")[1]
       .split("));")[0],
   );
-  assert.equal(Object.keys(originals).length, 43);
+  assert.equal(Object.keys(originals).length, 45);
   for (const [rel, expected] of Object.entries(originals)) {
     assert.equal(sha256(rel), expected, `build.js pin mismatch: ${rel}`);
   }

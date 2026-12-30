@@ -1,0 +1,1160 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+const fssync = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const vm = require("node:vm");
+const { join } = path;
+
+const { Library, safeName, allFiles } = require("../library");
+const protection = require("../protection");
+const templates = require("../organize-templates");
+const engine = require("../organize-engine");
+
+async function makeTempDir(prefix = "org-b1-") {
+  const base = await fs.realpath(os.tmpdir());
+  const dir = await fs.mkdtemp(join(base, prefix));
+  await fs.chmod(dir, 0o700);
+  return dir;
+}
+
+async function addFileItem(lib, tmpDir, { name, content, p = 0, dir = 0, title = "", note = "", text = "", created }) {
+  const sub = join(tmpDir, "in-" + Math.random().toString(16).slice(2));
+  await fs.mkdir(sub, { mode: 0o700 });
+  const src = join(sub, name);
+  await fs.writeFile(src, content);
+  const desc = await lib.describe(src);
+  const saved = await lib.save({
+    transfer: "copy",
+    title: title || name,
+    text,
+    note,
+    src: "",
+    p,
+    dir,
+    kind: "文件",
+    files: [desc],
+  });
+  if (created) {
+    await lib.commit((db) => {
+      const r = db.items.find((x) => x.id === saved.id);
+      r.created = created;
+    });
+  }
+  return lib.db.items.find((x) => x.id === saved.id);
+}
+
+async function addCompositeItem(lib, tmpDir, { title, files, p = 0, dir = 0, note = "", text = "", created }) {
+  const descs = [];
+  for (const f of files) {
+    const sub = join(tmpDir, "cmp-" + Math.random().toString(16).slice(2));
+    await fs.mkdir(sub, { mode: 0o700 });
+    const src = join(sub, f.name);
+    await fs.writeFile(src, f.content);
+    descs.push(await lib.describe(src));
+  }
+  const saved = await lib.save({
+    transfer: "copy",
+    title,
+    text,
+    note,
+    src: "",
+    p,
+    dir,
+    kind: "组合资料",
+    files: descs,
+  });
+  if (created) {
+    await lib.commit((db) => {
+      const r = db.items.find((x) => x.id === saved.id);
+      r.created = created;
+    });
+  }
+  return lib.db.items.find((x) => x.id === saved.id);
+}
+
+// ============================================================
+// 1. APFS 大小写、Unicode NFC/NFD、同名冲突、A↔B 互换与三元轮换、扩展名锁定与字节截断
+// ============================================================
+
+test("B1-1：APFS 仅大小写改名、Unicode NFD→NFC 归一化、同名冲突递增、A↔B 互换与三元轮换", async (t) => {
+  const root = await makeTempDir("org-apfs-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  const lib = await Library.create(join(root, "lib"), "sec-1");
+  await lib.commit((db) => {
+    db.projects.push({ n: "测试项目", k: 0 });
+  });
+
+  // 1) 仅大小写变化：Report.PDF -> report.pdf
+  const rCase = await addFileItem(lib, root, { name: "Report.PDF", content: "case-body" });
+  const oldKeyCase = rCase.files[0].key;
+  const resCase = await lib.applyAutoOrganize({
+    projectIndex: 0,
+    items: [{
+      id: rCase.id,
+      moveRev: rCase.moveRev,
+      targetP: 0,
+      targetDir: 0,
+      afterTitle: "report",
+      files: [{ key: oldKeyCase, afterName: "report.pdf" }],
+    }],
+  });
+  assert.equal(resCase.renamedCount, 1);
+  const updatedCase = lib.db.items.find((x) => x.id === rCase.id);
+  assert.equal(updatedCase.files[0].name, "report.pdf");
+  assert.notEqual(updatedCase.files[0].key, oldKeyCase);
+  assert.equal(updatedCase.files[0].original, "Report.PDF");
+  // 验证 nlink === 1n 且旧目录已被清理
+  const diskPath = await lib.file(updatedCase.files[0]);
+  const st = await fs.lstat(diskPath, { bigint: true });
+  assert.equal(st.nlink, 1n);
+  assert.equal(fssync.existsSync(join(lib.root, "files", oldKeyCase)), false);
+  await protection.inspect(lib.root, "library.json");
+
+  // 2) Unicode NFD -> NFC 归一化与同目录判重
+  const nfdName = "Cafe\u0301.txt";
+  const nfcName = "Caf\u00e9.txt";
+  const rNfd = await addFileItem(lib, root, { name: nfdName, content: "coffee-1" });
+  await lib.applyAutoOrganize({
+    projectIndex: 0,
+    items: [{
+      id: rNfd.id,
+      moveRev: rNfd.moveRev,
+      targetP: 0,
+      targetDir: 0,
+      afterTitle: "Café",
+      files: [{ key: rNfd.files[0].key, afterName: nfcName }],
+    }],
+  });
+  const afterNfd = lib.db.items.find((x) => x.id === rNfd.id);
+  assert.equal(afterNfd.files[0].name, nfcName);
+  assert.equal(afterNfd.files[0].name.normalize("NFC"), afterNfd.files[0].name);
+  await protection.inspect(lib.root, "library.json");
+
+  // 3) 同批 A↔B 互换
+  const rA = await addFileItem(lib, root, { name: "alpha.txt", content: "body-A" });
+  const rB = await addFileItem(lib, root, { name: "beta.txt", content: "body-B" });
+  await lib.applyAutoOrganize({
+    projectIndex: 0,
+    items: [
+      {
+        id: rA.id,
+        moveRev: rA.moveRev,
+        targetP: 0,
+        targetDir: 0,
+        afterTitle: "beta",
+        files: [{ key: rA.files[0].key, afterName: "beta.txt" }],
+      },
+      {
+        id: rB.id,
+        moveRev: rB.moveRev,
+        targetP: 0,
+        targetDir: 0,
+        afterTitle: "alpha",
+        files: [{ key: rB.files[0].key, afterName: "alpha.txt" }],
+      },
+    ],
+  });
+  assert.equal(lib.db.items.find((x) => x.id === rA.id).files[0].name, "beta.txt");
+  assert.equal(lib.db.items.find((x) => x.id === rB.id).files[0].name, "alpha.txt");
+  // 验证 A↔B 互换一键撤销也能无冲突还原
+  const undoSwap = await lib.undoAutoOrganize();
+  assert.equal(undoSwap.restoredCount, 2);
+  assert.equal(undoSwap.skipped.length, 0);
+  assert.equal(lib.db.items.find((x) => x.id === rA.id).files[0].name, "alpha.txt");
+  assert.equal(lib.db.items.find((x) => x.id === rB.id).files[0].name, "beta.txt");
+
+  // 4) 三元循环轮换 A->B->C->A
+  const rC = await addFileItem(lib, root, { name: "gamma.txt", content: "body-C" });
+  const curA = lib.db.items.find((x) => x.id === rA.id);
+  const curB = lib.db.items.find((x) => x.id === rB.id);
+  await lib.applyAutoOrganize({
+    projectIndex: 0,
+    items: [
+      { id: curA.id, moveRev: curA.moveRev, targetP: 0, targetDir: 0, files: [{ key: curA.files[0].key, afterName: "beta.txt" }] },
+      { id: curB.id, moveRev: curB.moveRev, targetP: 0, targetDir: 0, files: [{ key: curB.files[0].key, afterName: "gamma.txt" }] },
+      { id: rC.id, moveRev: rC.moveRev, targetP: 0, targetDir: 0, files: [{ key: rC.files[0].key, afterName: "alpha.txt" }] },
+    ],
+  });
+  assert.equal(lib.db.items.find((x) => x.id === rA.id).files[0].name, "beta.txt");
+  assert.equal(lib.db.items.find((x) => x.id === rB.id).files[0].name, "gamma.txt");
+  assert.equal(lib.db.items.find((x) => x.id === rC.id).files[0].name, "alpha.txt");
+  await protection.inspect(lib.root, "library.json");
+
+  // 5) 禁止修改扩展名
+  const latestC = lib.db.items.find((x) => x.id === rC.id);
+  await assert.rejects(
+    lib.applyAutoOrganize({
+      projectIndex: 0,
+      items: [{
+        id: latestC.id,
+        moveRev: latestC.moveRev,
+        targetP: 0,
+        targetDir: 0,
+        files: [{ key: latestC.files[0].key, afterName: "alpha.pdf" }],
+      }],
+    }),
+    /禁止修改文件扩展名/,
+  );
+
+  // 6) Windows 保留名过滤 + UTF-8 <= 180 字节安全截断（不劈开汉字与 4 字节 emoji）
+  const winReserved = engine.buildStandardFileName({
+    datePrefix: "",
+    categoryLabel: "",
+    coreName: "CON",
+    version: "",
+    ext: ".txt",
+  });
+  assert.ok(safeName(winReserved));
+  assert.doesNotMatch(winReserved, /^con\./i);
+
+  const longEmojiCore = "项目需求说明书🚀".repeat(20);
+  const truncated = engine.buildStandardFileName({
+    datePrefix: "20261230",
+    categoryLabel: "需求原型",
+    coreName: longEmojiCore,
+    version: "v2",
+    ext: ".docx",
+  });
+  assert.ok(Buffer.byteLength(truncated, "utf8") <= 180);
+  assert.ok(safeName(truncated));
+  assert.ok(truncated.endsWith(".docx"));
+  assert.equal(truncated.includes("\uFFFD"), false);
+  // 校验不含孤立 UTF-16 代理半字符
+  assert.equal(/[\uD800-\uDFFF]/.test(truncated.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, "")), false);
+});
+
+// ============================================================
+// 2. 单附件、纯笔记、组合资料（Q1 renameCompositeFiles true/false）与 pending 避让
+// ============================================================
+
+test("B1-2：纯笔记、单附件、组合资料 renameCompositeFiles true/false 及 f.pending 避让", async (t) => {
+  const root = await makeTempDir("org-shapes-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  const lib = await Library.create(join(root, "lib"), "sec-shapes");
+  await lib.commit((db) => {
+    db.projects.push({ n: "客户项目", k: 1 });
+  });
+
+  // 1) 纯笔记条目
+  const noteSaved = await lib.save({
+    transfer: "copy",
+    title: "客户会议纪要最终版",
+    text: "本次会议纪要确认了上线排期与沟通反馈",
+    note: "",
+    src: "",
+    p: 0,
+    dir: 0,
+    kind: "笔记",
+    files: [],
+  });
+  const noteRow = lib.db.items.find((x) => x.id === noteSaved.id);
+
+  // 2) 多附件组合条目（含 1 个已移除附件 r.removed）
+  const compRow = await addCompositeItem(lib, root, {
+    title: "设备采购合同打包最终版",
+    files: [
+      { name: "WechatIMG001.jpg", content: "fake-jpg-1" },
+      { name: "采购合同主协议最终版.pdf", content: "fake-pdf-2" },
+      { name: "待移除附件.txt", content: "to-remove" },
+    ],
+    created: new Date(2026, 2, 10).getTime(),
+  });
+  // 将第 3 个附件移入 removed[]
+  const removedKey = compRow.files[2].key;
+  await lib.commit((db) => {
+    const r = db.items.find((x) => x.id === compRow.id);
+    const rem = r.files.pop();
+    r.removed.push(rem);
+  });
+
+  // 3) 带 f.pending 的条目（移动导入待核对原件）
+  const pendingRow = await addFileItem(lib, root, {
+    name: "采购合同待核对.pdf",
+    content: "pending-contract",
+  });
+  await lib.commit((db) => {
+    const r = db.items.find((x) => x.id === pendingRow.id);
+    const f = r.files[0];
+    f.pending = { source: join(root, "fake-src.pdf"), id: "1:2:3:4:5" };
+    f.signature = lib.sign(f);
+  });
+  const pendingSigBefore = lib.db.items.find((x) => x.id === pendingRow.id).files[0].signature;
+  const pendingKeyBefore = lib.db.items.find((x) => x.id === pendingRow.id).files[0].key;
+
+  const tpl = templates.BUILTIN_TEMPLATES.find((x) => x.id === "trade-ledger");
+
+  // 测试 renameCompositeFiles = false：组合资料仅改标题，不动子附件名
+  const previewFalse = await engine.planOfflineOrganize(lib, {
+    projectIndex: 0,
+    templateFolders: tpl.folders,
+    renameFiles: true,
+    renameCompositeFiles: false,
+    extractContent: false,
+    nowYear: 2026,
+  });
+  const compPlanFalse = previewFalse.items.find((x) => x.id === compRow.id);
+  assert.equal(compPlanFalse.selected, true);
+  assert.ok(compPlanFalse.files.every((f) => !f.willRename && f.afterName === f.beforeName));
+
+  // 测试 renameCompositeFiles = true（默认）：组合资料同步规范每个子附件名，pending 条目跳过磁盘改名
+  const previewTrue = await engine.planOfflineOrganize(lib, {
+    projectIndex: 0,
+    templateFolders: tpl.folders,
+    renameFiles: true,
+    renameCompositeFiles: true,
+    extractContent: false,
+    nowYear: 2026,
+  });
+  const compPlan = previewTrue.items.find((x) => x.id === compRow.id);
+  const notePlan = previewTrue.items.find((x) => x.id === noteRow.id);
+  const pendPlan = previewTrue.items.find((x) => x.id === pendingRow.id);
+
+  assert.equal(compPlan.selected, true);
+  assert.equal(compPlan.files.length, 2);
+  assert.ok(compPlan.files.every((f) => f.willRename));
+  assert.ok(compPlan.files[0].afterName.endsWith(".jpg"));
+  assert.ok(compPlan.files[1].afterName.endsWith(".pdf"));
+  assert.notEqual(
+    compPlan.files[0].afterName.normalize("NFC").toLowerCase(),
+    compPlan.files[1].afterName.normalize("NFC").toLowerCase(),
+  );
+
+  assert.equal(notePlan.selected, true);
+  assert.equal(notePlan.files.length, 0);
+
+  assert.equal(pendPlan.selected, true);
+  assert.equal(pendPlan.files[0].blockedByPending, true);
+  assert.equal(pendPlan.files[0].willRename, false);
+
+  // 执行整理提交
+  const selectedItems = previewTrue.items.filter((x) => x.selected);
+  const applied = await lib.applyAutoOrganize({
+    projectIndex: 0,
+    templateId: tpl.id,
+    templateName: tpl.name,
+    foldersToCreate: previewTrue.foldersToCreate,
+    items: selectedItems.map((p) => ({
+      id: p.id,
+      moveRev: p.moveRev,
+      targetP: p.targetP,
+      targetDir: p.targetDir,
+      targetSlotId: p.targetSlotId,
+      afterTitle: p.afterTitle,
+      files: p.files.map((f) => ({ key: f.key, afterName: f.afterName })),
+    })),
+  });
+  assert.equal(applied.count, 3);
+  // 校验 removed[] 原样保留
+  const afterComp = lib.db.items.find((x) => x.id === compRow.id);
+  assert.equal(afterComp.removed.length, 1);
+  assert.equal(afterComp.removed[0].key, removedKey);
+  // 校验 pending 条目目录已移动但 f.key 与 HMAC 签名完好不变
+  const afterPend = lib.db.items.find((x) => x.id === pendingRow.id);
+  assert.ok(afterPend.dir > 0);
+  assert.equal(afterPend.files[0].key, pendingKeyBefore);
+  assert.equal(afterPend.files[0].signature, pendingSigBefore);
+  assert.equal(lib.sign(afterPend.files[0]), pendingSigBefore);
+  // 显式尝试对带 pending 附件改名必须被拒绝
+  await assert.rejects(
+    lib.applyAutoOrganize({
+      projectIndex: 0,
+      items: [{
+        id: afterPend.id,
+        moveRev: afterPend.moveRev,
+        targetP: 0,
+        targetDir: afterPend.dir,
+        files: [{ key: pendingKeyBefore, afterName: "forced-rename.pdf" }],
+      }],
+    }),
+    /存在待核对原件/,
+  );
+});
+
+// ============================================================
+// 3. 崩溃恢复：阶段 2 EIO 崩溃 clearStage(true) 零残留；阶段 4 后 sweep 前崩溃恢复
+// ============================================================
+
+test("B1-3：阶段 2 复制 EIO 崩溃 clearStage(true) 零残留与阶段 4 后 sweep 前崩溃恢复", async (t) => {
+  const root = await makeTempDir("org-crash-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  const lib = await Library.create(join(root, "lib"), "sec-crash");
+  await lib.commit((db) => {
+    db.projects.push({ n: "崩溃演练", k: 2 });
+  });
+  const item = await addFileItem(lib, root, { name: "原始报价单.txt", content: "price=100" });
+  const origKey = item.files[0].key;
+
+  // 场景 A：模拟 stage 写盘并写入半成品文件后进程直接崩溃（未执行 clearStage）
+  const fakeStageKey = "11111111-1111-4111-8111-111111111111";
+  await lib.commit((db) => {
+    db.stage = [{
+      key: fakeStageKey,
+      name: "20261230_单据凭证_报价单.txt",
+      copyOf: origKey,
+      hash: item.files[0].hash,
+    }];
+  });
+  const stageDir = join(lib.root, "files", fakeStageKey);
+  await fs.mkdir(stageDir, { mode: 0o700 });
+  await fs.writeFile(join(stageDir, "20261230_单据凭证_报价单.txt"), "partial-bytes");
+
+  // 重新打开库 -> recover() -> clearStage(true) 应核实 origKey 完好并零残留删除暂存副本（不产生 待核对-）
+  const reopened1 = await Library.open(lib.root, "sec-crash");
+  assert.equal(reopened1.db.stage, undefined);
+  assert.equal(fssync.existsSync(stageDir), false);
+  const rootEntries = await fs.readdir(reopened1.root);
+  assert.ok(!rootEntries.some((n) => n.startsWith("待核对-")), "不应遗留 待核对- 目录");
+  assert.equal(reopened1.db.items.find((x) => x.id === item.id).files[0].name, "原始报价单.txt");
+  await protection.inspect(reopened1.root, "library.json");
+
+  // 场景 B：applyAutoOrganize 复制阶段注入 EIO 错误自动回滚 stage
+  await assert.rejects(
+    reopened1.applyAutoOrganize(
+      {
+        projectIndex: 0,
+        items: [{
+          id: item.id,
+          moveRev: reopened1.db.items.find((x) => x.id === item.id).moveRev,
+          targetP: 0,
+          targetDir: 0,
+          files: [{ key: origKey, afterName: "eio-target.txt" }],
+        }],
+      },
+      {
+        copyFileFn: async () => {
+          throw Object.assign(Error("disk EIO"), { code: "EIO" });
+        },
+      },
+    ),
+    /disk EIO/,
+  );
+  assert.equal(reopened1.db.stage, undefined);
+  await protection.inspect(reopened1.root, "library.json");
+
+  // 场景 C：阶段 4 主提交完成、sweep 执行前崩溃 -> 重开 recover() 自动清理 garbage
+  const curItem = reopened1.db.items.find((x) => x.id === item.id);
+  const savedSweep = reopened1.sweep.bind(reopened1);
+  reopened1.sweep = async () => {
+    throw Error("simulated-crash-before-sweep");
+  };
+  await assert.rejects(
+    reopened1.applyAutoOrganize({
+      projectIndex: 0,
+      items: [{
+        id: curItem.id,
+        moveRev: curItem.moveRev,
+        targetP: 0,
+        targetDir: 0,
+        afterTitle: "规范报价单",
+        files: [{ key: curItem.files[0].key, afterName: "规范报价单.txt" }],
+      }],
+    }),
+    /simulated-crash-before-sweep/,
+  );
+  reopened1.sweep = savedSweep;
+  assert.ok(Array.isArray(reopened1.db.garbage) && reopened1.db.garbage.length === 1);
+  assert.equal(fssync.existsSync(join(reopened1.root, "files", origKey)), true);
+
+  const reopened2 = await Library.open(reopened1.root, "sec-crash");
+  assert.equal(reopened2.db.garbage, undefined);
+  assert.equal(fssync.existsSync(join(reopened2.root, "files", origKey)), false);
+  assert.equal(reopened2.db.items.find((x) => x.id === item.id).files[0].name, "规范报价单.txt");
+  await protection.inspect(reopened2.root, "library.json");
+});
+
+// ============================================================
+// 4. 3 套内置模板、按需建目录、已有目录复用、自定义模板 CRUD 与损坏兜底
+// ============================================================
+
+test("B1-4：3 套内置模板分类、按需创建、已有目录复用及自定义模板 CRUD 与损坏兜底", async (t) => {
+  const root = await makeTempDir("org-tpl-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  const userData = join(root, "userData");
+  await fs.mkdir(userData, { mode: 0o700 });
+
+  // 1) 内置 3 套模板完整性
+  const listed0 = await templates.listTemplates(userData);
+  assert.equal(listed0.builtin.length, 3);
+  assert.deepEqual(
+    listed0.builtin.map((x) => x.id),
+    ["general-5", "software-lifecycle", "trade-ledger"],
+  );
+
+  // 2) 自定义模板 CRUD 与校验
+  const created = await templates.saveCustomTemplate(userData, {
+    name: "我的咨询模板",
+    description: "客户访谈与交付",
+    folders: [
+      { name: "01_客户访谈", shortLabel: "客户访谈", keywords: ["访谈", "调研"], exts: [".docx"] },
+      { name: "01_01_录音转写", shortLabel: "转写", parentIndex: 0, keywords: ["转写", "录音"], exts: [".txt"] },
+    ],
+  });
+  assert.equal(created.custom.length, 1);
+  assert.equal(created.template.folders[1].parentIndex, 0);
+  // 校验权限 0600
+  const tplStat = await fs.lstat(join(userData, "organize-templates.json"));
+  assert.equal(tplStat.mode & 0o777, 0o600);
+
+  // 更新自定义模板
+  const updated = await templates.saveCustomTemplate(userData, {
+    id: created.template.id,
+    name: "我的咨询模板V2",
+    folders: [{ name: "01_访谈纪要", keywords: ["访谈"] }],
+  });
+  assert.equal(updated.custom.length, 1);
+  assert.equal(updated.template.name, "我的咨询模板V2");
+
+  // 校验拒绝：与内置重名、超过 2 级、非法扩展名、删除内置模板
+  await assert.rejects(
+    templates.saveCustomTemplate(userData, {
+      name: "通用五段式编号模板",
+      folders: [{ name: "01_测试" }],
+    }),
+    /不能与内置模板重复/,
+  );
+  await assert.rejects(
+    templates.saveCustomTemplate(userData, {
+      name: "三级超限",
+      folders: [
+        { name: "A" },
+        { name: "B", parentIndex: 0 },
+        { name: "C", parentIndex: 1 },
+      ],
+    }),
+    /最多支持 2 级/,
+  );
+  await assert.rejects(
+    templates.saveCustomTemplate(userData, {
+      name: "非法扩展名",
+      folders: [{ name: "A", exts: ["pdf"] }],
+    }),
+    /扩展名格式无效/,
+  );
+  await assert.rejects(templates.deleteCustomTemplate(userData, "general-5"), /不可删除/);
+
+  // 删除自定义模板
+  const afterDel = await templates.deleteCustomTemplate(userData, created.template.id);
+  assert.equal(afterDel.custom.length, 0);
+
+  // 损坏文件兜底：只返回警告并回退内置，绝不覆盖用户损坏原文件
+  const corruptRaw = "{ broken json !!!";
+  await fs.writeFile(join(userData, "organize-templates.json"), corruptRaw, { mode: 0o600 });
+  const fallback = await templates.listTemplates(userData);
+  assert.equal(fallback.templates.length, 3);
+  assert.match(fallback.warning, /已损坏/);
+  assert.equal(await fs.readFile(join(userData, "organize-templates.json"), "utf8"), corruptRaw);
+
+  // 3) 按需建目录 + 已有目录复用（精确匹配 + 去编号同语义复用）
+  const lib = await Library.create(join(root, "lib"), "sec-tpl");
+  await lib.commit((db) => {
+    db.projects.push({ n: "研发项目", k: 2 });
+    db.folderSeq = 2;
+    // 已有无编号同语义目录 "需求与原型" 与精确同名目录 "04_测试与验收"
+    db.folders.push({ id: 1, n: "需求与原型", p: 0, parent: 0 });
+    db.folders.push({ id: 2, n: "04_测试与验收", p: 0, parent: 0 });
+  });
+  const rPrd = await addFileItem(lib, root, { name: "支付模块PRD需求文档.docx", content: "prd" });
+  const rBug = await addFileItem(lib, root, { name: "回归测试报告.xlsx", content: "test" });
+  const rArch = await addFileItem(lib, root, { name: "系统架构技术方案.md", content: "arch" });
+  const rLow = await addFileItem(lib, root, { name: "杂项记录.bin", content: "random" });
+
+  const swTpl = templates.BUILTIN_TEMPLATES.find((x) => x.id === "software-lifecycle");
+  const plan = await engine.planOfflineOrganize(lib, {
+    projectIndex: 0,
+    templateFolders: swTpl.folders,
+    extractContent: false,
+  });
+
+  const pPrd = plan.items.find((x) => x.id === rPrd.id);
+  const pBug = plan.items.find((x) => x.id === rBug.id);
+  const pArch = plan.items.find((x) => x.id === rArch.id);
+  const pLow = plan.items.find((x) => x.id === rLow.id);
+
+  // 复用了已有 id=1 "需求与原型" 与 id=2 "04_测试与验收"
+  assert.equal(pPrd.selected, true);
+  assert.equal(pPrd.targetDir, 1);
+  assert.equal(pPrd.targetSlotId, null);
+  assert.equal(pBug.selected, true);
+  assert.equal(pBug.targetDir, 2);
+  assert.equal(pBug.targetSlotId, null);
+  // 按需创建：仅 "03_设计与技术" 有新文件落入，其余未命中的目录不创建！
+  assert.equal(pArch.selected, true);
+  assert.equal(pArch.willCreateFolder, true);
+  assert.equal(plan.foldersToCreate.length, 1);
+  assert.equal(plan.foldersToCreate[0].name, "03_设计与技术");
+  // 低置信留原位标待确认
+  assert.equal(pLow.level, "none");
+  assert.equal(pLow.selected, false);
+  assert.match(pLow.why, /待确认/);
+});
+
+// ============================================================
+// 5. Q2 日期前缀、去噪词、版本归一化、乱码名提炼与会话缓存清理
+// ============================================================
+
+test("B1-5：Q2 日期前缀优先级（绝不抓正文日期）、去噪词/版本归一化、乱码提炼与会话缓存零落盘", async (t) => {
+  const root = await makeTempDir("org-rename-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  const fallbackCreated = new Date(2026, 5, 18).getTime(); // 20260618
+  // 原文件名合法日期优先
+  assert.equal(engine.extractDatePrefix(["2025-11-08_采购合同.pdf"], fallbackCreated, 2026), "20251108");
+  assert.equal(engine.extractDatePrefix(["报价单20250901.xlsx"], fallbackCreated, 2026), "20250901");
+  assert.equal(engine.extractDatePrefix(["2026年1月5日会议纪要.docx"], fallbackCreated, 2026), "20260105");
+  // 非法日期或越界年份回退 r.created
+  assert.equal(engine.extractDatePrefix(["2025-02-30_坏日期.pdf"], fallbackCreated, 2026), "20260618");
+  assert.equal(engine.extractDatePrefix(["1998-05-01_过早.pdf"], fallbackCreated, 2026), "20260618");
+  assert.equal(engine.extractDatePrefix(["2099-05-01_未来.pdf"], fallbackCreated, 2026), "20260618");
+
+  // 正文含 2021-01-01 但文件名无日期时，必须使用 r.created 20260618（Q2 硬约束）
+  const lib = await Library.create(join(root, "lib"), "sec-q2");
+  await lib.commit((db) => {
+    db.projects.push({ n: "合同库", k: 0 });
+  });
+  const rBodyDate = await addFileItem(lib, root, {
+    name: "WechatIMG402.txt",
+    content: "签署日期：2021-01-01\n设备采购框架合同正文条款",
+    created: fallbackCreated,
+  });
+  const rNoisy = await addFileItem(lib, root, {
+    name: "华东区销售台账_最终版_副本(2)_第3版.xlsx",
+    content: "sheet",
+    created: fallbackCreated,
+  });
+  const rHash = await addFileItem(lib, root, {
+    name: "a3f9c8d012e4b5678901abcd.txt",
+    content: "年度供应链质检报告\n详细检验数据",
+    created: fallbackCreated,
+  });
+  const rBlankImg = await addFileItem(lib, root, {
+    name: "mmexport1712345678901.png",
+    content: "not-real-png",
+    created: fallbackCreated,
+  });
+
+  const tpl = templates.BUILTIN_TEMPLATES.find((x) => x.id === "trade-ledger");
+  engine.clearSessionCache();
+  const plan = await engine.planOfflineOrganize(lib, {
+    projectIndex: 0,
+    templateFolders: tpl.folders,
+    extractContent: true,
+    nowYear: 2026,
+    readTextFn: async (f) => {
+      if (f.name.endsWith(".png")) return { parts: [] };
+      return { parts: [{ source: "text", text: "stub" }] };
+    },
+  });
+
+  // 验证会话内存缓存生效且清场生效
+  assert.ok(engine.getSessionCacheSize() >= 2);
+  engine.clearSessionCache();
+  assert.equal(engine.getSessionCacheSize(), 0);
+
+  // Q2：WechatIMG402.txt 正文有 2021-01-01，日期前缀仍须是 20260618（r.created），且乱码名已从正文提炼可读名
+  const pBodyDate = plan.items.find((x) => x.id === rBodyDate.id);
+  assert.ok(pBodyDate.files[0].afterName.startsWith("20260618_"));
+  assert.doesNotMatch(pBodyDate.files[0].afterName, /WechatIMG|20210101/);
+
+  // 去噪词清洗 + 版本号归一化（第3版 -> _v3）
+  const pNoisy = plan.items.find((x) => x.id === rNoisy.id);
+  assert.equal(pNoisy.selected, true);
+  assert.match(pNoisy.files[0].afterName, /^20260618_汇总报表_华东区销售台账_v3\.xlsx$/);
+
+  // 哈希乱码名从正文提取「年度供应链质检报告」并命中「02_业务单据与凭证」
+  const pHash = plan.items.find((x) => x.id === rHash.id);
+  assert.equal(pHash.selected, true);
+  assert.equal(pHash.targetFolderName, "02_业务单据与凭证");
+  assert.match(pHash.files[0].afterName, /^20260618_单据凭证_年度供应链质检报告\.txt$/);
+
+  // 无文字截图安全兜底为「图片」
+  assert.equal(engine.isMeaninglessName("mmexport1712345678901"), true);
+  const derivedBlank = engine.deriveReadableCoreName({
+    origName: rBlankImg.files[0].name,
+    title: rBlankImg.title,
+    note: "",
+    text: "",
+    excerpt: { text: "", firstHeading: "" },
+    ext: ".png",
+    kind: "图片",
+  });
+  assert.equal(derivedBlank.coreName, "图片");
+});
+
+// ============================================================
+// 6. 整批撤销：7 类二次修改冲突跳过 + 5 类隐式引用保护空目录回收 + folderSeq 不回退
+// ============================================================
+
+test("B1-6：撤销全链路（7 类冲突单条跳过、5 类引用保护目录回收、folderSeq 绝不回退）", async (t) => {
+  const root = await makeTempDir("org-undo-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  const lib = await Library.create(join(root, "lib"), "sec-undo");
+  await lib.commit((db) => {
+    db.projects.push({ n: "撤销测试项目", k: 3 });
+  });
+
+  // 创建 9 条散放资料覆盖 1 条干净回退 + 7 类冲突 + 1 条用于合并/拆分快照引用目录
+  const items = [];
+  for (let i = 1; i <= 9; i++) {
+    items.push(
+      await addFileItem(lib, root, {
+        name: `采购合同_${i}.txt`,
+        content: `contract-body-${i}`,
+      }),
+    );
+  }
+
+  // 构造 2 个新建子目录（含 1 个父子两级目录测试叶先父后回收）
+  const applyRes = await lib.applyAutoOrganize({
+    projectIndex: 0,
+    templateId: "trade-ledger",
+    templateName: "贸易台账",
+    foldersToCreate: [
+      { slotId: "tpl:0", name: "01_合同与协议", parentSlotId: null, parentExistingFolderId: 0 },
+      { slotId: "tpl:1", name: "01_01_子合同", parentSlotId: "tpl:0", parentExistingFolderId: null },
+      { slotId: "tpl:2", name: "02_空回收测试", parentSlotId: null, parentExistingFolderId: 0 },
+    ],
+    items: [
+      // item[0]: 干净回退（落入 tpl:2，撤销后 tpl:2 应被安全回收）
+      {
+        id: items[0].id,
+        moveRev: items[0].moveRev,
+        targetP: 0,
+        targetSlotId: "tpl:2",
+        afterTitle: "规范合同0",
+        files: [{ key: items[0].files[0].key, afterName: "20261230_合同_0.txt" }],
+      },
+      // item[1]..[8] 落入 tpl:1（子目录），构造全部 7 类冲突
+      ...items.slice(1).map((r, idx) => ({
+        id: r.id,
+        moveRev: r.moveRev,
+        targetP: 0,
+        targetSlotId: "tpl:1",
+        afterTitle: `规范合同${idx + 1}`,
+        files: [{ key: r.files[0].key, afterName: `20261230_合同_${idx + 1}.txt` }],
+      })),
+    ],
+  });
+  assert.equal(applyRes.createdFolders.length, 3);
+  const folderSeqAfterApply = lib.db.folderSeq;
+  const fParentId = applyRes.createdFolders[0].id;
+  const fChildId = applyRes.createdFolders[1].id;
+  const fCleanId = applyRes.createdFolders[2].id;
+
+  // 制造 7 类二次修改冲突：
+  // 冲突 1a: items[1] 移入回收站
+  await lib.commit((db) => {
+    const r = db.items.find((x) => x.id === items[1].id);
+    r.deleted = Date.now();
+    r.moveRev++;
+  });
+  // 冲突 2: items[2] 整理后移动位置
+  await lib.commit((db) => {
+    const r = db.items.find((x) => x.id === items[2].id);
+    r.dir = fParentId;
+    r.moveRev++;
+  });
+  // 冲突 3: items[3] 整理后编辑标题
+  await lib.commit((db) => {
+    const r = db.items.find((x) => x.id === items[3].id);
+    r.title = "人工已修改标题";
+    r.updated = Date.now() + 1000;
+  });
+  // 冲突 4: items[4] 与 items[5] 被合并（导致原条目消失/附件合并）
+  await lib.merge({
+    ids: [items[4].id, items[5].id],
+    title: "合并后组合",
+    p: 0,
+    dir: fChildId,
+    rev: lib.db.rev,
+  });
+  // 冲突 5: items[6] 新增 f.pending
+  await lib.commit((db) => {
+    const r = db.items.find((x) => x.id === items[6].id);
+    r.files[0].pending = { source: join(root, "p.txt"), id: "1:2:3:4:5" };
+    r.files[0].signature = lib.sign(r.files[0]);
+  });
+  // 冲突 6: items[7] 的原目录设为无效（将 log.beforeDir 指向已不存在目录模拟原目录失效）
+  await lib.commit((db) => {
+    const log7 = db.undo.organize.items.find((x) => x.id === items[7].id);
+    log7.beforeDir = 99999;
+  });
+  // 冲突 7: 在项目根目录放入与 items[8] 原名同名的全新文件（采购合同_9.txt）
+  await addFileItem(lib, root, { name: "采购合同_9.txt", content: "new-blocker" });
+
+  // 执行整批撤销
+  const undoRes = await lib.undoAutoOrganize(applyRes.batch);
+  // 只有 items[0] 无冲突成功恢复；其余 8 条全部按精确原因跳过
+  assert.equal(undoRes.restoredCount, 1);
+  const restored0 = lib.db.items.find((x) => x.id === items[0].id);
+  assert.equal(restored0.dir, 0);
+  assert.equal(restored0.title, "采购合同_1.txt");
+  assert.equal(restored0.files[0].name, "采购合同_1.txt");
+
+  const reasonById = new Map(undoRes.skipped.map((s) => [s.id, s.reason]));
+  assert.equal(reasonById.get(items[1].id), "资料已移入回收站");
+  assert.equal(reasonById.get(items[2].id), "整理后已移动位置");
+  assert.equal(reasonById.get(items[3].id), "整理后已被编辑");
+  assert.equal(reasonById.get(items[4].id), "资料已永久删除");
+  assert.equal(reasonById.get(items[6].id), "存在待核对原件");
+  assert.equal(reasonById.get(items[7].id), "原目录已不可用");
+  assert.equal(reasonById.get(items[8].id), "原目录已存在同名新文件");
+
+  // 目录回收验证：fCleanId（tpl:2）已空并被安全回收；fChildId 与 fParentId 仍有条目/子目录/mergeHistory 引用被保留
+  assert.ok(undoRes.removedFolders.some((f) => f.id === fCleanId));
+  assert.ok(!lib.db.folders.some((f) => f.id === fCleanId));
+  assert.ok(undoRes.keptFolders.some((f) => f.id === fChildId));
+  assert.ok(undoRes.keptFolders.some((f) => f.id === fParentId));
+  // folderSeq 绝不回退！
+  assert.equal(lib.db.folderSeq, folderSeqAfterApply);
+
+  // 再验证 mergeHistory/splitHistory 单独引用空目录时也绝不误删该目录
+  const rSolo = await addFileItem(lib, root, { name: "协议测试.txt", content: "solo" });
+  const rSolo2 = await addFileItem(lib, root, { name: "协议测试2.txt", content: "solo2" });
+  const batch2 = await lib.applyAutoOrganize({
+    projectIndex: 0,
+    foldersToCreate: [{ slotId: "tpl:m", name: "90_快照保护", parentSlotId: null, parentExistingFolderId: 0 }],
+    items: [
+      { id: rSolo.id, moveRev: rSolo.moveRev, targetP: 0, targetSlotId: "tpl:m" },
+      { id: rSolo2.id, moveRev: rSolo2.moveRev, targetP: 0, targetSlotId: "tpl:m" },
+    ],
+  });
+  const snapFolderId = batch2.createdFolders[0].id;
+  // 注入一条仅存在于 splitHistory.original.dir 的引用，同时将两条资料正常撤销离位
+  await lib.commit((db) => {
+    db.splitHistory ??= [];
+    db.splitHistory.push({
+      token: "22222222-2222-4222-8222-222222222222",
+      ids: [9001, 9002],
+      original: {
+        id: 9001,
+        p: 0,
+        dir: snapFolderId,
+        files: [
+          { key: "33333333-3333-4333-8333-333333333333", name: "a.txt", original: "a.txt", hash: "a".repeat(64), size: 1 },
+          { key: "44444444-4444-4444-8444-444444444444", name: "b.txt", original: "b.txt", hash: "b".repeat(64), size: 1 },
+        ],
+        removed: [],
+      },
+      digests: ["c".repeat(64), "d".repeat(64)],
+    });
+  });
+  const undo2 = await lib.undoAutoOrganize(batch2.batch);
+  assert.equal(undo2.restoredCount, 2);
+  const keptSnap = undo2.keptFolders.find((f) => f.id === snapFolderId);
+  assert.ok(keptSnap, "splitHistory 引用的目录必须被保留");
+  assert.match(keptSnap.reason, /拆分撤销快照/);
+});
+
+// ============================================================
+// 7. 既有 P2 修复：设置页 refreshSettingsStatus 自动轮询收敛、退避与定时器清理
+// ============================================================
+
+test("B1-7：设置页 P2 修复——working=true 自动 500ms 轮询收敛至已开启、10 次后退避 1000ms、view.clear 清理定时器", async () => {
+  const rendererSrc = fssync.readFileSync(join(__dirname, "..", "renderer.js"), "utf8");
+  const sliceBetween = (src, a, b) => {
+    const s = src.indexOf(a);
+    const e = src.indexOf(b, s);
+    assert(s >= 0 && e > s, `slice failed: ${a} .. ${b}`);
+    return src.slice(s, e);
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const scheduledDelays = [];
+  const clearedIds = [];
+  let bindRebuildCount = 0;
+  let statusCalls = 0;
+  const responses = [
+    { paused: false, failed: false, working: true, done: 0, total: 3, errors: [], cache: "/tmp/c.sqlite", size: 1024 },
+    { paused: false, failed: false, working: true, done: 2, total: 3, errors: [], cache: "/tmp/c.sqlite", size: 2048 },
+    { paused: false, failed: false, working: false, done: 3, total: 3, errors: [], cache: "/tmp/c.sqlite", size: 4096 },
+  ];
+
+  let actionsWrites = 0;
+  let actionsHtmlVal = "";
+  const badgeEl = { textContent: "", className: "" };
+  const statusEl = {
+    textContent: "",
+    isConnected: true,
+    hasAttribute: () => false,
+  };
+  const actionsEl = {
+    get innerHTML() { return actionsHtmlVal; },
+    set innerHTML(v) { actionsWrites++; actionsHtmlVal = v; },
+  };
+  const detailsBody = { innerHTML: "" };
+  const rollbackSlot = { innerHTML: "", hidden: true, querySelector: () => null };
+  const snapshotNote = { textContent: "", hidden: true };
+
+  const ctx = {
+    $: (id) => ({
+      privacyStatus: statusEl,
+      privacyBadge: badgeEl,
+      privacyActions: actionsEl,
+      privacyDetailsBody: detailsBody,
+      rollbackButton: rollbackSlot,
+      snapshotTime: snapshotNote,
+    })[id],
+    esc: (s) => String(s ?? ""),
+    btn: (cmd, label) => `<button data-a="${cmd}">${label}</button>`,
+    validProgress: (r) => Number.isSafeInteger(r?.done) && Number.isSafeInteger(r?.total) && Array.isArray(r?.errors),
+    indexIssues: () => ({ summary: "" }),
+    updatingIndex: () => false,
+    queryWorking: (r) => !!(r && r.reason === undefined && !r.failed && !r.paused && !r.awaiting && !r.residual && r.working === true),
+    bindRebuildControl: () => { bindRebuildCount++; },
+    settingsForeground: () => true,
+    focusSettingsStatus: () => {},
+    revealRebuild: () => {},
+    document: { activeElement: null },
+    stoppingHere: new Map(),
+    retryingHere: new Map(),
+    settingsView: undefined,
+    page: "settings",
+    modal: "",
+    switching: false,
+    accessToken: "tok-p2",
+    indexGeneration: 1,
+    settings: { id: "lib-1", rev: 5, migration: null },
+    device: { lib: { path: "/tmp/lib-1" } },
+    checkingRollback: "核对中…",
+    pendingLibErrorScroll: false,
+    call: async (cmd) => {
+      assert.equal(cmd, "indexStatus");
+      const r = responses[Math.min(statusCalls, responses.length - 1)];
+      statusCalls++;
+      return r;
+    },
+    setTimeout: (fn, ms) => {
+      const id = nextTimerId++;
+      scheduledDelays.push(ms);
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimeout: (id) => {
+      clearedIds.push(id);
+      timers.delete(id);
+    },
+  };
+
+  vm.runInNewContext(
+    sliceBetween(rendererSrc, "function fmtCacheSize(", "function settingsPage(") +
+      "\n" +
+      sliceBetween(rendererSrc, "function buildPrivacyState(", "function go(") +
+      "\nthis.refreshSettingsStatus = refreshSettingsStatus;",
+    ctx,
+  );
+
+  const runNextTimer = async () => {
+    const entry = timers.entries().next().value;
+    assert.ok(entry, "应存在待执行的轮询定时器");
+    const [id, fn] = entry;
+    timers.delete(id);
+    await fn();
+  };
+
+  // 初始调用 -> 0/3 建立中，调度 500ms 轮询
+  await ctx.refreshSettingsStatus();
+  assert.equal(badgeEl.textContent, "建立中");
+  assert.match(statusEl.textContent, /0\/3/);
+  assert.equal(scheduledDelays[0], 500);
+  const actionsWritesAfterFirst = actionsWrites;
+  const bindCountAfterFirst = bindRebuildCount;
+
+  // 触发第 1 次轮询 -> 2/3 建立中（静默原地更新，不闪回核对中，不重绘未变化的按钮区）
+  await runNextTimer();
+  assert.equal(badgeEl.textContent, "建立中");
+  assert.match(statusEl.textContent, /2\/3/);
+  assert.equal(actionsWrites, actionsWritesAfterFirst, "按钮 HTML 未变化时不得重绘 #privacyActions");
+  assert.equal(bindRebuildCount, bindCountAfterFirst, "按钮未变化时不得重复 bindRebuildControl");
+  assert.equal(scheduledDelays[1], 500);
+
+  // 触发第 2 次轮询 -> 3/3 已开启，重绘按钮区并重绑，停止轮询
+  await runNextTimer();
+  assert.equal(badgeEl.textContent, "已开启");
+  assert.match(statusEl.textContent, /3\/3/);
+  assert.ok(actionsWrites > actionsWritesAfterFirst);
+  assert.ok(bindRebuildCount > bindCountAfterFirst);
+  assert.equal(timers.size, 0, "完成后必须停止轮询");
+
+  // 验证连续 10 次 working 后退避到 1000ms，且 view.clear() 立即清理定时器
+  statusCalls = 0;
+  responses.length = 0;
+  responses.push({ paused: false, failed: false, working: true, done: 1, total: 10, errors: [], cache: "/tmp/c.sqlite", size: 512 });
+  scheduledDelays.length = 0;
+  await ctx.refreshSettingsStatus();
+  for (let i = 0; i < 11; i++) {
+    await runNextTimer();
+  }
+  assert.equal(scheduledDelays[0], 500);
+  assert.equal(scheduledDelays[9], 500);
+  assert.equal(scheduledDelays[10], 1000, "连续 10 次后应退避至 1000ms");
+
+  const activeTimerCountBeforeClear = timers.size;
+  assert.equal(activeTimerCountBeforeClear, 1);
+  ctx.settingsView.clear();
+  assert.equal(timers.size, 0, "view.clear() 必须彻底 clearTimeout");
+});
+
+// ============================================================
+// 8. 真实 managed 模式下磁盘改名与撤销后的 index-worker 全闭环集成回归
+// ============================================================
+
+test("B1-8：真实 managed 模式下 applyAutoOrganize 磁盘改名与撤销零「索引待核对 / 附件已变化」误报", async (t) => {
+  const root = await makeTempDir("org-managed-");
+  let index;
+  t.after(async () => {
+    await index?.close();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  const lib = await Library.create(join(root, "lib"), "sec-managed");
+  await lib.commit((db) => {
+    db.projects.push({ n: "真实索引项目", k: 0 });
+  });
+
+  const r1 = await addFileItem(lib, root, {
+    name: "采购合同最终版.txt",
+    content: "蓝鲸工业设备采购框架合同条款 Alpha991",
+    created: new Date(2026, 3, 15).getTime(),
+  });
+  const r2 = await addFileItem(lib, root, {
+    name: "季度财务汇总台账_v1.md",
+    content: "星海季度利润汇总报表 Beta882",
+    created: new Date(2026, 3, 16).getTime(),
+  });
+
+  const phase2 = require("./phase2.cjs");
+  let host = phase2.sessionIndex(root, lib);
+  index = host.index;
+  await host.clear();
+  host.approve();
+  assert.equal(await index.sync(lib), true);
+
+  async function waitIndexConverged(queryWord) {
+    for (let i = 0; i < 200; i++) {
+      const res = await index.query(queryWord);
+      if (!res.failed && res.working === false) return res;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    assert.fail("等待 managed 索引收敛超时");
+  }
+
+  // 整理前全文检索正常
+  const beforeHit = await waitIndexConverged("Alpha991");
+  assert.equal(beforeHit.errors.length, 0);
+  assert.equal(beforeHit.done, 2);
+  assert.equal(beforeHit.total, 2);
+  assert.equal(beforeHit.hits.length, 1);
+  assert.equal(beforeHit.hits[0].key, r1.files[0].key);
+
+  // 执行离线规划 + CoW 新 UUID 磁盘改名提交
+  const tpl = templates.BUILTIN_TEMPLATES.find((x) => x.id === "trade-ledger");
+  const plan = await engine.planOfflineOrganize(lib, {
+    projectIndex: 0,
+    templateFolders: tpl.folders,
+    extractContent: true,
+    nowYear: 2026,
+  });
+  assert.equal(plan.summary.selected, 2);
+
+  await index.close();
+  const applied = await lib.applyAutoOrganize({
+    projectIndex: 0,
+    templateId: tpl.id,
+    templateName: tpl.name,
+    foldersToCreate: plan.foldersToCreate,
+    items: plan.items.map((p) => ({
+      id: p.id,
+      moveRev: p.moveRev,
+      targetP: p.targetP,
+      targetDir: p.targetDir,
+      targetSlotId: p.targetSlotId,
+      afterTitle: p.afterTitle,
+      files: p.files.map((f) => ({ key: f.key, afterName: f.afterName })),
+    })),
+  });
+  assert.equal(applied.renamedCount, 2);
+  assert.equal(applied.createdFolders.length, 2);
+
+  // 以新 rev 重新挂载 managed 会话并同步索引（模拟 main.js update() + content.sync()）
+  host = phase2.sessionIndex(root, lib);
+  index = host.index;
+  assert.equal(await index.sync(lib), true);
+
+  const afterHit1 = await waitIndexConverged("Alpha991");
+  assert.equal(afterHit1.errors.length, 0, "整理后绝不可出现索引待核对或附件已变化误报");
+  assert.equal(afterHit1.done, 2);
+  assert.equal(afterHit1.total, 2);
+  assert.equal(afterHit1.hits.length, 1);
+  const newKey1 = lib.db.items.find((x) => x.id === r1.id).files[0].key;
+  assert.notEqual(newKey1, r1.files[0].key);
+  assert.equal(afterHit1.hits[0].key, newKey1);
+
+  const afterHit2 = await waitIndexConverged("Beta882");
+  assert.equal(afterHit2.errors.length, 0);
+  assert.equal(afterHit2.hits.length, 1);
+  await protection.inspect(lib.root, "library.json");
+
+  // 整批撤销后再次在 managed 模式下验证索引零误报与空目录回收
+  await index.close();
+  const undone = await lib.undoAutoOrganize(applied.batch);
+  assert.equal(undone.restoredCount, 2);
+  assert.equal(undone.removedFolders.length, 2);
+  assert.equal(lib.db.folders.length, 0);
+
+  host = phase2.sessionIndex(root, lib);
+  index = host.index;
+  assert.equal(await index.sync(lib), true);
+  const undoHit = await waitIndexConverged("Alpha991");
+  assert.equal(undoHit.errors.length, 0);
+  assert.equal(undoHit.done, 2);
+  assert.equal(undoHit.total, 2);
+  assert.equal(undoHit.hits.length, 1);
+  assert.equal(lib.db.items.find((x) => x.id === r1.id).files[0].name, "采购合同最终版.txt");
+  await protection.inspect(lib.root, "library.json");
+});
+
+// ============================================================
+// 9. main.js 6 个新增 IPC 路由的 fail-closed 会话保护与缓存清理校验
+// ============================================================
+
+test("B1-9：main.js 新增 6 个整理 IPC 路由 fail-closed（无会话/错会话/切库中均拒绝）", async () => {
+  const mainSrc = fssync.readFileSync(join(__dirname, "..", "main.js"), "utf8");
+  for (const cmd of [
+    "organizeTemplatesList",
+    "organizeTemplatesSave",
+    "organizeTemplatesDelete",
+    "organizePreviewOffline",
+    "autoOrganizeApply",
+    "autoOrganizeUndo",
+  ]) {
+    assert.ok(mainSrc.includes(`case "${cmd}"`), `main.js 必须注册 IPC 命令 ${cmd}`);
+  }
+  assert.match(mainSrc, /"autoOrganizeApply",\s*"autoOrganizeUndo"/);
+  assert.ok(
+    (mainSrc.match(/organizeEngine\.clearSessionCache\(\)/g) || []).length >= 4,
+    "切库、停建/清理、整理提交与退出均须清空会话内存摘录缓存",
+  );
+  // 确认 6 个新命令均不在 transition 或 choose 免会话白名单内
+  const transitionLine = mainSrc.match(/const transition = \[([^\]]+)\]/);
+  assert.ok(transitionLine);
+  for (const cmd of [
+    "organizeTemplatesList",
+    "organizeTemplatesSave",
+    "organizeTemplatesDelete",
+    "organizePreviewOffline",
+    "autoOrganizeApply",
+    "autoOrganizeUndo",
+  ]) {
+    assert.ok(!transitionLine[1].includes(cmd), `${cmd} 绝不可进入免会话 transition 白名单`);
+  }
+});

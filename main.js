@@ -34,6 +34,8 @@ const { detect } = require("./model-cli");
 const { prepareAttachments } = require("./ai-content");
 const { ContentIndex } = require("./content");
 const protection = require("./protection");
+const organizeTemplates = require("./organize-templates");
+const organizeEngine = require("./organize-engine");
 let models,
   selectedCLI,
   content,
@@ -132,6 +134,7 @@ async function activate(next, created, initial, origin) {
   }
   models.cancel();
   tickets.clear();
+  if (typeof organizeEngine !== "undefined") organizeEngine.clearSessionCache();
   await content.close();
   // 登记、根身份和迁移预检通过后才允许按库续清，失败仍可查看原件并重试。
   if (!content.publishing) {
@@ -581,6 +584,53 @@ async function dispatch(cmd, a, states) {
         ensure(lib.db.undo && a?.batch === lib.db.undo.batch, "撤销记录已变化");
       const result = await lib.organize(undo ? lib.db.undo.moves : a, undo);
       return { ...result, db: lib.db };
+    }
+    case "organizeTemplatesList":
+      return organizeTemplates.listTemplates(config);
+    case "organizeTemplatesSave":
+      return organizeTemplates.saveCustomTemplate(config, a);
+    case "organizeTemplatesDelete":
+      return organizeTemplates.deleteCustomTemplate(config, typeof a === "string" ? a : a?.id);
+    case "organizePreviewOffline": {
+      ensure(a && typeof a === "object", "缺少整理预览参数");
+      let templateFolders = a.templateFolders;
+      let templateId = a.templateId || "";
+      let templateName = a.templateName || "";
+      if (!Array.isArray(templateFolders) || !templateFolders.length) {
+        const tpl = await organizeTemplates.getTemplate(config, templateId || "general-5");
+        templateFolders = tpl.folders;
+        templateId = tpl.id;
+        templateName = tpl.name;
+      }
+      const plan = await organizeEngine.planOfflineOrganize(lib, {
+        projectIndex: a.projectIndex,
+        templateFolders,
+        includeSubfolders: a.includeSubfolders === true,
+        renameFiles: a.renameFiles !== false,
+        renameCompositeFiles: a.renameCompositeFiles !== false,
+        extractContent: a.extractContent !== false,
+      });
+      return { ...plan, templateId, templateName };
+    }
+    case "autoOrganizeApply": {
+      organizeEngine.clearSessionCache();
+      let last;
+      const result = await lib.applyAutoOrganize(a, {
+        isCancelled: () => cancelled,
+        progress: (name, x, total, idx, count) => {
+          const status =
+            `正在规范附件 (${idx}/${count}) · ${name} · ${Math.floor((x * 100) / (total || 1))}%`;
+          if (status !== last && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+            win.webContents.send("progress", status);
+            last = status;
+          }
+        },
+      });
+      return result;
+    }
+    case "autoOrganizeUndo": {
+      organizeEngine.clearSessionCache();
+      return lib.undoAutoOrganize(a?.batch);
     }
     case "revealLib":
       shell.showItemInFolder(lib.root);
@@ -1135,6 +1185,7 @@ async function requestClear(cmd, reply, options = {}) {
   ensure(same(), "清理会话已变化");
   const disable = () => {
     models.cancel();
+    if (typeof organizeEngine !== "undefined") organizeEngine.clearSessionCache();
     content.suspend();
     // 通知和请求应答可能先后颠倒。两路都带撤权当刻的会话和代次，不能在收尾后重取。
     reply.disabled = { token: accessToken, generation: content.generation };
@@ -1775,7 +1826,12 @@ async function libraryRequest(e, cmd, arg, session, action) {
     // 原生帧可能在取属性时已销毁，无法证明归属时整件拒绝。
     return { error: sessionError };
   }
-  const readOnly = ["preview", "describe", "release"].includes(cmd);
+  const readOnly = ["preview", "describe", "release", "organizeTemplatesList"].includes(cmd);
+  const nonLibraryWrite = [
+    "organizeTemplatesSave",
+    "organizeTemplatesDelete",
+    "organizePreviewOffline",
+  ].includes(cmd);
   if (busy && !readOnly) return { error: "请等待当前任务结束" };
   if (!readOnly) {
     busy = true;
@@ -2161,6 +2217,7 @@ async function libraryRequest(e, cmd, arg, session, action) {
     // 写入尚未落盘时就撤销旧任务的提交权，失败后也按当前清单重新建立会话。
     if (
       !readOnly &&
+      !nonLibraryWrite &&
       !transition &&
       ![
         "backup",
@@ -2187,13 +2244,15 @@ async function libraryRequest(e, cmd, arg, session, action) {
       }
       reconcile = true;
     }
+    if (nonLibraryWrite) skipSync = true;
     const currentLib = lib,
       before = lib?.db;
     if (saveOwner && lib === saveOwner) states = attachmentStates(arg);
     // 只在原编辑调用栈取前证，恢复、清理、迁址和重新激活不能借版号差续签。
     let update;
     if (reconcile && lib && ["save", "fav", "project", "folder", "move", "prefill",
-        "organize", "undo", "merge", "undoMerge", "split", "undoSplit",
+        "organize", "undo", "autoOrganizeApply", "autoOrganizeUndo",
+        "merge", "undoMerge", "split", "undoSplit",
         "del", "restore", "reattach", "purge", "retry"].includes(cmd)) {
       const index = content;
       if (cmd === "del" || cmd === "restore") {
@@ -2208,7 +2267,26 @@ async function libraryRequest(e, cmd, arg, session, action) {
         currentSender(e, session) && !closing);
       ensure(typeof update === "function", "未取得本次改版的登记前证");
     }
-    const data = await dispatch(cmd, arg, states);
+    let data;
+    try {
+      data = await dispatch(cmd, arg, states);
+    } catch (dispatchError) {
+      // 批量整理/撤销中途回退 clearStage 后若 rev 已推进且无残留 stage/garbage，需同步登记避免 rev 脱节。
+      if (
+        (cmd === "autoOrganizeApply" || cmd === "autoOrganizeUndo") &&
+        lib &&
+        lib === currentLib &&
+        before !== lib.db &&
+        !lib.db.stage &&
+        !lib.db.garbage &&
+        update
+      ) {
+        await update().catch(() => {
+          skipSync = true;
+        });
+      }
+      throw dispatchError;
+    }
     if (lib && lib === currentLib && before !== lib.db) {
       try {
         if (update) await update();
@@ -2424,6 +2502,7 @@ else
     // 窗口失联后不能让旧 IPC 的 finally 再启动后台任务。
     const disconnect = () => {
       content.publicationSession = null;
+      if (typeof organizeEngine !== "undefined") organizeEngine.clearSessionCache();
       if (content.live || content.temporaryJobs.size) content.close();
       cancelMigration();
       models.cancel();

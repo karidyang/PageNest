@@ -2097,8 +2097,23 @@ function refreshSettingsStatus() {
     root = device.lib?.path,
     id = db.id,
     rev = db.rev;
+  const isWorking = (r) =>
+    typeof queryWorking === "function"
+      ? queryWorking(r)
+      : !!(
+          r &&
+          r.reason === undefined &&
+          !r.failed &&
+          !r.paused &&
+          !r.awaiting &&
+          !r.residual &&
+          r.working === true
+        );
   // 打开库时的登记可能已失效。时间、统计和回退入口须来自同一份当前应答。
   const view = {
+    timer: null,
+    pollCount: 0,
+    lastActionsHtml: null,
     current: () =>
       !view.invalid &&
       generation === indexGeneration &&
@@ -2123,11 +2138,16 @@ function refreshSettingsStatus() {
       if (view.attached()) refreshSettingsStatus();
     },
     clear() {
+      if (view.timer !== null) {
+        if (typeof clearTimeout === "function") clearTimeout(view.timer);
+        view.timer = null;
+      }
       // 停发已经推进代次，旧答失效仍可能是原设置页。只接住前景即将消失的回退焦点。
       const follow = view.available && view.attached() && settingsForeground() &&
         document.activeElement === slot.querySelector('button[data-a="rollbackCopy"]');
       view.invalid = true;
       view.available = false;
+      view.lastActionsHtml = null;
       status.textContent = "";
       setBadge("核对中", "badge-muted");
       if (actionsEl) actionsEl.innerHTML = "";
@@ -2142,6 +2162,100 @@ function refreshSettingsStatus() {
   setBadge("核对中", "badge-muted");
   if (actionsEl) actionsEl.innerHTML = "";
   status.textContent = status.hasAttribute("aria-live") ? checkingRollback : "正在核对本库索引状态…";
+
+  const applyStatus = (r, silent) => {
+    const ui = buildPrivacyState(r, settings.migration);
+    setBadge(ui.badge, ui.badgeClass);
+    status.textContent = ui.summary;
+    const actionsChanged = !silent || view.lastActionsHtml !== ui.actionsHtml;
+    if (actionsEl && actionsChanged) {
+      actionsEl.innerHTML = ui.actionsHtml;
+      view.lastActionsHtml = ui.actionsHtml;
+    }
+    if (detailsBody && (!silent || detailsBody.innerHTML !== ui.detailLines)) {
+      detailsBody.innerHTML = ui.detailLines;
+    }
+    if (actionsChanged) bindRebuildControl("settingsRebuild");
+    if (ui.snapshot) {
+      if (!view.available) {
+        slot.innerHTML = btn("rollbackCopy", "准备独立回退");
+        note.textContent =
+          "封存时间 " +
+          (r.time || "时间未知") +
+          "，旧版不会带回后续修改。请先核对差异并保留新版备份。";
+        slot.hidden = note.hidden = false;
+        view.available = true;
+      }
+    } else if (view.available) {
+      slot.innerHTML = "";
+      note.textContent = "";
+      slot.hidden = note.hidden = true;
+      view.available = false;
+    }
+    if (!modal && document.activeElement?.matches?.('#privacyActions button[data-a="rebuildIndex"]'))
+      revealRebuild(document.activeElement);
+    if (
+      !modal &&
+      typeof pendingLibErrorScroll === "boolean" &&
+      pendingLibErrorScroll &&
+      typeof revealSettingsLibError === "function"
+    ) {
+      pendingLibErrorScroll = false;
+      revealSettingsLibError();
+      if (typeof requestAnimationFrame === "function")
+        requestAnimationFrame(() => revealSettingsLibError());
+    }
+    if (view.timer !== null) {
+      if (typeof clearTimeout === "function") clearTimeout(view.timer);
+      view.timer = null;
+    }
+    if (isWorking(r) && view.current() && typeof setTimeout === "function") {
+      view.pollCount++;
+      const delay = view.pollCount > 10 ? 1000 : 500;
+      view.timer = setTimeout(poll, delay);
+    }
+  };
+
+  const poll = async () => {
+    view.timer = null;
+    if (
+      !view.current() ||
+      modal ||
+      stoppingHere.has(session) ||
+      retryingHere.has(session)
+    ) {
+      return;
+    }
+    try {
+      let r = await call("indexStatus", undefined, session);
+      if (!view.current()) return;
+      for (let count = 0; updatingIndex(r); count++) {
+        if (count >= 2 || stoppingHere.has(session) || retryingHere.has(session))
+          throw Error("状态不可用");
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        if (!view.current()) return;
+        if (stoppingHere.has(session) || retryingHere.has(session)) throw Error("状态不可用");
+        r = await call("indexStatus", undefined, session);
+        if (!view.current()) return;
+      }
+      if (r?.reason !== undefined) throw Error("状态不可用");
+      applyStatus(r, true);
+    } catch {
+      if (view.current()) {
+        const fallback = buildPrivacyState(null, settings.migration);
+        setBadge(fallback.badge, fallback.badgeClass);
+        status.textContent = fallback.summary;
+        const actionsChanged = view.lastActionsHtml !== fallback.actionsHtml;
+        if (actionsEl && actionsChanged) {
+          actionsEl.innerHTML = fallback.actionsHtml;
+          view.lastActionsHtml = fallback.actionsHtml;
+        }
+        if (detailsBody) detailsBody.innerHTML = fallback.detailLines;
+        if (actionsChanged) bindRebuildControl("settingsRebuild");
+      }
+    }
+  };
+
   return call("indexStatus")
     .then(async (r) => {
       if (!view.current()) return;
@@ -2157,41 +2271,17 @@ function refreshSettingsStatus() {
         if (!view.current()) return;
       }
       if (r?.reason !== undefined) throw Error("状态不可用");
-      const ui = buildPrivacyState(r, settings.migration);
-      setBadge(ui.badge, ui.badgeClass);
-      status.textContent = ui.summary;
-      if (actionsEl) actionsEl.innerHTML = ui.actionsHtml;
-      if (detailsBody) detailsBody.innerHTML = ui.detailLines;
-      bindRebuildControl("settingsRebuild");
-      if (ui.snapshot) {
-        slot.innerHTML = btn("rollbackCopy", "准备独立回退");
-        note.textContent =
-          "封存时间 " +
-          (r.time || "时间未知") +
-          "，旧版不会带回后续修改。请先核对差异并保留新版备份。";
-        slot.hidden = note.hidden = false;
-        view.available = true;
-      }
-      if (!modal && document.activeElement?.matches?.('#privacyActions button[data-a="rebuildIndex"]'))
-        revealRebuild(document.activeElement);
-      if (
-        !modal &&
-        typeof pendingLibErrorScroll === "boolean" &&
-        pendingLibErrorScroll &&
-        typeof revealSettingsLibError === "function"
-      ) {
-        pendingLibErrorScroll = false;
-        revealSettingsLibError();
-        if (typeof requestAnimationFrame === "function")
-          requestAnimationFrame(() => revealSettingsLibError());
-      }
+      applyStatus(r, false);
     })
     .catch(() => {
       if (view.current()) {
         const fallback = buildPrivacyState(null, settings.migration);
         setBadge(fallback.badge, fallback.badgeClass);
         status.textContent = fallback.summary;
-        if (actionsEl) actionsEl.innerHTML = fallback.actionsHtml;
+        if (actionsEl) {
+          actionsEl.innerHTML = fallback.actionsHtml;
+          view.lastActionsHtml = fallback.actionsHtml;
+        }
         if (detailsBody) detailsBody.innerHTML = fallback.detailLines;
         bindRebuildControl("settingsRebuild");
       }
