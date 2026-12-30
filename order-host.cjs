@@ -555,7 +555,7 @@ function factory(options){
       if(k==="found"){
         need(main&&o.observed===0&&o.previous===null&&o.marker===null&&o.notice==="338/e5175"&&
           f.explicit===true&&f.notice===o.notice&&f.request===o.request&&R.uuid(f.decision)&&
-          ["settingsRebuild","searchRebuild"].includes(f.entry)&&o.genesis===f.founding&&
+          ["settingsRebuild","searchRebuild","createLibrary"].includes(f.entry)&&o.genesis===f.founding&&
           o.genesis===R.founding(f,s,digest)&&o.request!==w.genesis.request);
         n.grant=2;n.decision=o.request;n.proof=o.genesis;n.admission=f.registry;
         add("actions",o.request,{kind:k,decision:f.decision,entry:f.entry,session:f.session,

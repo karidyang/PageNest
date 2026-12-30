@@ -1685,29 +1685,38 @@ function viewToggle() {
 }
 
 // 搜索框可以覆盖设置页，两个按钮各自关联就近的说明，避免读到被遮住的提示。
-function rebuildControl(id, cls) {
+const indexAuthNotice = "仅在本机离线建立搜索索引，重开自动续建；向 AI 发送内容仍需单独勾选。";
+function rebuildControl(id, cls, label = "重建索引") {
   return (
     '<div class="row rebuild-control"><small class="grow" id="' +
     id +
-    '">选择重建仅授权建立本库的本地索引。授权保存后，即使退出，重开本库并通过复核也会自动续建。向模型发送内容仍须逐次授权。</small><button class="' +
+    '">' +
+    indexAuthNotice +
+    '</small><button class="' +
     cls +
     '" data-a="rebuildIndex" aria-describedby="' +
     id +
-    '">重建索引</button></div>'
+    '">' +
+    esc(label) +
+    "</button></div>"
   );
 }
 
 // 页面只负责沿用原来的忙态和提示。真正发送的函数由隔离预加载仅在本次原生分发栈内给出。
 function bindRebuildControl(entry) {
   const session = accessToken, fromSearch = entry === "searchRebuild";
-  // 回包很快时新准备可能已就绪。连击的后半次不能换焦点或再投，独立按下仍交预加载核验。
-  const button = $(entry).nextElementSibling;
+  const anchor = $(entry);
+  const buttons = fromSearch
+    ? (anchor?.nextElementSibling ? [anchor.nextElementSibling] : [])
+    : Array.from(anchor?.previousElementSibling?.querySelectorAll?.('button[data-a="rebuildIndex"]') || []);
   let followUp = false;
-  button.onmousedown = e => {
-    followUp = e.button === 0 && e.detail > 1;
-    if (followUp) e.preventDefault();
-  };
-  button.onkeydown = () => { followUp = false; };
+  for (const button of buttons) {
+    button.onmousedown = e => {
+      followUp = e.button === 0 && e.detail > 1;
+      if (followUp) e.preventDefault();
+    };
+    button.onkeydown = () => { followUp = false; };
+  }
   desktop.bindRebuild(entry, session, (submit, retryPrepare) => {
     if (followUp) return;
     if (session !== accessToken || switching || saving || discarding ||
@@ -1717,7 +1726,7 @@ function bindRebuildControl(entry) {
     if (!submit) {
       if (retryPrepare === true) bindRebuildControl(entry);
       clearRebuildMessage();
-      return showRebuildMessage(rebuildRound,"请确认完整说明可见并核对本库状态，重建未发出");
+      return showRebuildMessage(rebuildRound,"请确认完整说明可见并核对本库状态，操作未发出");
     }
     act("rebuildIndex", submit);
   });
@@ -1725,10 +1734,19 @@ function bindRebuildControl(entry) {
 
 // 键盘进入或状态迟到重新换行时，只跟随仍持有焦点的入口，不能把按下中的指针目标移走。
 function revealRebuild(button) {
-  if (button?.matches(".rebuild-control button:focus-visible"))
+  if (button?.matches(".rebuild-control button:focus-visible, .privacy-actions button:focus-visible"))
     button.parentElement.scrollIntoView({ block: "nearest" });
 }
 document.addEventListener("focusin", (event) => revealRebuild(event.target));
+
+function fmtCacheSize(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n < 0) return "0 B";
+  if (n < 1024) return Math.round(n) + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1).replace(/\.0$/, "") + " KB";
+  if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1).replace(/\.0$/, "") + " MB";
+  return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+}
 
 function settingsPage() {
   const m = machine(),
@@ -1738,9 +1756,12 @@ function settingsPage() {
     '<div class="settings"><h2>设置</h2><p class="small">' +
     m.label +
     " 本机设置，不影响另一台电脑的资料库。</p>" +
-    '<section class="setcard"><h3>隐私与索引缓存</h3><p class="small" id="privacyStatus">正在核对…</p><p class="small">本机明文索引仅用于检索。清空成功后保持停建，重启也不会自行恢复。清空保留原件和备份，不擦除系统快照。旧 DOC、XLS 仅按文件名搜索，请用可信软件另存为 DOCX、XLSX。图片仅 PNG、JPEG 支持识别，其他格式可保存，预览取决于系统。</p><div class="row index-cleanup"><button class="outline" data-a="pauseIndex">暂停并清理</button><button class="outline" data-a="clearIndex">清空本库缓存</button><button hidden id="cancelPending" class="outline" data-a="cancelPending">取消待确认清理</button></div>' +
-    '<p class="small warn" id="untrackedGuide" hidden>请先确认清空本库缓存，再重建索引。</p>' +
-    rebuildControl("settingsRebuild", "primary") +
+    '<section class="setcard privacy-card" id="privacyCard">' +
+    '<div class="privacy-head"><h3>隐私与索引缓存</h3><span class="privacy-badge badge-muted" id="privacyBadge">核对中</span></div>' +
+    '<p class="small privacy-summary" id="privacyStatus">正在核对本库索引状态…</p>' +
+    '<div class="row privacy-actions" id="privacyActions"></div>' +
+    '<small class="privacy-auth" id="settingsRebuild">' + indexAuthNotice + '</small>' +
+    '<details class="privacy-details" id="privacyDetails"><summary>查看索引位置与格式说明</summary><div class="privacy-details-body" id="privacyDetailsBody"></div></details>' +
     '</section>' +
     // 先完整呈现本地索引说明，避免模型卡换行把授权条件挤出首屏。
     modelCard() +
@@ -1932,7 +1953,8 @@ function settingsForeground() {
 const checkingRollback = "正在核对索引状态和回退条件…";
 function focusSettingsStatus(status) {
   // 关闭搜索时核对可能已经结束。只扩写等待提示，不能把已到的结果改回等待。
-  if (status.textContent === "正在核对…") status.textContent = checkingRollback;
+  if (status.textContent === "正在核对本库索引状态…" || status.textContent === "正在核对…")
+    status.textContent = checkingRollback;
   status.tabIndex = -1;
   status.setAttribute("aria-live", "polite");
   status.addEventListener("blur", () => status.removeAttribute("aria-live"), { once: true });
@@ -1940,20 +1962,132 @@ function focusSettingsStatus(status) {
   if (document.activeElement === status) status.scrollIntoView({ block: "start" });
 }
 
+function buildPrivacyState(r, migration) {
+  const sizeNum = Number.isSafeInteger(r?.size) && r.size >= 0 ? r.size : 0;
+  const sizeLabel = fmtCacheSize(sizeNum);
+  const snapshot =
+    migration?.rule === 3 &&
+    migration.id &&
+    typeof r?.snapshot === "string" &&
+    r.snapshot.startsWith("/") &&
+    r.snapshot.endsWith("/snapshot-" + migration.id);
+  const snapshotDetail = snapshot
+    ? "升级快照 " +
+      (r.time || "时间未知") +
+      " " +
+      r.snapshot +
+      " · " +
+      ([
+        r.snapshotBytes,
+        r.snapshotUsage?.logical,
+        r.snapshotUsage?.total,
+      ].every((n) => Number.isSafeInteger(n) && n >= 0)
+        ? "附件分配 " +
+          r.snapshotBytes +
+          " 字节 · 附件逻辑 " +
+          r.snapshotUsage.logical +
+          " 字节 · 快照总分配 " +
+          r.snapshotUsage.total +
+          " 字节（含清单和目录，不含外部日志。克隆块可能共享，分配量不代表可回收空间）"
+        : "占用未知") +
+      "。降级前请另存新增及变更资料，使用独立旧版配置恢复至空目录。"
+    : "";
+  let badge = "暂不可用",
+    badgeClass = "badge-danger",
+    summary = "暂时无法读取索引状态，请稍后重试或重新打开资料库。",
+    actionsHtml = '<button class="outline" data-a="refreshIndexStatus">重新核对</button>',
+    hasRebuild = false;
+
+  if (r && r.reason === undefined) {
+    if (r.awaiting === true) {
+      badge = "待处理";
+      badgeClass = "badge-warn";
+      summary = "上次缓存清理尚未完成确认，搜索索引已暂停，请先取消后再操作。";
+      actionsHtml = '<button id="cancelPending" class="primary" data-a="cancelPending">取消未完成的清理</button>';
+    } else if (r.residual) {
+      badge = "异常已保护";
+      badgeClass = "badge-danger";
+      const retryable = /缓存清理未完成|空间回收失败/.test(String(r.residual));
+      summary = retryable
+        ? "缓存清理未完成或存在残留，已停止读写，请重试清空。"
+        : "索引状态异常已保护，为防误读已停用，请在下方说明中核对详情。";
+      actionsHtml = retryable
+        ? '<button class="outline danger" data-a="clearIndex">重试清空缓存</button>'
+        : "";
+    } else if (r.firstIndex === true) {
+      badge = "未开启";
+      badgeClass = "badge-muted";
+      summary = "新资料库尚未开启全文索引，开启后存入资料将自动建立索引。";
+      actionsHtml = '<button class="primary" data-a="rebuildIndex" aria-describedby="settingsRebuild">开启搜索索引</button>';
+      hasRebuild = true;
+    } else if (r.untracked === true) {
+      badge = "未开启";
+      badgeClass = "badge-muted";
+      summary = "本库尚未开启全文索引，目前仅支持按标题和文件名搜索。";
+      actionsHtml = '<button class="primary" data-a="rebuildIndex" aria-describedby="settingsRebuild">开启并建立索引</button>';
+      hasRebuild = true;
+    } else if (r.paused === true) {
+      badge = "已停建";
+      badgeClass = "badge-muted";
+      summary = "已清空索引缓存并停止建索引（重开不会自动恢复），目前仅可按名称搜索。";
+      actionsHtml = '<button class="primary" data-a="rebuildIndex" aria-describedby="settingsRebuild">重新建立索引</button>';
+      hasRebuild = true;
+    } else if (!r.failed && validProgress(r)) {
+      if (r.working === true) {
+        badge = "建立中";
+        badgeClass = "badge-info";
+        summary = "正在为资料建立搜索索引 · 已完成 " + r.done + "/" + r.total + " 份 · 缓存 " + sizeLabel;
+        actionsHtml =
+          '<button class="outline" data-a="refreshIndexStatus">刷新进度</button>' +
+          '<button class="outline danger" data-a="pauseIndex">停止并清空缓存</button>';
+      } else if (r.errors.length > 0 || r.done < r.total) {
+        badge = "部分异常";
+        badgeClass = "badge-warn";
+        const issue = indexIssues(r.errors).summary;
+        summary =
+          "已索引 " + r.done + "/" + r.total + " 份，" +
+          (issue || "仍有内容未计入") +
+          " · 缓存 " + sizeLabel;
+        actionsHtml =
+          '<button class="primary" data-a="rebuildIndex" aria-describedby="settingsRebuild">更新索引</button>' +
+          '<button class="outline" data-a="rebuildIndex" aria-describedby="settingsRebuild">清空并重建</button>' +
+          '<button class="outline danger" data-a="clearIndex">清空缓存并停建</button>';
+        hasRebuild = true;
+      } else {
+        badge = "已开启";
+        badgeClass = "badge-ok";
+        summary = "已就绪，新增或修改资料会自动更新 · 已索引 " + r.done + "/" + r.total + " 份 · 缓存 " + sizeLabel;
+        actionsHtml =
+          '<button class="outline" data-a="rebuildIndex" aria-describedby="settingsRebuild">清空并重建</button>' +
+          '<button class="outline danger" data-a="clearIndex">清空缓存并停建</button>';
+        hasRebuild = true;
+      }
+    }
+  }
+
+  const detailLines = [
+    r?.cache
+      ? '<p class="small"><b>索引文件位置：</b><code class="privacy-path">' + esc(r.cache) + "</code>（" + sizeLabel + " · " + sizeNum + " B）</p>"
+      : "",
+    '<p class="small"><b>隐私与清理边界：</b>本机明文索引仅用于搜索。清空成功后保持停建，重启也不会自行恢复。清空保留原件和备份，不擦除系统快照。</p>',
+    '<p class="small"><b>格式与识别说明：</b>旧 DOC、XLS 仅按文件名搜索，请用可信软件另存为 DOCX、XLSX。图片仅 PNG、JPEG 支持识别，其他格式可保存，预览取决于系统。</p>',
+    r?.residual ? '<p class="small warn"><b>当前保护详情：</b>' + esc(r.residual) + "</p>" : "",
+    snapshotDetail ? '<p class="small" id="privacySnapshotDetail"><b>升级快照：</b>' + esc(snapshotDetail) + "</p>" : "",
+  ].filter(Boolean).join("");
+
+  return { badge, badgeClass, summary, actionsHtml, hasRebuild, detailLines, snapshot };
+}
+
 function refreshSettingsStatus() {
   settingsView?.clear();
   const status = $("privacyStatus");
-  const cancelPending = $("cancelPending");
-  const guide = $("untrackedGuide");
-  const rebuildBtn = $("settingsRebuild")?.nextElementSibling;
-  const clearBtn = cancelPending?.parentElement?.querySelector?.('[data-a="clearIndex"]');
-  const setUntrackedGuard = (needClearFirst) => {
-    if (guide) guide.hidden = !needClearFirst;
-    if (rebuildBtn) rebuildBtn.disabled = !!needClearFirst;
-    if (clearBtn?.classList) {
-      clearBtn.classList.toggle("primary", !!needClearFirst);
-      clearBtn.classList.toggle("outline", !needClearFirst);
-    }
+  const badgeEl = $("privacyBadge");
+  const actionsEl = $("privacyActions");
+  const detailsBody = $("privacyDetailsBody");
+  const setBadge = (text, cls) => {
+    if (!badgeEl) return;
+    badgeEl.textContent = text;
+    if (badgeEl.className !== undefined) badgeEl.className = "privacy-badge " + cls;
   };
   const slot = $("rollbackButton"),
     note = $("snapshotTime");
@@ -1995,24 +2129,27 @@ function refreshSettingsStatus() {
       view.invalid = true;
       view.available = false;
       status.textContent = "";
-      cancelPending.hidden = true;
+      setBadge("核对中", "badge-muted");
+      if (actionsEl) actionsEl.innerHTML = "";
+      if (detailsBody) detailsBody.innerHTML = "";
       slot.innerHTML = "";
       note.textContent = "";
       slot.hidden = note.hidden = true;
-      setUntrackedGuard(false);
       if (follow) focusSettingsStatus(status);
     },
   };
   settingsView = view;
-  bindRebuildControl("settingsRebuild");
-  status.textContent = status.hasAttribute("aria-live") ? checkingRollback : "正在核对…";
+  setBadge("核对中", "badge-muted");
+  if (actionsEl) actionsEl.innerHTML = "";
+  status.textContent = status.hasAttribute("aria-live") ? checkingRollback : "正在核对本库索引状态…";
   return call("indexStatus")
     .then(async (r) => {
       if (!view.current()) return;
       for (let count = 0; updatingIndex(r); count++) {
         if (count >= 2 || stoppingHere.has(session) || retryingHere.has(session))
           throw Error("状态不可用");
-        status.textContent = "索引更新中";
+        setBadge("核对中", "badge-info");
+        status.textContent = "索引正在切换，请稍候…";
         await new Promise(resolve => setTimeout(resolve, 450));
         if (!view.current()) return;
         if (stoppingHere.has(session) || retryingHere.has(session)) throw Error("状态不可用");
@@ -2020,56 +2157,13 @@ function refreshSettingsStatus() {
         if (!view.current()) return;
       }
       if (r?.reason !== undefined) throw Error("状态不可用");
-      cancelPending.hidden = r.awaiting !== true;
-      // 旧问题只能先核销，不能当成新询问的确认令牌。
-      for (const button of cancelPending.parentElement?.querySelectorAll?.('[data-a="pauseIndex"],[data-a="clearIndex"]') || [])
-        button.hidden = r.awaiting === true;
-      setUntrackedGuard(r.awaiting !== true && r.untracked === true && r.firstIndex !== true);
-      const migration = settings.migration;
-      const snapshot =
-        migration?.rule === 3 &&
-        migration.id &&
-        typeof r.snapshot === "string" &&
-        r.snapshot.startsWith("/") &&
-        r.snapshot.endsWith("/snapshot-" + migration.id);
-      // 搜索结束不会改写这次快照，返回设置时仍要说清如何得到新进度。
-      status.textContent = [
-        "上次查看时的状态（重新进入设置查看最新进度）",
-        r.residual ||
-          (r.awaiting ? "请先取消待确认清理，再重新发起清理并确认" :
-            r.firstIndex ? "新库尚未开启本机索引。首次保存资料前，可直接选择重建索引。" :
-            r.untracked ? "本库已有资料或改动，不能直接首次建档。请核对来源，确认清空本库缓存后再选择重建索引。" :
-            r.paused ? "已停建" :
-            r.failed || !validProgress(r) ? "不可用" :
-            // 仍在工作或有内容未计入时，空列表不能证明本轮没有异常。
-            indexProgress(r, "当时") + (!r.errors.length && (r.working === true || r.done < r.total)
-              ? "" : " · " + (indexIssues(r.errors).summary || "0 项异常"))),
-        r.cache,
-        r.size + " B",
-        snapshot &&
-          "升级快照 " +
-            (r.time || "时间未知") +
-            " " +
-            r.snapshot +
-            " · " +
-            ([
-              r.snapshotBytes,
-              r.snapshotUsage?.logical,
-              r.snapshotUsage?.total,
-            ].every((n) => Number.isSafeInteger(n) && n >= 0)
-              ? "附件分配 " +
-                r.snapshotBytes +
-                " 字节 · 附件逻辑 " +
-                r.snapshotUsage.logical +
-                " 字节 · 快照总分配 " +
-                r.snapshotUsage.total +
-                " 字节（含清单和目录，不含外部日志。克隆块可能共享，分配量不代表可回收空间）"
-              : "占用未知") +
-            "。降级前请另存新增及变更资料，使用独立旧版配置恢复至空目录。",
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      if (snapshot) {
+      const ui = buildPrivacyState(r, settings.migration);
+      setBadge(ui.badge, ui.badgeClass);
+      status.textContent = ui.summary;
+      if (actionsEl) actionsEl.innerHTML = ui.actionsHtml;
+      if (detailsBody) detailsBody.innerHTML = ui.detailLines;
+      bindRebuildControl("settingsRebuild");
+      if (ui.snapshot) {
         slot.innerHTML = btn("rollbackCopy", "准备独立回退");
         note.textContent =
           "封存时间 " +
@@ -2078,7 +2172,7 @@ function refreshSettingsStatus() {
         slot.hidden = note.hidden = false;
         view.available = true;
       }
-      if (!modal && document.activeElement === $("settingsRebuild")?.nextElementSibling)
+      if (!modal && document.activeElement?.matches?.('#privacyActions button[data-a="rebuildIndex"]'))
         revealRebuild(document.activeElement);
       if (
         !modal &&
@@ -2093,7 +2187,14 @@ function refreshSettingsStatus() {
       }
     })
     .catch(() => {
-      if (view.current()) status.textContent = "状态不可用";
+      if (view.current()) {
+        const fallback = buildPrivacyState(null, settings.migration);
+        setBadge(fallback.badge, fallback.badgeClass);
+        status.textContent = fallback.summary;
+        if (actionsEl) actionsEl.innerHTML = fallback.actionsHtml;
+        if (detailsBody) detailsBody.innerHTML = fallback.detailLines;
+        bindRebuildControl("settingsRebuild");
+      }
       if (
         !modal &&
         typeof pendingLibErrorScroll === "boolean" &&
@@ -2660,6 +2761,9 @@ async function act(a, submit, pointer) {
     case "analyze":
     case "adopt":
       return modelAction(cmd, x);
+    case "refreshIndexStatus":
+      if (page === "settings") refreshSettingsStatus();
+      break;
     case "retrySearch":
       clearRebuildMessage();
       if (modal === "search") lookup();

@@ -248,7 +248,8 @@ function connect(stopGuard, subscribed) {
         x.request === q.stop.request && x.cmd === (q.stop.kind === "clear" ? "clearIndex" : "pauseIndex"));
     if (c.action?.kind === "rebuild")
       need(main && x.explicit === true && x.request === c.action.request && x.notice === "338/e5175" &&
-        id(x.decision) && ["settingsRebuild","searchRebuild"].includes(x.entry));
+        id(x.decision) && (["settingsRebuild","searchRebuild"].includes(x.entry) ||
+          (x.entry === "createLibrary" && !!c.action.genesis)));
     if(method==="catalog")need(main&&c.cause==="catalog"&&x.approved===true&&x.inventoryOp===c.event.op);
     const facts = freeze({...x,...(method==="catalog"?{catalogToken:c.event}:{}),side,installation:release.installation,dir:q.dir,dirId:q.dirId,
       session:q.session,writer:q.writer,held:!c.early,exclusive:!c.early,early:!!c.early,

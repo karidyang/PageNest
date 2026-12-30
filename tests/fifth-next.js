@@ -290,10 +290,11 @@ async function size({ p, dest, old, backup, record, root }) {
       await w.locator('[data-a="go:settings"]').first().click();
       await w.waitForFunction(() =>
         document
-          .querySelector("#privacyStatus")
+          .querySelector("#privacyDetailsBody")
           ?.textContent.includes("升级快照"),
       );
-      const display = await w.innerText("#privacyStatus");
+      await w.locator("#privacyDetails > summary").click();
+      const display = await w.innerText("#privacyDetailsBody");
       await w.screenshot({ path: join(root, "settings-" + round + ".png") });
       const reg = JSON.parse(fs.readFileSync(file)).data,
         rec = reg.roots[reg.id].retired;

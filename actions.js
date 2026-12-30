@@ -109,8 +109,8 @@ function revealSettingsLibError() {
   ) {
     const er = err.getBoundingClientRect(),
       br = body.getBoundingClientRect();
-    if (er.bottom > br.bottom)
-      body.scrollTop += Math.ceil(er.bottom - br.bottom) + 12;
+    if (er.bottom > br.bottom - 12)
+      body.scrollTop += Math.ceil(er.bottom - (br.bottom - 12)) + 4;
   }
 }
 function showLibraryError(text) {
@@ -256,6 +256,7 @@ function setupDialog() {
     "setup",
     "创建" + device.label + "本机资料库",
     '<div class="setup-brand"><img class="setup-brand-mark" src="assets/svg/pagenest-logo-mark-fullbleed.svg" width="32" height="32" alt="" aria-hidden="true" draggable="false"><p class="small intro">请选择本地文件夹。资料和附件都保存在这里，不上传。</p></div>' +
+      '<p class="small setup-index-note">创建后将在本机离线自动建立搜索索引，可随时在设置中清空并停建。</p>' +
       (setup.error
         ? '<p class="liberr">' +
           esc(setup.error) +
@@ -888,7 +889,7 @@ const previewOnlyMessages = {
     retry: false,
   },
   "preview-index-stale": {
-    text: "原文件完整未改动，但本机索引记录待核对，暂不显示应用内预览，可直接用系统默认应用打开原件。如需恢复预览，请到设置清空缓存后重建索引。",
+    text: "原文件完整未改动，但本机索引记录待核对，暂不显示应用内预览，可直接用系统默认应用打开原件。如需恢复预览，请到设置的「隐私与索引缓存」点击“清空并重建”。",
     retry: false,
   },
 };
@@ -2229,8 +2230,16 @@ function renderLookup(q, result, retryNotice = "") {
   }
   if (blockedQuery(result)) {
     if (result.firstIndex===true && result.paused && !result.awaiting && !result.residual && !manual) {
-      state.innerHTML = "<small>新库尚未开启本机索引。可在首次保存资料前选择重建。</small>" +
-        rebuildControl("searchRebuild","indexAction");
+      state.innerHTML = "<small>新资料库尚未开启全文索引。</small>" +
+        rebuildControl("searchRebuild","indexAction","开启搜索索引");
+      bindRebuildControl("searchRebuild");
+      renderMatches(q,new Map(),"可继续搜索资料和附件名。");
+      $("matches").setAttribute("aria-busy","false");
+      return;
+    }
+    if (result.untracked===true && result.paused && !result.awaiting && !result.residual && !manual) {
+      state.innerHTML = "<small>本库尚未开启全文索引，目前仅支持按标题和文件名搜索。</small>" +
+        rebuildControl("searchRebuild","indexAction","开启并建立索引");
       bindRebuildControl("searchRebuild");
       renderMatches(q,new Map(),"可继续搜索资料和附件名。");
       $("matches").setAttribute("aria-busy","false");
@@ -2240,7 +2249,7 @@ function renderLookup(q, result, retryNotice = "") {
     const notice = manual
       ? "上次重试未发出，全文检索暂不可用"
       : result.awaiting === true
-        ? "清理待确认，全文检索暂不可用。请先到设置取消待确认清理，再重新发起清理并确认。"
+        ? "上次缓存清理尚未完成确认，全文检索暂不可用。请前往设置取消未完成的清理。"
         : "全文索引不可用，请在设置的「隐私与索引缓存」中核对详情。";
     if (focused) $("q").focus();
     state.innerHTML =
@@ -2264,7 +2273,7 @@ function renderLookup(q, result, retryNotice = "") {
     "本机全文索引 · " + indexProgress(result) +
     "</small></div>" +
     (retryNotice ? '<div id="retryResult" style="line-height:1.55">' + esc(retryNotice) + "</div>" : "") +
-    rebuildControl("searchRebuild", "indexAction") +
+    rebuildControl("searchRebuild", "indexAction", "更新索引") +
     (errors.length
       ? "<details " +
         (expanded ? "open" : "") +

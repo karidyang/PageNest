@@ -1,7 +1,8 @@
 "use strict";
 const { randomUUID } = require("node:crypto");
 const notice = "338/e5175";
-const entries = new Set(["settingsRebuild", "searchRebuild"]);
+const entries = new Set(["settingsRebuild", "searchRebuild", "createLibrary"]);
+const intents = new Set(["rebuild", "refresh", "clearAndRebuild"]);
 const live = new WeakMap(), taken = new WeakMap(), unused = new WeakSet();
 const freeze = Object.freeze;
 const encode = JSON.stringify;
@@ -39,22 +40,33 @@ function create() {
   const prepared = new Map();
   let page = {};
   function invalidate() { page = {}; prepared.clear(); }
-  function prepare(entry, session, frame, present, mode, proof, unchanged) {
-    check(entries.has(entry) && id(session) && frame && present() === true);
+  function prepare(entry, session, frame, present, mode, proof, unchanged, intent = "rebuild") {
+    check(entries.has(entry) && intents.has(intent) && id(session) && frame && present() === true);
+    check(entry !== "createLibrary" || (mode === "found" && intent === "rebuild"));
     check(mode === "cleared" || mode === "found" ? unused.delete(proof) && !!proof.genesis === (mode === "found") :
-      (mode === "ordinary" || mode === "managed") && proof === undefined);
-    const request = randomUUID(), document = page;
-    prepared.set(entry, { request, session, frame, present, mode, proof, document, unchanged });
+      (mode === "ordinary" || mode === "managed" || (mode === "clearAndRebuild" && intent === "clearAndRebuild")) && proof === undefined);
+    const request = randomUUID(), document = page, slot = entry + ":" + intent;
+    prepared.set(slot, { request, session, frame, present, mode, proof, document, unchanged, entry, intent });
     return request;
   }
-  function invoke(event, entry, session, request, version, run) {
-    const p = prepared.get(entry);
-    check(p && request === p.request);
-    prepared.delete(entry);
+  function invoke(event, entry, session, request, version, run, intent = "rebuild") {
+    check(entries.has(entry) && intents.has(intent));
+    const slot = entry + ":" + intent;
+    const p = prepared.get(slot);
+    check(p && request === p.request && p.entry === entry && p.intent === intent);
+    prepared.delete(slot);
     const current = () => page === p.document && event.senderFrame === p.frame && p.present() === true;
     check(version === notice && p.session === session && current());
     const action = freeze({ mode: p.mode, current, unchanged: p.unchanged });
-    live.set(action, { event, frame: p.frame, proof: p.proof, request, current, phase: "new" });
+    live.set(action, { event, frame: p.frame, proof: p.proof, request, current, phase: "new", escalated: false });
+    if (p.mode === "clearAndRebuild") {
+      try {
+        return Promise.resolve(run(action)).finally(() => { live.delete(action); });
+      } catch (error) {
+        live.delete(action);
+        throw error;
+      }
+    }
     try {
       // 原业务在首个 await 前同步完成 claim、take 和全部写前复核。迟到的答复只读状态。
       return run(action);
@@ -62,12 +74,22 @@ function create() {
       live.delete(action);
     }
   }
-  return freeze({ prepare, invoke, invalidate });
+  // 复合清理并重建仅在阶段 1 完成清空与零残留核验后，由同次在途原生动作升级清后顺位证明。
+  function escalate(action, proof) {
+    const x = live.get(action);
+    check(x && x.phase === "new" && !x.escalated && !x.proof && action?.mode === "clearAndRebuild" &&
+      x.current() === true && unused.delete(proof) && !proof.genesis);
+    x.proof = proof;
+    x.escalated = true;
+  }
+  return freeze({ prepare, invoke, escalate, invalidate });
 }
 
 function active(intent, phase) {
   const x = live.get(intent.action);
-  check(x && x.phase === phase && ["cleared","found"].includes(intent.action.mode) && x.proof && x.event === intent.event &&
+  const allowed = ["cleared","found"].includes(intent.action.mode) ||
+    (intent.action.mode === "clearAndRebuild" && x?.escalated === true);
+  check(x && x.phase === phase && allowed && x.proof && x.event === intent.event &&
     x.frame === intent.frame && intent.kind === "rebuild" && intent.notice === notice &&
     x.current() === true && intent.current() === true);
   return x;

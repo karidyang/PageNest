@@ -157,10 +157,10 @@ const fs = require("node:fs/promises"),
     assert.equal(await w.inputValue("#proxyMode"), "auto");
     await click("saveModels");
     await w.waitForFunction(() =>
-      document.querySelector("#modelState").innerText.includes("已保存"),
+      document.querySelector("#toast").innerText.includes("已保存"),
     );
+    await w.waitForSelector(".form-models", { state: "detached" });
     await shot("00-codex");
-    await click("close");
     await click("go:home");
     await click("add");
     await w.setInputFiles("#upload", path.join(root, "01.docx"));

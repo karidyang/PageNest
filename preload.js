@@ -1,25 +1,59 @@
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
 // 预加载在隔离世界内直接观察浏览器分发，不接收页面构造的事件、坐标或“已阅读”标志。
 const version = "338/e5175";
-const wording = "选择重建仅授权建立本库的本地索引。授权保存后，即使退出，重开本库并通过复核也会自动续建。向模型发送内容仍须逐次授权。";
+const wording = "仅在本机离线建立搜索索引，重开自动续建；向 AI 发送内容仍需单独勾选。";
+const settingsLabels = new Map([
+  ["开启并建立索引", "clearAndRebuild"],
+  ["清空并重建", "clearAndRebuild"],
+  ["开启搜索索引", "rebuild"],
+  ["重新建立索引", "rebuild"],
+  ["更新索引", "refresh"],
+  ["重建索引", "rebuild"],
+]);
+const searchLabels = new Map([
+  ["开启并建立索引", "clearAndRebuild"],
+  ["开启搜索索引", "rebuild"],
+  ["重新建立索引", "rebuild"],
+  ["更新索引", "refresh"],
+  ["重建索引", "rebuild"],
+]);
 const bindings = new Map();
 let pressed;
 
 function controls(entry) {
   const settings = entry === "settingsRebuild";
   if (!settings && entry !== "searchRebuild") return;
-  const parent = settings ? "#body > .settings > .setcard" :
-    "#overlay > .cover > .dialog.form-search[aria-modal=true] > #indexState";
-  const name = settings ? "primary" : "indexAction";
-  const matches = document.querySelectorAll(parent + " > .row.rebuild-control > small.grow#" + entry);
+  const labels = settings ? settingsLabels : searchLabels;
+  const matches = settings
+    ? document.querySelectorAll("#body > .settings > .setcard.privacy-card > small.privacy-auth#" + entry)
+    : document.querySelectorAll("#overlay > .cover > .dialog.form-search[aria-modal=true] > #indexState > .row.rebuild-control > small.grow#" + entry);
   if (matches.length !== 1 || document.querySelectorAll("#" + entry).length !== 1) return;
-  const text = matches[0], button = text.nextElementSibling;
-  if (text.parentElement.children.length !== 2 || text.textContent !== wording ||
-      text.childNodes.length !== 1 || text.firstChild.nodeType !== Node.TEXT_NODE ||
-      !button?.matches('button.' + name + '[data-a="rebuildIndex"]') ||
-      button.getAttribute("aria-describedby") !== entry || button.childElementCount ||
-      button.textContent !== "重建索引" || button.form) return;
-  return { text, button };
+  const text = matches[0];
+  if (text.textContent !== wording || text.childNodes.length !== 1 ||
+      text.firstChild.nodeType !== Node.TEXT_NODE) return;
+  let buttons;
+  if (settings) {
+    const bar = text.previousElementSibling;
+    if (!bar?.matches(".row.privacy-actions")) return;
+    buttons = Array.from(bar.querySelectorAll(':scope > button[data-a="rebuildIndex"]'));
+    if (buttons.length < 1 || buttons.length > 2) return;
+  } else {
+    const button = text.nextElementSibling;
+    if (text.parentElement.children.length !== 2 || !button?.matches('button.indexAction[data-a="rebuildIndex"]')) return;
+    buttons = [button];
+  }
+  const items = [];
+  const seen = new Set();
+  for (const button of buttons) {
+    const intent = labels.get(button.textContent);
+    if (!intent || seen.has(intent) ||
+        button.getAttribute("aria-describedby") !== entry ||
+        button.childElementCount || button.form) return;
+    if (settings && !button.matches('button.primary[data-a="rebuildIndex"], button.outline[data-a="rebuildIndex"]')) return;
+    seen.add(intent);
+    items.push({ button, intent });
+  }
+  return { text, items };
 }
 
 function visible(node) {
@@ -47,13 +81,14 @@ function visible(node) {
   });
 }
 
-function matchesView(v, event) {
+function matchesView(v, target, event) {
   const pair = controls(v.entry);
+  const current = pair?.items.find(item => item.button === target.button && item.intent === target.intent);
   return bindings.get(v.entry) === v && document.visibilityState === "visible" &&
-    pair?.button === v.button && pair.text === v.text && event.isTrusted &&
-    event.target === v.button && event.composedPath()[0] === v.button &&
-    !event.defaultPrevented && !v.button.matches(":disabled") &&
-    visible(v.button) && visible(v.text);
+    !!current && pair.text === v.text && event.isTrusted &&
+    event.target === target.button && event.composedPath()[0] === target.button &&
+    !event.defaultPrevented && !target.button.matches(":disabled") &&
+    visible(target.button) && visible(v.text);
 }
 
 // 只有浏览器仍在分发原事件且原页面处理函数尚未返回时才能发送。桥接函数被保存也会失效。
@@ -73,15 +108,21 @@ function bindRebuild(entry, session, receive) {
   if (!process.isMainFrame || !process.contextIsolated || !process.sandboxed ||
       !session || typeof session !== "string" || typeof receive !== "function") return;
   const pair = controls(entry);
-  if (!pair) return;
-  const view = { ...pair, entry, session, receive };
+  if (!pair) {
+    bindings.delete(entry);
+    return;
+  }
+  const items = pair.items.map(item => ({ ...item, request: undefined, failed: false }));
+  const view = { text: pair.text, items, entry, session, receive };
   bindings.set(entry, view);
   // 准备答复只归原节点。未就绪的点击不排队，失答不补发。
-  ipcRenderer.invoke("local-rebuild-prepare", entry, session).then(request => {
-    if (bindings.get(entry) !== view || !view.button.isConnected) return;
-    if (typeof request === "string" && request) view.request = request;
-    else view.failed = true;
-  }).catch(() => { view.failed = true; });
+  for (const item of items) {
+    ipcRenderer.invoke("local-rebuild-prepare", entry, session, item.intent).then(request => {
+      if (bindings.get(entry) !== view || !item.button.isConnected) return;
+      if (typeof request === "string" && request) item.request = request;
+      else item.failed = true;
+    }).catch(() => { item.failed = true; });
+  }
 }
 function down(e) {
   pressed = undefined;
@@ -90,8 +131,9 @@ function down(e) {
         (e.key !== "Enter" && e.key !== " ") || e.repeat || e.isComposing ||
         e.altKey || e.metaKey || e.ctrlKey || document.activeElement !== e.target)) return;
   for (const view of bindings.values()) {
-    if (e.target === view.button)
-      pressed = { view, start:e, ready:!!view.request && matchesView(view,e) };
+    const item = view.items.find(x => x.button === e.target);
+    if (item)
+      pressed = { view, item, start: e, ready: !!item.request && matchesView(view, item, e) };
   }
 }
 window.addEventListener("pointerdown", down, true);
@@ -99,33 +141,33 @@ window.addEventListener("keydown", down, true);
 window.addEventListener("keyup", e => {
   // 空格的原生点击在抬键后，回车在按下时。两者都只以随后的真实 click 发出一次。
   if (pressed?.start.type !== "keydown") return;
-  if (e.isTrusted && e.key === " " && pressed.start.key === " " && e.target === pressed.view.button)
+  if (e.isTrusted && e.key === " " && pressed.start.key === " " && e.target === pressed.item.button)
     pressed.release = e;
   else pressed = undefined;
 }, true);
 for (const type of ["blur","pointercancel","pagehide","visibilitychange"])
   window.addEventListener(type, e => {
-    if (type !== "blur" || e.target === window || e.target === pressed?.view.button) pressed = undefined;
+    if (type !== "blur" || e.target === window || e.target === pressed?.item.button) pressed = undefined;
     if (type === "pagehide") bindings.clear();
   }, true);
 window.addEventListener("click", e => {
   const p = pressed;
   pressed = undefined;
   if (!p || !e.isTrusted || e.button !== 0 || p.start.defaultPrevented) return;
-  const v = p.view;
+  const v = p.view, item = p.item;
   if (p.start.type === "pointerdown") {
     if (e.detail < 1 || e.pointerId !== p.start.pointerId) return;
-  } else if (e.detail !== 0 || document.activeElement !== v.button ||
+  } else if (e.detail !== 0 || document.activeElement !== item.button ||
       (p.start.key === " " && (!p.release || p.release.defaultPrevented))) return;
-  const valid = () => e.currentTarget === window && e.eventPhase === Event.CAPTURING_PHASE && matchesView(v,e);
-  if (bindings.get(v.entry) !== v || e.target !== v.button) return;
+  const valid = () => e.currentTarget === window && e.eventPhase === Event.CAPTURING_PHASE && matchesView(v, item, e);
+  if (bindings.get(v.entry) !== v || e.target !== item.button) return;
   if (!p.ready || !valid()) {
     // 已结算的准备失败才可请求重新准备。在途不排队，本次点击仍不给提交函数。
-    v.receive(null, v.failed === true && valid());
+    v.receive(null, item.failed === true && valid());
     return;
   }
   dispatch(v, valid, () => bindings.delete(v.entry),
-    () => ipcRenderer.invoke("local-rebuild-activate", v.entry, v.session, v.request, version));
+    () => ipcRenderer.invoke("local-rebuild-activate", v.entry, v.session, item.request, version, item.intent));
 }, true);
 
 // 入口来源和系统动作均由隔离世界观察，页面不能通过普通参数声明“已点击”。
@@ -359,7 +401,7 @@ contextBridge.exposeInMainWorld("desktop", {
     cmd === "fav" ? favorite(arg, session) :
     cmd === "fileAccess" || fileCommands.has(cmd) ? fileRequest(cmd, arg, session) :
     cmd === "revokeIndex" ? Promise.reject(Error("无此用户操作")) :
-    cmd === "rebuildIndex" ? Promise.reject(Error("请从当前重建入口操作")) :
+    cmd === "rebuildIndex" || cmd === "clearAndRebuild" ? Promise.reject(Error("请从当前重建入口操作")) :
     cmd === "describe"
       ? Promise.reject(Error("请通过文件选择器添加文件"))
       : ipcRenderer.invoke("library", cmd, arg, session),

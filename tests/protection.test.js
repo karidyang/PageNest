@@ -904,7 +904,7 @@ test("回归 3Z13-10：设置页错误在异步状态布局增长后仍自动滚
     getBoundingClientRect: () => ({ top: errBottom - 40, bottom: errBottom - bodyNode.scrollTop }),
   };
   const statusNode = { textContent: "", isConnected: true, hasAttribute: () => false };
-  const dummyEl = { hidden: true, innerHTML: "", textContent: "", nextElementSibling: { disabled: false }, parentElement: { querySelector: () => null, querySelectorAll: () => [] } };
+  const dummyEl = { hidden: true, innerHTML: "", textContent: "", className: "", previousElementSibling: { querySelectorAll: () => [] }, nextElementSibling: { disabled: false }, parentElement: { querySelector: () => null, querySelectorAll: () => [] } };
   const rafs = [];
   let resolveStatus;
   const ctx = {
@@ -923,7 +923,7 @@ test("回归 3Z13-10：设置页错误在异步状态布局增长后仍自动滚
     document: { activeElement: null },
     requestAnimationFrame: (fn) => rafs.push(fn),
     esc: (s) => String(s ?? ""),
-    $: (id) => ({ settingsLibError: errNode, body: bodyNode, privacyStatus: statusNode, cancelPending: dummyEl, untrackedGuide: dummyEl, settingsRebuild: dummyEl, rollbackButton: dummyEl, snapshotTime: dummyEl }[id] || dummyEl),
+    $: (id) => ({ settingsLibError: errNode, body: bodyNode, privacyStatus: statusNode, privacyBadge: dummyEl, privacyActions: dummyEl, privacyDetailsBody: dummyEl, settingsRebuild: dummyEl, rollbackButton: dummyEl, snapshotTime: dummyEl }[id] || dummyEl),
     timer: null,
     settingsView: null,
     lookupToken: 0,
@@ -935,6 +935,7 @@ test("回归 3Z13-10：设置页错误在异步状态布局增长后仍自动滚
     bindUpload() {},
     bindRebuildControl() {},
     updatingIndex: () => false,
+    validProgress: () => true,
     indexProgress: () => "已计入 0/0",
     indexIssues: () => ({ summary: "0 项异常" }),
     revealRebuild() {},
@@ -957,7 +958,8 @@ test("回归 3Z13-10：设置页错误在异步状态布局增长后仍自动滚
   vm.runInNewContext(
     [
       slice(actionsSrc, "const pc =", "let modelCache;"),
-      slice(rendererSrc, "function refreshSettingsStatus(", "function go("),
+      slice(rendererSrc, "function fmtCacheSize(", "function settingsPage("),
+      slice(rendererSrc, "function buildPrivacyState(", "function go("),
       slice(rendererSrc, "function go(", "let dialogRound = 0;"),
       "device.lib = { path: '/lib' }; settings = { id: 'lib-1', rev: 1 }; accessToken = 'tok-1';",
       "this.getPendingScroll = () => pendingLibErrorScroll;",
@@ -968,14 +970,14 @@ test("回归 3Z13-10：设置页错误在异步状态布局增长后仍自动滚
   assert(scrollCalls >= 1);
   assert(errNode.getBoundingClientRect().bottom <= bodyBottom, "初始渲染即应滚入视口底边");
   assert.equal(ctx.getPendingScroll(), true, "等待异步 indexStatus 结算");
-  // Simulate async indexStatus growing #privacyStatus & unhiding #untrackedGuide, pushing #settingsLibError down by 77px!
+  // Simulate async indexStatus growing privacy card layout, pushing #settingsLibError down by 77px!
   errBottom += 77;
   assert(errNode.getBoundingClientRect().bottom > bodyBottom);
   resolveStatus({ data: { paused: true, untracked: true, done: 0, total: 0, errors: [], cache: "/c", size: 0 } });
   await new Promise((r) => setImmediate(r));
   for (const fn of rafs.splice(0)) fn();
   assert.equal(ctx.getPendingScroll(), false);
-  assert(errNode.getBoundingClientRect().bottom <= bodyBottom, "异步布局稳定后底边必须完全落入视口内");
+  assert(errNode.getBoundingClientRect().bottom <= bodyBottom - 12, "异步布局稳定后底边必须留足余量完全落入视口内");
 });
 
 test("回归 3Z13-11：在用已登记 .DS_Store 与无扩展名附件重建索引零隔离，缺失与篡改仍严格拒绝", async (t) => {

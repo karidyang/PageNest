@@ -1448,15 +1448,20 @@ test("助手询问、取消与正式请求不能混用命令或落点", () => {
 async function cancellationStatus(c) {
   const { data } = await c.call("indexStatus");
   const renderer = readFileSync(join(__dirname, "..", "renderer.js"), "utf8");
-  const button = {};
+  const ctx = {
+    r: data,
+    esc: (s) => String(s ?? ""),
+    validProgress: () => true,
+    indexIssues: () => ({ summary: "" }),
+  };
   vm.runInNewContext(
-    renderer.slice(
-      renderer.indexOf("cancelPending.hidden = r.awaiting"),
-      renderer.indexOf(";", renderer.indexOf("cancelPending.hidden = r.awaiting")) + 1,
-    ),
-    { cancelPending: button, r: data },
+    renderer.slice(renderer.indexOf("function fmtCacheSize("), renderer.indexOf("function settingsPage(")) +
+      "\n" +
+      renderer.slice(renderer.indexOf("function buildPrivacyState("), renderer.indexOf("function refreshSettingsStatus(")) +
+      "\nthis.ui = buildPrivacyState(r, null);",
+    ctx,
   );
-  return { shown: !button.hidden, paused: data.paused };
+  return { shown: ctx.ui.actionsHtml.includes('data-a="cancelPending"'), paused: data.paused };
 }
 for (const cmd of ["pauseIndex", "clearIndex", "cancelPending"]) {
   test(cmd + " 取消已提交，退役二刷和重发均拒时不能提供空令牌", async () => {
@@ -4935,42 +4940,27 @@ test("回归 3Z9-7：撤权停建仍返回精确单键停用应答，preload 过
   assert.deepEqual(buttons.map((b) => b.disabled), [true, true, true]);
 });
 
-test("回归 3Z9-8：设置页旧库 untracked 且非 firstIndex 时置灰重建并高亮清空，firstIndex 保持启用且保留 controls 结构", async () => {
+test("回归 3Z9-8：设置页极简状态机对 untracked/firstIndex/cleared 仅展示单主按钮且保留 preload 隔离手势与 35 字授权校验", async () => {
   const rendererSrc = readFileSync(join(__dirname, "..", "renderer.js"), "utf8");
   const preloadSrc = readFileSync(join(__dirname, "..", "preload.js"), "utf8");
-  assert.match(rendererSrc, /id="untrackedGuide" hidden>请先确认清空本库缓存，再重建索引。/);
-  assert.match(preloadSrc, /text\.parentElement\.children\.length !== 2/);
-  const settingsPageFn = rendererSrc.slice(rendererSrc.indexOf("function settingsPage()"), rendererSrc.indexOf("function go("));
-  assert.match(settingsPageFn, /id="untrackedGuide" hidden[\s\S]*rebuildControl\("settingsRebuild", "primary"\)/);
-  assert.match(settingsPageFn, /rebuildControl\("settingsRebuild", "primary"\)/);
+  assert.match(preloadSrc, /仅在本机离线建立搜索索引，重开自动续建；向 AI 发送内容仍需单独勾选。/);
+  assert.match(preloadSrc, /event\.isTrusted/);
+  assert.match(preloadSrc, /elementFromPoint/);
+  assert.match(rendererSrc, /<details class="privacy-details" id="privacyDetails"><summary>查看索引位置与格式说明<\/summary>/);
 
   const runStatus = async (statusReply) => {
-    const classSet = new Set(["outline"]);
-    const clearBtn = {
-      hidden: false,
-      classList: {
-        toggle(cls, on) { if (on) classSet.add(cls); else classSet.delete(cls); },
-        has(cls) { return classSet.has(cls); },
-      },
-    };
-    const rebuildBtn = { disabled: false };
-    const guide = { hidden: true };
     const nodes = {
       privacyStatus: { isConnected: true, textContent: "", hasAttribute: () => false },
-      cancelPending: {
-        hidden: true,
-        parentElement: {
-          querySelector: (s) => (s.includes("clearIndex") ? clearBtn : null),
-          querySelectorAll: () => [clearBtn],
-        },
-      },
-      untrackedGuide: guide,
-      settingsRebuild: { nextElementSibling: rebuildBtn },
+      privacyBadge: { textContent: "", className: "" },
+      privacyActions: { innerHTML: "" },
+      privacyDetailsBody: { innerHTML: "" },
+      settingsRebuild: { previousElementSibling: { querySelectorAll: () => [] } },
       rollbackButton: { innerHTML: "", hidden: true },
       snapshotTime: { textContent: "", hidden: true },
     };
     const box = {
       $: (id) => nodes[id],
+      esc: (s) => String(s ?? ""),
       settingsView: undefined,
       accessToken: "s", indexGeneration: 1, settings: { id: "lib", rev: 1 },
       device: { lib: { path: "/tmp/lib" } }, page: "settings", switching: false,
@@ -4982,27 +4972,34 @@ test("回归 3Z9-8：设置页旧库 untracked 且非 firstIndex 时置灰重建
       revealRebuild: () => {}, btn: () => "", call: async () => statusReply,
     };
     vm.runInNewContext(
-      rendererSrc.slice(rendererSrc.indexOf("function refreshSettingsStatus()"), rendererSrc.indexOf("function go(")) +
+      rendererSrc.slice(rendererSrc.indexOf("function fmtCacheSize("), rendererSrc.indexOf("function settingsPage(")) +
+        "\n" +
+        rendererSrc.slice(rendererSrc.indexOf("function buildPrivacyState("), rendererSrc.indexOf("function go(")) +
         "\nthis.refreshSettingsStatus = refreshSettingsStatus;",
       box,
     );
     await box.refreshSettingsStatus();
-    return { guide, rebuildBtn, clearBtn };
+    return {
+      badge: nodes.privacyBadge.textContent,
+      summary: nodes.privacyStatus.textContent,
+      actions: nodes.privacyActions.innerHTML,
+      details: nodes.privacyDetailsBody.innerHTML,
+    };
   };
 
   const adopted = await runStatus({ untracked: true, firstIndex: false, awaiting: false, paused: true, cache: "/c", size: 0, errors: [] });
-  assert.equal(adopted.rebuildBtn.disabled, true);
-  assert.equal(adopted.guide.hidden, false);
-  assert.equal(adopted.clearBtn.classList.has("primary"), true);
-  assert.equal(adopted.clearBtn.classList.has("outline"), false);
+  assert.equal(adopted.badge, "未开启");
+  assert.match(adopted.actions, /开启并建立索引/);
+  assert.doesNotMatch(adopted.actions, /pauseIndex|clearIndex/);
+  assert.match(adopted.details, /\/c/);
 
-  const fresh = await runStatus({ untracked: true, firstIndex: true, awaiting: false, paused: false, cache: "/c", size: 0, errors: [] });
-  assert.equal(fresh.rebuildBtn.disabled, false);
-  assert.equal(fresh.guide.hidden, true);
-  assert.equal(fresh.clearBtn.classList.has("outline"), true);
+  const fresh = await runStatus({ untracked: false, firstIndex: true, awaiting: false, paused: true, cache: "/c", size: 0, errors: [] });
+  assert.equal(fresh.badge, "未开启");
+  assert.match(fresh.actions, /开启搜索索引/);
+  assert.doesNotMatch(fresh.actions, /pauseIndex|clearIndex/);
 
   const cleared = await runStatus({ untracked: false, firstIndex: false, awaiting: false, paused: true, cache: "/c", size: 0, errors: [] });
-  assert.equal(cleared.rebuildBtn.disabled, false);
-  assert.equal(cleared.guide.hidden, true);
-  assert.equal(cleared.clearBtn.classList.has("outline"), true);
+  assert.equal(cleared.badge, "已停建");
+  assert.match(cleared.actions, /重新建立索引/);
+  assert.doesNotMatch(cleared.actions, /pauseIndex|clearIndex/);
 });

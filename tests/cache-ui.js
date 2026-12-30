@@ -29,8 +29,8 @@ async function launch(round, work) {
         if (
           !globalThis.clearOnce ||
           o.signal?.aborted ||
-          o.message !== "清空本库索引并停止建索引？" ||
-          o.detail !== "原件与备份保留。显式重建后才恢复。" ||
+          o.message !== "清空本库缓存并停止建索引？" ||
+          o.detail !== "清空后将停止建索引，重启不会自动恢复。原件与备份保留，不擦除系统快照。" ||
           o.defaultId !== 0 ||
           o.cancelId !== 0 ||
           JSON.stringify(o.buttons) !== JSON.stringify(["取消", "确认"])
