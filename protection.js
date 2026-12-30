@@ -22,7 +22,33 @@ const {
   identity,
   outsideLibraries,
   stream,
+  isBenignMacMeta: libraryIsBenignMacMeta,
+  filteredEntries: libraryFilteredEntries,
 } = require("./library");
+const isBenignMacMeta =
+  libraryIsBenignMacMeta ||
+  (async (dir, name) => {
+    if (process.platform !== "darwin" || name !== ".DS_Store") return false;
+    try {
+      const st = await metadata.lstat(join(dir, name), { bigint: true });
+      return st.isFile() && !st.isSymbolicLink() && BigInt(st.nlink) === 1n;
+    } catch (e) {
+      if (e && e.code === "ENOENT") return false;
+      throw e;
+    }
+  });
+const filteredEntries =
+  libraryFilteredEntries ||
+  (async (dir) => {
+    const names = await metadata.readdir(dir);
+    if (process.platform !== "darwin") return names;
+    const kept = [];
+    for (const n of names) {
+      if (await isBenignMacMeta(dir, n, true)) continue;
+      kept.push(n);
+    }
+    return kept;
+  });
 
 const digest = (v) =>
   createHash("sha256").update(JSON.stringify(v)).digest("hex");
@@ -545,6 +571,111 @@ function histories(db) {
     });
   }
 }
+function sanitizeEntryName(name) {
+  const cleaned = String(name)
+    .replace(/[\\/]/g, "")
+    .replace(/[\x00-\x1f\x7f]/g, (c) =>
+      c === "\r" ? "\\r" : c === "\n" ? "\\n" : "",
+    );
+  return cleaned.length > 36
+    ? cleaned.slice(0, 33) + "…"
+    : cleaned || "(未命名项)";
+}
+function summarizeNames(names) {
+  const shown = names.slice(0, 3).map((n) => "「" + sanitizeEntryName(n) + "」");
+  return shown.join("、") + (names.length > 3 ? "等共 " + names.length + " 项" : "");
+}
+async function inspectEntryKind(parentDir, name) {
+  const p = join(parentDir, name);
+  const st = await metadata.lstat(p, { bigint: true });
+  if (
+    st.isSymbolicLink() ||
+    (st.isFile() && BigInt(st.nlink) !== 1n) ||
+    (!st.isFile() && !st.isDirectory()) ||
+    name === ".DS_Store"
+  )
+    return "link";
+  if (
+    /\.(tmp|bak|wal|shm|journal|lock)$/i.test(name) ||
+    /^\.lock$/i.test(name) ||
+    /^待核对-/.test(name)
+  )
+    return "pending";
+  if (/^\._/.test(name) || name === ".localized" || name === "Icon\r")
+    return "system";
+  if (st.isDirectory()) {
+    const inner = await filteredEntries(p, true);
+    if (inner.length === 0) return "emptyDir";
+    return "extra";
+  }
+  return "extra";
+}
+async function describeUnexpectedEntries(parentDir, names, layer, missingCount = 0) {
+  const links = [],
+    pending = [],
+    extra = [],
+    system = [],
+    emptyDirs = [];
+  for (const name of names) {
+    const kind = await inspectEntryKind(parentDir, name);
+    if (kind === "link") links.push(name);
+    else if (kind === "pending") pending.push(name);
+    else if (kind === "system") system.push(name);
+    else if (kind === "emptyDir") emptyDirs.push(name);
+    else extra.push(name);
+  }
+  const suffix = missingCount > 0 ? "；同时缺少 " + missingCount + " 个已登记附件子目录" : "";
+  if (links.length)
+    return (
+      "资料库" +
+      layer +
+      "存在符号链接、硬链接或异常项（" +
+      summarizeNames(links) +
+      "），已拒绝打开" +
+      suffix +
+      "。请检查来源并在库外核对后重试。"
+    );
+  if (pending.length)
+    return (
+      "资料库" +
+      layer +
+      "存在未完成写入或待核对残留（" +
+      summarizeNames(pending) +
+      "）" +
+      suffix +
+      "。请回原版本核对或保留现场，切勿直接覆盖或强制打开。"
+    );
+  if (extra.length)
+    return (
+      "资料库" +
+      layer +
+      "存在未知或未决的非拾页管理额外文件、旧缓存或嵌套备份（" +
+      summarizeNames(extra) +
+      "）" +
+      suffix +
+      "。资料库目录仅应保留 library.json 与 files 目录，请先将无关项移出库外再重试。"
+    );
+  const cat2 = [...system, ...emptyDirs];
+  if (layer === " files 目录" && emptyDirs.length)
+    return (
+      "资料库" +
+      layer +
+      "存在系统隐藏文件或空/仅含 .DS_Store 的残留附件子目录（" +
+      summarizeNames(cat2) +
+      "）" +
+      suffix +
+      "。请先在文件管理器中核实其中无业务文件后移出，再重新打开资料库。"
+    );
+  return (
+    "资料库" +
+    layer +
+    "存在系统隐藏文件（" +
+    summarizeNames(cat2) +
+    "）" +
+    suffix +
+    "。请先在文件管理器中核实不含业务文件后移出，再重新打开资料库。"
+  );
+}
 async function inspect(root, name = "backup.json", clean = true) {
   const rid = await rootId(root),
     manifest = join(root, name),
@@ -565,18 +696,67 @@ async function inspect(root, name = "backup.json", clean = true) {
   const base = join(root, "files"),
     folder = await rootId(base),
     entries = [];
-  if (clean)
-    ensure(
-      (await metadata.readdir(root)).every((x) =>
-        [name, "files", ".DS_Store"].includes(x),
-      ) && (await metadata.readdir(base)).length === files.length,
-      "目录存在未知或未决文件",
-    );
+  if (clean) {
+    const rootEntries = await filteredEntries(root, true);
+    const unexpectedRoot = rootEntries.filter((x) => x !== name && x !== "files");
+    if (unexpectedRoot.length)
+      throw Error(await describeUnexpectedEntries(root, unexpectedRoot, "根目录"));
+    const baseEntries = await filteredEntries(base, true);
+    const expectedKeys = new Set(files.map((f) => f.key));
+    const actualKeys = new Set(baseEntries);
+    const unexpectedBase = baseEntries.filter((x) => !expectedKeys.has(x));
+    const missingBase = files.filter((f) => !actualKeys.has(f.key));
+    if (unexpectedBase.length)
+      throw Error(
+        await describeUnexpectedEntries(base, unexpectedBase, " files 目录", missingBase.length),
+      );
+    if (missingBase.length)
+      throw Error(
+        "资料库 files 目录缺少已登记附件子目录（" +
+          summarizeNames(missingBase.map((f) => f.name)) +
+          "）。请检查磁盘连接或从备份核对恢复。",
+      );
+  }
   for (const f of files) {
     const dir = join(base, f.key),
       id = await rootId(dir);
-    if (clean)
-      ensure((await metadata.readdir(dir)).length === 1, "附件目录有额外文件");
+    if (clean) {
+      const rawSubEntries = await metadata.readdir(dir);
+      if (!rawSubEntries.includes(f.name))
+        throw Error(
+          "附件子目录缺少已登记文件（" +
+            summarizeNames([f.name]) +
+            "）。请检查磁盘连接或从备份核对恢复。",
+        );
+      const extras = [];
+      for (const extraName of rawSubEntries) {
+        if (extraName === f.name) continue;
+        if (await isBenignMacMeta(dir, extraName, true)) continue;
+        extras.push(extraName);
+      }
+      if (extras.length) {
+        const linkExtras = [];
+        for (const extraName of extras) {
+          if ((await inspectEntryKind(dir, extraName)) === "link")
+            linkExtras.push(extraName);
+        }
+        if (linkExtras.length)
+          throw Error(
+            "附件子目录（" +
+              sanitizeEntryName(f.name) +
+              "）存在符号链接、硬链接或异常项（" +
+              summarizeNames(linkExtras) +
+              "），已拒绝打开。请检查来源并仅保留原登记附件后重试。",
+          );
+        throw Error(
+          "附件子目录（" +
+            sanitizeEntryName(f.name) +
+            "）存在额外文件（" +
+            summarizeNames(extras) +
+            "），已拒绝打开。请核实后仅保留原登记附件再重试。",
+        );
+      }
+    }
     entries.push([f.key, id, await verified(join(dir, f.name), f)]);
   }
   ensure(
@@ -843,7 +1023,7 @@ async function upgrade(source, parent, p, authorize, witness) {
   await local(source);
   await local(parent);
   await outsideLibraries(parent);
-  ensure(!(await metadata.readdir(parent)).length, "请选择独立空目标");
+  ensure(!(await filteredEntries(parent, true)).length, "请选择独立空目标");
   const proof = await inspect(source),
     { db } = proof;
   ensure(

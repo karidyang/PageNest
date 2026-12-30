@@ -10,6 +10,8 @@ let accessToken,
   saving = false,
   setup,
   pick,
+  libraryActionError = "",
+  pendingLibErrorScroll = false,
   loading = new WeakMap();
 const gb = (n) => (n / 1073741824).toFixed(1) + " GB";
 const btn = (cmd, label, cls = "outline") =>
@@ -49,6 +51,8 @@ const call = async (cmd, arg, session = accessToken) => {
 async function switchLibrary(cmd, arg) {
   if (switching) return;
   if (modal === "capture") return msg("请先保存或取消当前收集");
+  libraryActionError = "";
+  pendingLibErrorScroll = false;
   switching = true;
   recycling = null;
   // 等真实交接结果再决定撤销提示的归属，原十秒计时不暂停。
@@ -78,13 +82,61 @@ async function switchLibrary(cmd, arg) {
     else frozen.button.disabled = false;
   }
   if (!reply.data && modal === "search") lookup();
-  if (!reply.data && page === "settings") render();
   if (reply.error && frozen && timer === frozen && !frozen.button.disabled) {
     // 原记录仍有效时让失败原因与撤销按钮共存，不经通用报错替换整条提示。
+    if (page === "settings") render();
     $("toast").prepend(reply.error + " · ");
     return;
   }
+  if (reply.error) {
+    if (modal === "setup" || page === "settings") {
+      showLibraryError(reply.error);
+      return;
+    }
+  }
+  if (!reply.data && page === "settings") render();
   ready(unwrap(reply));
+}
+function revealSettingsLibError() {
+  const err = $("settingsLibError");
+  if (!err || modal) return;
+  err.scrollIntoView?.({ block: "end", inline: "nearest" });
+  const body = $("body");
+  if (
+    body &&
+    typeof err.getBoundingClientRect === "function" &&
+    typeof body.getBoundingClientRect === "function"
+  ) {
+    const er = err.getBoundingClientRect(),
+      br = body.getBoundingClientRect();
+    if (er.bottom > br.bottom)
+      body.scrollTop += Math.ceil(er.bottom - br.bottom) + 12;
+  }
+}
+function showLibraryError(text) {
+  libraryActionError = String(text || "");
+  if (modal === "setup" && typeof setupDialog === "function") {
+    pendingLibErrorScroll = false;
+    setupDialog();
+    return;
+  }
+  if (page === "settings" && typeof render === "function") {
+    pendingLibErrorScroll = true;
+    render();
+    revealSettingsLibError();
+    if (typeof requestAnimationFrame === "function")
+      requestAnimationFrame(() => revealSettingsLibError());
+    return;
+  }
+  if (typeof openDialog === "function") {
+    openDialog(
+      "warning",
+      "资料库操作失败",
+      '<p class="liberr" role="alert">' + esc(libraryActionError) + "</p>" + btn("close", "知道了"),
+    );
+    return;
+  }
+  msg(libraryActionError);
 }
 let migrationToken;
 desktop.migration((token, state) => {
@@ -136,6 +188,8 @@ function persist() {
 }
 function ready(s) {
   if (!s || s.indexGeneration < indexGeneration) return;
+  libraryActionError = "";
+  pendingLibErrorScroll = false;
   if (!s.db) {
     setup = s;
     render();
@@ -201,12 +255,17 @@ function setupDialog() {
   openDialog(
     "setup",
     "创建" + device.label + "本机资料库",
-    '<p class="small intro">请选择本地文件夹。资料和附件都保存在这里，不上传。</p>' +
+    '<div class="setup-brand"><img class="setup-brand-mark" src="assets/svg/pagenest-logo-mark-fullbleed.svg" width="32" height="32" alt="" aria-hidden="true" draggable="false"><p class="small intro">请选择本地文件夹。资料和附件都保存在这里，不上传。</p></div>' +
       (setup.error
         ? '<p class="liberr">' +
           esc(setup.error) +
           "</p>" +
           btn("start", "重试")
+        : "") +
+      (libraryActionError
+        ? '<p class="liberr" id="setupActionError" role="alert">' +
+          esc(libraryActionError) +
+          "</p>"
         : "") +
       option(false, setup, "~/拾页资料库（推荐）") +
       option(true, pick, "选择其他空目录…") +
@@ -453,10 +512,12 @@ async function extra(cmd, x) {
       capture(null, -1, "", [], 0, 3);
       break;
     case "choose":
+      libraryActionError = "";
       pick = (await call("choose")) || pick;
       setupDialog();
       break;
     case "default":
+      libraryActionError = "";
       pick = null;
       setupDialog();
       break;
@@ -484,8 +545,14 @@ async function extra(cmd, x) {
       break;
     }
     case "backup": {
-      const s = await call(cmd);
-      if (s) msg(s);
+      libraryActionError = "";
+      if (page === "settings") render();
+      try {
+        const s = await call(cmd);
+        if (s) msg(s);
+      } catch (e) {
+        showLibraryError(e.message);
+      }
       break;
     }
     case "restoreTo": {
