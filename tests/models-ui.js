@@ -84,14 +84,18 @@ const { Library, atomic } = require("../library");
     await click("modelList");
     await w.selectOption("#localModels", "mock");
     await click("saveModels");
-    await waitText("#modelState", "已保存");
+    await waitText("#toast", "已保存");
+    await w.waitForSelector(".form-models", { state: "detached" });
+    await click("models");
     await click("modelTest");
     await waitText("#modelState", "连接成功");
     await w.selectOption("#provider", "api");
     await w.fill("#endpoint", base + "/v1");
     await w.fill("#modelName", "mock");
     await click("saveModels");
-    await waitText("#modelState", "已保存");
+    await waitText("#toast", "已保存");
+    await w.waitForSelector(".form-models", { state: "detached" });
+    await click("models");
     await click("modelTest");
     await waitText("#modelState", "连接成功");
     await click("close");
@@ -171,9 +175,9 @@ console.log(adapter==="codex"?JSON.stringify({type:"item.completed",item:{type:"
       }
       if (adapter === "custom") await w.fill("#modelName", "mock");
       await click("saveModels");
-      await waitText("#modelState", "已保存");
+      await waitText("#toast", "已保存");
+      await w.waitForSelector(".form-models", { state: "detached" });
       if (adapter !== "custom") {
-        await click("close");
         await app.close();
         await launch();
         await click("models");
@@ -186,6 +190,8 @@ console.log(adapter==="codex"?JSON.stringify({type:"item.completed",item:{type:"
             await w.inputValue("#proxyUrl"),
             "http://127.0.0.1:8765",
           );
+      } else {
+        await click("models");
       }
       await click("modelTest");
       await waitText("#modelState", "连接成功");
@@ -223,7 +229,9 @@ console.log(adapter==="codex"?JSON.stringify({type:"item.completed",item:{type:"
     assert.equal(await w.inputValue("#provider"), "cli");
     await w.selectOption("#provider", "off");
     await click("saveModels");
-    await waitText("#modelState", "已保存");
+    await waitText("#toast", "已保存");
+    await w.waitForSelector(".form-models", { state: "detached" });
+    await click("models");
     await w.evaluate(() => {
       window.confirm = () => true;
     });
