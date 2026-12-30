@@ -89,6 +89,12 @@ static bool stamped(const S&s,const char *want){
           (long long)s.st_size,mt,ct);
  return n>=0&&(size_t)n<sizeof b&&priv(s,false)&&!strcmp(want,b);
 }
+static bool isAppBundleDir(const char* name){
+ const size_t n=strlen(name);
+ if(n<=4)return false;
+ const char* e=name+n-4;
+ return e[0]=='.'&&(e[1]=='a'||e[1]=='A')&&(e[2]=='p'||e[2]=='P')&&(e[3]=='p'||e[3]=='P');
+}
 // 不经字符串回退。每一层都从已经核过的父描述符相对打开。
 static int walk(const char*p,bool restricted,S& s){
  if(!user()||p[0]!='/'||!p[1]||p[strlen(p)-1]=='/'||strstr(p,"//"))return -1;
@@ -96,12 +102,17 @@ static int walk(const char*p,bool restricted,S& s){
  const int opts=O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC;
  int fd=open("/",opts);if(fd<0)return -1;
  char *next=path+1,*part;
+ bool inBundle=false;
  while((part=strsep(&next,"/"))){
+  if(!restricted&&isAppBundleDir(part))inBundle=true;
   S t={},u={};int child=leaf(part)?openat(fd,part,opts):-1;
   bool sticky=part==path+9&&!strncmp(path+1,"private",7)&&!strcmp(part,"tmp");
+  // 非私有路径仅对 .app 包外祖先放宽组写位 0020（兼容 /Applications 与外置卷 0775），
+  // 严格拒绝所有人可写 0002；包自身（*.app）、包内目录与目标叶子继续禁止 0022。
+  bool allowGroupWrite=!restricted&&next&&!inBundle;
   bool ok=child>=0&&fstat(child,&s)==0&&fstatat(fd,part,&t,AT_SYMLINK_NOFOLLOW)==0&&
     same(s,t)&&S_ISDIR(s.st_mode)&&s.st_ino&&(!s.st_uid||s.st_uid==getuid())&&
-    (!(s.st_mode&0022)||(sticky&&!s.st_uid&&(s.st_mode&S_ISVTX)))&&
+    (!(s.st_mode&(allowGroupWrite?0002:0022))||(sticky&&!s.st_uid&&(s.st_mode&S_ISVTX)))&&
     (next||!restricted||priv(s,true))&&fstat(child,&u)==0&&same(s,u);
   if(close(fd)||!ok){if(child>=0)close(child);return -1;}
   fd=child;

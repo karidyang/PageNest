@@ -2623,6 +2623,83 @@ async function libraryRequest(e, cmd, arg, session, action) {
     }
   }
 }
+/* BOOT_ERROR_HELPERS_START */
+function sanitizeBootReason(error) {
+  const raw = String(error?.message || error || "")
+    .split(/\r?\n/)[0]
+    .trim();
+  if (!raw) return "";
+  if (/codesign/i.test(raw)) return "代码签名校验未通过";
+  const cleaned = raw
+    .replace(/\/[^\s"'<>|()（）]+/g, "")
+    .replace(/\b[a-f0-9]{32,}\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  return cleaned.length > 80 ? cleaned.slice(0, 80) + "…" : cleaned;
+}
+function formatBootError(error) {
+  const raw = String(error?.message || error || "").split(/\r?\n/)[0].trim();
+  const brief = sanitizeBootReason(error);
+  const title = "拾页无法启动";
+  if (/目录核验|配置目录|系统支持目录|用户主目录|环境改向|控制根冲突|路径不规范|发行目录|权限|属主|私有实体|目录参数|目录锚|祖先实体|用户或掩码|EACCES|EPERM/i.test(raw)) {
+    return {
+      category: "path",
+      title,
+      detail:
+        "应用安装路径或个人配置目录未通过本地安全核验" +
+        (brief ? "（" + brief + "）" : "") +
+        "。\n\n请将「拾页.app」移至「应用程序」（/Applications）或个人目录 ~/Applications，避免放在所有人可写（如 0777）目录或放宽应用包自身权限后重试。",
+    };
+  }
+  if (/清单|摘要|签名|原生模块|发行身份|发行锚|自构建|封签|凭据|安装历史|模式异常|固定模式|数据库核验|控制库|安装未就绪|登记失配|codesign|ORDER_NATIVE|安装证明/i.test(raw)) {
+    return {
+      category: "integrity",
+      title,
+      detail:
+        "应用文件完整性或代码签名校验未通过" +
+        (brief ? "（" + brief + "）" : "") +
+        "，安装包可能不完整、被修改或损坏。\n\n请重新解压或按 README.md 重新构建「拾页.app」后再打开。",
+    };
+  }
+  return {
+    category: "generic",
+    title,
+    detail:
+      "启动安全初始化失败" +
+      (brief ? "（" + brief + "）" : "") +
+      "。\n\n请检查应用安装位置权限，或重新解压「拾页.app」后再试。",
+  };
+}
+function handleBootFailure(error, deps = {}) {
+  const formatted = formatBootError(error);
+  const ppid = deps.ppid !== undefined ? deps.ppid : process.ppid;
+  const env = deps.env !== undefined ? deps.env : process.env;
+  const stderrWrite =
+    deps.stderrWrite ||
+    ((msg) => {
+      try {
+        process.stderr.write(msg);
+      } catch {}
+    });
+  const showErrorBox =
+    deps.showErrorBox ||
+    ((t, d) => {
+      try {
+        dialog.showErrorBox(t, d);
+      } catch {}
+    });
+  const exitFn = deps.exit || ((code) => app.exit(code));
+  stderrWrite(
+    `[拾页启动失败] ${formatted.title}：${formatted.detail.replace(/\n+/g, " ")}\n`,
+  );
+  if (ppid === 1 && !env?.ELECTRON_RUN_AS_NODE) {
+    showErrorBox(formatted.title, formatted.detail);
+  }
+  exitFn(1);
+  return formatted;
+}
+/* BOOT_ERROR_HELPERS_END */
 app.commandLine.appendSwitch("disable-background-networking");
 if (!app.requestSingleInstanceLock()) app.quit();
 else
@@ -2630,7 +2707,7 @@ else
     content = new ContentIndex(app.getPath("userData"));
     config = app.getPath("userData");
     try { installer.boot(config); }
-    catch { app.quit(); return; }
+    catch (err) { handleBootFailure(err); return; }
     content.installPublisher(() => {
       models?.cancel();
       if (lib && win && !win.isDestroyed() && !win.webContents.isDestroyed())

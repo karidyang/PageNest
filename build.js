@@ -10,7 +10,7 @@ const zipDigest = "4b70082b29acbb746d1a0d4f20290ca7f988f2c07a29a2082b2b3b88bac79
 const appIcon = "assets/macos/PageNest.icns";
 const appIconDigest = "ca963703daaa82e23dba4c2d81ba81afb83cf1b2d926724252ccd1d7511cd9ef";
 const nativeSource = "order-native.mm";
-const nativeSourceDigest = "4b387a9cb921edce09e5b213273fb123aae895777c942714ed5869d28bb57e8b";
+const nativeSourceDigest = "04f956f5d114fe495b6dc2102a0e891c4e723c5c95d7a7789b85469c86833b63";
 // 只打包运行文件，防止本地测试资料和构建缓存随应用分发。
 const include = [
   "main.js",
@@ -201,7 +201,7 @@ const originals = new Map(Object.entries({
   "ledger.cjs": "be3fffc6a94e19fad435fe095a7e0d4917ca5a78642793c9d755768cc7cdb38a",
   "library.js": "e26ae9bd9a4dc396ac3f55133712160fb9a980752377706609260188000534f2",
   "local-files.cjs": "aa46c2c728d91ce28e583414c915226d1675233c8b96f7ee9e6344f47f224fd0",
-  "main.js": "c99026b049fa37ebdeaee6661e87e5b307686a4d7edda15a9f3c925f8393f6ec",
+  "main.js": "5d4b95f634efff66aa1f2204cd3c8a938c1fe4e489c942c3292b6f5381476bd7",
   "migration.js": "24a187a46d42ffbbcb43d47308493e298f65eaf83eedb1522009e16d648ee1ac",
   "model-cli.js": "7c2a8728e937018e8a9459c908a43322bcd975fb7a2ff7020f2c4682ec9c52cf",
   "model-ui.js": "7ecc0c75067c8ca11059270ba72a341e03d6ee3eeeb42a0d0d99b8c7654c0ae0",
