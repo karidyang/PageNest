@@ -60,14 +60,10 @@
   function splitLockedExt(fileName) {
     const raw = String(fileName || "");
     const dot = raw.lastIndexOf(".");
-    if (dot <= 0 || dot === raw.length - 1) {
-      return { stem: raw, ext: "" };
+    if (dot > 0 && dot < raw.length - 1) {
+      return { stem: raw.slice(0, dot), ext: raw.slice(dot).toLowerCase() };
     }
-    const ext = raw.slice(dot).toLowerCase();
-    if (!/^\.[a-z0-9]{1,12}$/.test(ext)) {
-      return { stem: raw, ext: "" };
-    }
-    return { stem: raw.slice(0, dot), ext };
+    return { stem: raw, ext: "" };
   }
 
   function composeLockedFileName(stemInput, lockedExt) {
@@ -152,8 +148,13 @@
               errs.push(`「${fp.beforeName}」：${chk.reason}`);
               continue;
             }
-            if (locked && !finalName.toLowerCase().endsWith(locked)) {
-              errs.push(`「${fp.beforeName}」：扩展名 ${locked} 已锁定，不可更改`);
+            const actualExt = splitLockedExt(finalName).ext;
+            if (actualExt !== locked) {
+              errs.push(
+                locked
+                  ? `「${fp.beforeName}」：扩展名 ${locked} 已锁定，不可更改`
+                  : `「${fp.beforeName}」：原文件无扩展名，不可新增扩展名`,
+              );
               continue;
             }
           }
@@ -305,7 +306,11 @@
     const m = (f.original || f.name).match(/(20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])/);
     const prefix = m ? m[1] + m[2] + m[3] : dateStr;
     const core = splitLockedExt(f.name).stem.replace(/[^\p{L}\p{N}_-]+/gu, "").slice(0, 12) || "资料示例";
-    return `${f.name} → ${prefix}_${firstLabel}_${core}${ext}`;
+    const sampleName = `${prefix}_${firstLabel}_${core}${ext}`;
+    if (utf8Bytes(sampleName) > MAX_UTF8_FILENAME_BYTES) {
+      return `${f.name}（扩展名过长，保留原文件名）`;
+    }
+    return `${f.name} → ${sampleName}`;
   }
 
   function getActiveTemplateFolders(state) {
@@ -958,9 +963,12 @@
           row.files.forEach((fp, fIdx) => {
             const locked = splitLockedExt(fp.beforeName);
             const curParts = splitLockedExt(fp.afterName);
-            const stemVal = locked.ext && fp.afterName.toLowerCase().endsWith(locked.ext)
-              ? fp.afterName.slice(0, -locked.ext.length)
-              : curParts.stem;
+            const stemVal =
+              locked.ext && curParts.ext === locked.ext
+                ? curParts.stem
+                : locked.ext && fp.afterName.toLowerCase().endsWith(locked.ext)
+                  ? fp.afterName.slice(0, -locked.ext.length)
+                  : curParts.stem;
             html += '<div class="org-file-line">';
             html +=
               '<span class="org-file-orig small" title="' +
@@ -1179,7 +1187,7 @@
         updateLiveValidationInPlace();
       } else if (kind === "file") {
         const fp = row.files?.[Number(fIdxStr)];
-        if (!fp || fp.blockedByPending) return;
+        if (!fp || fp.blockedByPending || fp.blockedByLongExt) return;
         const lockedExt = splitLockedExt(fp.beforeName).ext;
         fp.afterName = composeLockedFileName(el.value, lockedExt);
         fp.willRename = fp.afterName !== fp.beforeName;

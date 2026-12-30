@@ -480,25 +480,42 @@ function buildStandardFileName({
   }
 
   let stem = (prefix ? prefix + "_" : "") + core + tail;
+  if (!lockedExt && stem.includes(".")) {
+    stem = stem.replace(/\./g, "-").replace(/-{2,}/g, "-").replace(/^[-.\s_]+|[-.\s_]+$/g, "");
+  }
   stem = guardWindowsReserved(stem).normalize("NFC");
   // 严格遵守 stemBudget，绝不越过 maxBytes
   if (Buffer.byteLength(stem, "utf8") > stemBudget) {
     const tailBytes = Buffer.byteLength(tail, "utf8");
     const headBudget = stemBudget - tailBytes;
     if (headBudget >= 4) {
-      const head = truncateUtf8Safe((prefix ? prefix + "_" : "") + core, headBudget).replace(/[-.\s_]+$/g, "") || "文件";
+      let head = truncateUtf8Safe((prefix ? prefix + "_" : "") + core, headBudget).replace(/[-.\s_]+$/g, "") || "文件";
+      if (!lockedExt && head.includes(".")) {
+        head = head.replace(/\./g, "-").replace(/-{2,}/g, "-").replace(/^[-.\s_]+|[-.\s_]+$/g, "") || "文件";
+      }
       stem = guardWindowsReserved(head + tail).normalize("NFC");
     }
     stem = truncateUtf8Safe(stem, stemBudget).replace(/[. ]+$/g, "") || "";
+  }
+  if (!lockedExt && stem.includes(".")) {
+    stem = stem.replace(/\./g, "-").replace(/-{2,}/g, "-").replace(/^[-.\s_]+|[-.\s_]+$/g, "");
   }
   if (!stem) return "";
 
   const fullName = (stem + lockedExt).normalize("NFC");
   if (Buffer.byteLength(fullName, "utf8") > maxBytes) return "";
-  if (!safeName(fullName)) {
-    const fallbackStem = truncateUtf8Safe(safeDate + "_文档" + tail, stemBudget).replace(/[. ]+$/g, "");
+  if (!safeName(fullName) || path.extname(fullName).toLowerCase() !== lockedExt) {
+    let fallbackStem = truncateUtf8Safe(safeDate + "_文档" + tail, stemBudget).replace(/[. ]+$/g, "");
+    if (!lockedExt && fallbackStem.includes(".")) {
+      fallbackStem = fallbackStem.replace(/\./g, "-").replace(/-{2,}/g, "-").replace(/^[-.\s_]+|[-.\s_]+$/g, "");
+    }
     const safeFallback = (fallbackStem + lockedExt).normalize("NFC");
-    if (!fallbackStem || Buffer.byteLength(safeFallback, "utf8") > maxBytes || !safeName(safeFallback)) {
+    if (
+      !fallbackStem ||
+      Buffer.byteLength(safeFallback, "utf8") > maxBytes ||
+      !safeName(safeFallback) ||
+      path.extname(safeFallback).toLowerCase() !== lockedExt
+    ) {
       return "";
     }
     return safeFallback;

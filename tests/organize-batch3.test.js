@@ -3,10 +3,15 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const fsp = require("node:fs/promises");
+const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 
 const organizeUi = require("../organize-ui");
+const organizeEngine = require("../organize-engine");
+const organizeTemplates = require("../organize-templates");
+const { Library } = require("../library");
 const root = path.resolve(__dirname, "..");
 
 function loadBrowserWizard(overrides = {}) {
@@ -503,4 +508,421 @@ test("B3-5（P2-3）：关闭旧向导并重开新向导后，旧向导迟到异
   assert.equal(dialogs.length, countAfterSecond, "旧向导迟到响应绝不能触发重绘");
   assert.doesNotMatch(dialogs.at(-1).html, /旧向导迟到模板_STALE/);
   assert.match(dialogs.at(-1).html, /新向导模板_FRESH/);
+});
+
+test("B3-6（复审 P2）：长扩展名（12/13位/多点/首点/尾点）与 path.extname 拆分锁定统一及实库执行", async () => {
+  // 1) splitLockedExt 边界断言：严格对齐 POSIX path.extname 规则（dot > 0 && dot < len - 1）
+  assert.deepEqual(organizeUi.splitLockedExt("报告.aaaaaaaaaaaa"), {
+    stem: "报告",
+    ext: ".aaaaaaaaaaaa",
+  });
+  assert.deepEqual(organizeUi.splitLockedExt("销售合同.aaaaaaaaaaaaa"), {
+    stem: "销售合同",
+    ext: ".aaaaaaaaaaaaa",
+  });
+  assert.deepEqual(organizeUi.splitLockedExt("a.b.customlongext"), {
+    stem: "a.b",
+    ext: ".customlongext",
+  });
+  assert.deepEqual(organizeUi.splitLockedExt(".env"), {
+    stem: ".env",
+    ext: "",
+  });
+  assert.deepEqual(organizeUi.splitLockedExt("foo."), {
+    stem: "foo.",
+    ext: "",
+  });
+
+  // 2) UI 审核页渲染 + 改主名流程：销售合同.aaaaaaaaaaaaa 拆为主名 + 只读锁定后缀，改主名为 说明 -> 说明.aaaaaaaaaaaaa
+  const { sandbox, dialogs, nodes, calls } = loadBrowserWizard({
+    items: [
+      {
+        id: 1,
+        p: 1,
+        dir: 0,
+        deleted: false,
+        title: "销售合同",
+        created: Date.UTC(2025, 5, 15),
+        files: [
+          {
+            key: "k-ext13",
+            name: "销售合同.aaaaaaaaaaaaa",
+            original: "销售合同.aaaaaaaaaaaaa",
+            size: 64,
+          },
+        ],
+      },
+    ],
+    call: async (cmd, arg) => {
+      calls.push({ cmd, arg });
+      if (cmd === "organizeTemplatesList") {
+        return {
+          builtin: [
+            {
+              id: "general-5",
+              name: "通用五段式编号模板",
+              description: "通用",
+              folders: [{ name: "01_立项与商务", shortLabel: "立项商务" }],
+            },
+          ],
+          custom: [],
+          warning: "",
+        };
+      }
+      if (cmd === "organizePreviewOffline") {
+        return {
+          projectIndex: 1,
+          slots: [
+            {
+              slotId: "tpl:0",
+              name: "01_立项与商务",
+              shortLabel: "立项商务",
+              existingFolderId: null,
+              willCreate: true,
+            },
+          ],
+          foldersToCreate: [
+            { slotId: "tpl:0", name: "01_立项与商务", parentSlotId: null, parentExistingFolderId: 0 },
+          ],
+          items: [
+            {
+              id: 1,
+              moveRev: 0,
+              kind: "文件",
+              isComposite: false,
+              selected: true,
+              level: "good",
+              confidence: 0.9,
+              why: "离线规则 · 文件名含「合同」",
+              candidates: [],
+              beforeP: 1,
+              beforeDir: 0,
+              targetP: 1,
+              targetDir: 0,
+              targetSlotId: "tpl:0",
+              targetFolderName: "01_立项与商务",
+              willCreateFolder: true,
+              beforeTitle: "销售合同",
+              afterTitle: "说明",
+              files: [
+                {
+                  key: "k-ext13",
+                  beforeName: "销售合同.aaaaaaaaaaaaa",
+                  afterName: "销售合同.aaaaaaaaaaaaa",
+                  willRename: false,
+                  blockedByPending: false,
+                  blockedByLongExt: false,
+                },
+              ],
+            },
+          ],
+        };
+      }
+      if (cmd === "autoOrganizeApply") {
+        return {
+          batch: "b-ext13",
+          movedCount: 1,
+          renamedCount: 1,
+          createdFolders: [{ id: 20, name: "01_立项与商务" }],
+          db: { id: "lib-ui", rev: 2, items: sandbox.items, folders: sandbox.folders, undo: null },
+        };
+      }
+      return {};
+    },
+  });
+
+  await sandbox.organizeAction("openAutoOrganize");
+  await sandbox.organizeAction("orgToStep2");
+  const step2Html = dialogs.at(-1).html;
+  assert.match(step2Html, /value="销售合同"[^>]*data-org-row="file:1:0"/);
+  assert.match(step2Html, /class="org-ext-lock"[^>]*>\.aaaaaaaaaaaaa<\/span>/);
+
+  // 模拟用户输入新主名「说明」，自动拼接锁定后缀并提交
+  nodes.overlay.oninput({
+    target: { dataset: { orgRow: "file:1:0" }, value: "说明" },
+  });
+  await sandbox.organizeAction("orgApply");
+  const applyReq = calls.find((c) => c.cmd === "autoOrganizeApply");
+  assert.ok(applyReq, "修改 13 位扩展名文件主名后应通过校验并提交");
+  assert.equal(applyReq.arg.items[0].files[0].afterName, "说明.aaaaaaaaaaaaa");
+
+  // 3) validateReviewPlan 拦截篡改/删除 13 位及多点长扩展名，以及无扩展名新增后缀
+  const dbItems = [
+    { id: 1, p: 1, dir: 0, deleted: false, title: "A", files: [{ key: "k1", name: "销售合同.aaaaaaaaaaaaa" }] },
+    { id: 2, p: 1, dir: 0, deleted: false, title: "B", files: [{ key: "k2", name: "a.b.customlongext" }] },
+    { id: 3, p: 1, dir: 0, deleted: false, title: "C", files: [{ key: "k3", name: ".env" }] },
+  ];
+
+  const badDelete13 = organizeUi.validateReviewPlan(
+    [
+      {
+        id: 1,
+        selected: true,
+        targetDir: 0,
+        targetSlotId: "tpl:0",
+        afterTitle: "说明",
+        files: [{ key: "k1", beforeName: "销售合同.aaaaaaaaaaaaa", afterName: "说明", willRename: true }],
+      },
+    ],
+    dbItems,
+    1,
+  );
+  assert.equal(badDelete13.valid, false, "删除 13 位扩展名必须被拦截");
+  assert.match(badDelete13.rowErrors.get(1)[0], /扩展名 \.aaaaaaaaaaaaa 已锁定/);
+
+  const badMutate13 = organizeUi.validateReviewPlan(
+    [
+      {
+        id: 1,
+        selected: true,
+        targetDir: 0,
+        targetSlotId: "tpl:0",
+        afterTitle: "说明",
+        files: [{ key: "k1", beforeName: "销售合同.aaaaaaaaaaaaa", afterName: "说明.pdf", willRename: true }],
+      },
+    ],
+    dbItems,
+    1,
+  );
+  assert.equal(badMutate13.valid, false, "改写 13 位扩展名必须被拦截");
+  assert.match(badMutate13.rowErrors.get(1)[0], /扩展名 \.aaaaaaaaaaaaa 已锁定/);
+
+  const badLeadDotOnly = organizeUi.validateReviewPlan(
+    [
+      {
+        id: 1,
+        selected: true,
+        targetDir: 0,
+        targetSlotId: "tpl:0",
+        afterTitle: "说明",
+        files: [{ key: "k1", beforeName: "销售合同.aaaaaaaaaaaaa", afterName: ".aaaaaaaaaaaaa", willRename: true }],
+      },
+    ],
+    dbItems,
+    1,
+  );
+  assert.equal(badLeadDotOnly.valid, false, "清掉主名仅留 .aaaaaaaaaaaaa 必须被拦截");
+  assert.match(badLeadDotOnly.rowErrors.get(1)[0], /扩展名 \.aaaaaaaaaaaaa 已锁定/);
+
+  const badMultiDot = organizeUi.validateReviewPlan(
+    [
+      {
+        id: 2,
+        selected: true,
+        targetDir: 0,
+        targetSlotId: "tpl:0",
+        afterTitle: "多点",
+        files: [{ key: "k2", beforeName: "a.b.customlongext", afterName: "a.b", willRename: true }],
+      },
+    ],
+    dbItems,
+    1,
+  );
+  assert.equal(badMultiDot.valid, false, "删除多点长扩展名必须被拦截");
+  assert.match(badMultiDot.rowErrors.get(2)[0], /扩展名 \.customlongext 已锁定/);
+
+  const badAddExtOnDotfile = organizeUi.validateReviewPlan(
+    [
+      {
+        id: 3,
+        selected: true,
+        targetDir: 0,
+        targetSlotId: "tpl:0",
+        afterTitle: "环境变量",
+        files: [{ key: "k3", beforeName: ".env", afterName: "env.txt", willRename: true }],
+      },
+    ],
+    dbItems,
+    1,
+  );
+  assert.equal(badAddExtOnDotfile.valid, false, "首点无扩展名文件新增扩展名必须被拦截");
+  assert.match(badAddExtOnDotfile.rowErrors.get(3)[0], /原文件无扩展名，不可新增扩展名/);
+
+  // 4) 真实 Library.applyAutoOrganize 端到端验证：12位/13位/多点长扩展名/首点 .env 均可执行，且 . + 180 个 a 仍自动跳过不退化
+  const baseTmp = await fsp.realpath(os.tmpdir());
+  const tmpDir = await fsp.mkdtemp(path.join(baseTmp, "shiyepage-b3-6-"));
+  await fsp.chmod(tmpDir, 0o700);
+  try {
+    const libRoot = path.join(tmpDir, "lib");
+    const inbox = path.join(tmpDir, "inbox");
+    await fsp.mkdir(inbox, { recursive: true, mode: 0o700 });
+    const lib = await Library.create(libRoot, "sec-b3-6");
+    await lib.commit((db) => {
+      db.projects.push({ n: "长扩展名测试", k: 0 });
+    });
+    const pIdx = 0;
+
+    const long180Name = "doc." + "a".repeat(180);
+    const seedNames = [
+      "报告.aaaaaaaaaaaa",
+      "销售合同.aaaaaaaaaaaaa",
+      "a.b.customlongext",
+      ".env",
+      long180Name,
+    ];
+    const added = new Map();
+    for (const name of seedNames) {
+      const sub = path.join(inbox, "in-" + Math.random().toString(16).slice(2));
+      await fsp.mkdir(sub, { mode: 0o700 });
+      const src = path.join(sub, name);
+      await fsp.writeFile(src, `content:${name}\n`, "utf8");
+      const desc = await lib.describe(src);
+      const saved = await lib.save({
+        transfer: "copy",
+        title: name.length > 50 ? "超长扩展文档" : name,
+        text: "",
+        note: "",
+        src: "",
+        p: pIdx,
+        dir: 0,
+        kind: "文件",
+        files: [desc],
+      });
+      added.set(name, lib.db.items.find((x) => x.id === saved.id));
+    }
+
+    // 4a) 验证 planOfflineOrganize 对 . + 180 个 a 自动跳过改名，且对 .env 即使含点核心名也不产生非法扩展名
+    const tpl = organizeTemplates.BUILTIN_TEMPLATES.find((t) => t.id === "general-5");
+    const plan = await organizeEngine.planOfflineOrganize(lib, {
+      projectIndex: pIdx,
+      templateFolders: tpl.folders,
+      extractContent: false,
+    });
+    const longRow = plan.items.find((x) => x.id === added.get(long180Name).id);
+    assert.equal(longRow.files[0].blockedByLongExt, true);
+    assert.equal(longRow.files[0].willRename, false);
+    assert.equal(longRow.files[0].afterName, long180Name);
+    assert.equal(longRow.files[0].skipReason, "扩展名过长，已保留原文件名");
+    assert.equal(
+      organizeUi.validateReviewPlan([{ ...longRow, selected: true, targetSlotId: "tpl:0" }], lib.db.items, pIdx).valid,
+      true,
+    );
+
+    const envStd = organizeEngine.buildStandardFileName({
+      datePrefix: "20260415",
+      categoryLabel: "设计技术",
+      coreName: "config.prod",
+      version: "v1.2",
+      ext: "",
+    });
+    assert.equal(path.extname(envStd), "", "无扩展名文件生成的规范名绝不能带出伪扩展名");
+
+    // 4b) 通过 UI 校验并由真实 library.js 执行 12位/13位/多点长扩展名/首点 .env 改名 + 180a 原名移动
+    const reviewRows = [
+      {
+        id: added.get("报告.aaaaaaaaaaaa").id,
+        moveRev: added.get("报告.aaaaaaaaaaaa").moveRev || 0,
+        selected: true,
+        targetDir: 0,
+        targetSlotId: "tpl:0",
+        afterTitle: "摘要",
+        files: [
+          {
+            key: added.get("报告.aaaaaaaaaaaa").files[0].key,
+            beforeName: "报告.aaaaaaaaaaaa",
+            afterName: "摘要.aaaaaaaaaaaa",
+            willRename: true,
+          },
+        ],
+      },
+      {
+        id: added.get("销售合同.aaaaaaaaaaaaa").id,
+        moveRev: added.get("销售合同.aaaaaaaaaaaaa").moveRev || 0,
+        selected: true,
+        targetDir: 0,
+        targetSlotId: "tpl:0",
+        afterTitle: "说明",
+        files: [
+          {
+            key: added.get("销售合同.aaaaaaaaaaaaa").files[0].key,
+            beforeName: "销售合同.aaaaaaaaaaaaa",
+            afterName: "说明.aaaaaaaaaaaaa",
+            willRename: true,
+          },
+        ],
+      },
+      {
+        id: added.get("a.b.customlongext").id,
+        moveRev: added.get("a.b.customlongext").moveRev || 0,
+        selected: true,
+        targetDir: 0,
+        targetSlotId: "tpl:0",
+        afterTitle: "多点说明",
+        files: [
+          {
+            key: added.get("a.b.customlongext").files[0].key,
+            beforeName: "a.b.customlongext",
+            afterName: "x.y.customlongext",
+            willRename: true,
+          },
+        ],
+      },
+      {
+        id: added.get(".env").id,
+        moveRev: added.get(".env").moveRev || 0,
+        selected: true,
+        targetDir: 0,
+        targetSlotId: "tpl:0",
+        afterTitle: "环境配置",
+        files: [
+          {
+            key: added.get(".env").files[0].key,
+            beforeName: ".env",
+            afterName: ".env_prod",
+            willRename: true,
+          },
+        ],
+      },
+      {
+        id: added.get(long180Name).id,
+        moveRev: added.get(long180Name).moveRev || 0,
+        selected: true,
+        targetDir: 0,
+        targetSlotId: "tpl:0",
+        afterTitle: "超长扩展保留原名",
+        files: [
+          {
+            key: added.get(long180Name).files[0].key,
+            beforeName: long180Name,
+            afterName: long180Name,
+            willRename: false,
+            blockedByLongExt: true,
+          },
+        ],
+      },
+    ];
+
+    const vRes = organizeUi.validateReviewPlan(reviewRows, lib.db.items, pIdx);
+    assert.equal(vRes.valid, true, "全部边界用例改名应通过 UI validateReviewPlan");
+
+    const applyRes = await lib.applyAutoOrganize({
+      projectIndex: pIdx,
+      templateId: "general-5",
+      templateName: "通用五段式编号模板",
+      foldersToCreate: [
+        { slotId: "tpl:0", name: "01_立项与商务", parentSlotId: null, parentExistingFolderId: 0 },
+      ],
+      items: reviewRows.map((r) => ({
+        id: r.id,
+        moveRev: r.moveRev,
+        targetDir: r.targetDir,
+        targetSlotId: r.targetSlotId,
+        afterTitle: r.afterTitle,
+        files: r.files.filter((f) => f.willRename).map((f) => ({ key: f.key, afterName: f.afterName })),
+      })),
+    });
+
+    assert.equal(applyRes.movedCount, 5);
+    assert.equal(applyRes.renamedCount, 4);
+    assert.equal(lib.db.items.find((x) => x.id === added.get("报告.aaaaaaaaaaaa").id).files[0].name, "摘要.aaaaaaaaaaaa");
+    assert.equal(lib.db.items.find((x) => x.id === added.get("销售合同.aaaaaaaaaaaaa").id).files[0].name, "说明.aaaaaaaaaaaaa");
+    assert.equal(lib.db.items.find((x) => x.id === added.get("a.b.customlongext").id).files[0].name, "x.y.customlongext");
+    assert.equal(lib.db.items.find((x) => x.id === added.get(".env").id).files[0].name, ".env_prod");
+    assert.equal(lib.db.items.find((x) => x.id === added.get(long180Name).id).files[0].name, long180Name);
+    for (const item of lib.db.items) {
+      for (const f of item.files) await lib.verify(f);
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
 });
