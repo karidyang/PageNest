@@ -2850,16 +2850,16 @@ summary::-webkit-details-marker {
     overflow-wrap: anywhere;
   }
   .body:has(> .settings) {
-    padding: 8px 12px 28px;
+    padding: 8px 12px 36px;
   }
   .settings .setcard {
-    padding: 8px 12px;
+    padding: 10px 12px;
   }
   .settings .setcard > .row {
     gap: 8px;
   }
-  .settings .index-cleanup {
-    margin-top: 6px;
+  .settings .privacy-actions {
+    margin-top: 8px;
   }
 }
 @media (min-width: 560px) and (max-width: 740px) {
@@ -2874,13 +2874,109 @@ summary::-webkit-details-marker {
     margin-right: 12px;
   }
 }
-/* 大字下清理按钮要能换行，重建说明与操作保持相邻。 */
-.index-cleanup {
+.privacy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   flex-wrap: wrap;
 }
-/* 大字换行时原生 Tab 滚动可能把下沿停在半像素外，给焦点轮廓留出空间。 */
-.settings .index-cleanup > button {
+.privacy-head h3 {
+  margin: 0;
+}
+.privacy-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.privacy-badge.badge-ok {
+  background: #e6f4ea;
+  color: #137333;
+}
+.privacy-badge.badge-info {
+  background: #e7f2fe;
+  color: #005fb8;
+}
+.privacy-badge.badge-warn {
+  background: #fef3e2;
+  color: #9a5404;
+}
+.privacy-badge.badge-danger {
+  background: #fdeceb;
+  color: #b42318;
+}
+.privacy-badge.badge-muted {
+  background: #eef2f6;
+  color: #526071;
+}
+.privacy-summary {
+  margin: 8px 0 0;
+  line-height: 1.5;
+}
+.privacy-actions {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.privacy-actions > button {
   scroll-margin-block: 8px;
+}
+.privacy-auth {
+  display: block;
+  margin-top: 8px;
+  color: #596879;
+  line-height: 1.55;
+}
+.privacy-details {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid #e6ebf1;
+}
+.privacy-details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: #526071;
+  line-height: 1.5;
+  user-select: none;
+}
+.privacy-details > summary:hover {
+  color: #1a2433;
+}
+.privacy-details-body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.privacy-details-body p.small {
+  margin: 0;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.privacy-path {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  background: #f4f6f9;
+  padding: 1px 4px;
+  border-radius: 4px;
+  word-break: break-all;
+}
+.setup-index-note {
+  margin: 0 0 10px;
+  color: #596879;
+  line-height: 1.45;
+}
+#settingsLibError {
+  scroll-margin-bottom: 18px;
+}
+.body:has(> .settings) {
+  padding-bottom: 40px;
 }
 .rebuild-control {
   margin-top: 8px;

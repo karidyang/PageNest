@@ -93,14 +93,14 @@ async function protectedMigration(run) {
     notify("ended");
   }
 }
-async function confirm(message, detail) {
+async function confirm(message, detail, okLabel = "确认") {
   return (
     (
       await dialog.showMessageBox(win, {
         signal: require("./read-session").session.getStore()?.signal,
         message,
         detail,
-        buttons: ["取消", "确认"],
+        buttons: ["取消", okLabel],
         defaultId: 0,
         cancelId: 0,
       })
@@ -1114,7 +1114,8 @@ async function revokeIndex(session) {
 // 入口可能由 Electron 的装载器包装。只在模块求值时交出私有闭包，不经通用导出查找。
 installer.bindMain(module,Object.freeze({orderEvidence,managed,releasable}));
 guard.bindMain(module,Object.freeze({localContext,localChoice,managed,managementSeat}));
-async function requestClear(cmd, reply) {
+async function requestClear(cmd, reply, options = {}) {
+  const skipConfirm = options?.skipConfirm === true;
   const current = lib;
   const owner = win.webContents;
   const index = content, db = current.db, session = index.publicationSession, access = accessToken;
@@ -1154,8 +1155,8 @@ async function requestClear(cmd, reply) {
     const token = content.cancelToken(current);
     if (
       !(await confirm(
-        "取消待确认清理？",
-        "将恢复此前的索引设置，可能重新读取旧缓存。",
+        "取消未完成的清理？",
+        "将撤销上次未完成的清理请求，并恢复此前的索引设置。",
       ))
     )
       return false;
@@ -1200,11 +1201,14 @@ async function requestClear(cmd, reply) {
     catch {} // 独立前序不可得仍保留原交接与清理，不借此声称停建。
   }
   if (
+    !skipConfirm &&
     !(await confirm(
       cmd === "clearIndex"
-        ? "清空本库索引并停止建索引？"
-        : "暂停建索引并清理本库缓存？",
-      "原件与备份保留。显式重建后才恢复。",
+        ? "清空本库缓存并停止建索引？"
+        : "停止建索引并清空本库缓存？",
+      cmd === "clearIndex"
+        ? "清空后将停止建索引，重启不会自动恢复。原件与备份保留，不擦除系统快照。"
+        : "将中断当前索引任务并删除本机缓存，重启不会自动恢复。原件与备份保留。",
     ))
   ) {
     await clearBinding(current, bound);
@@ -1312,11 +1316,12 @@ function inShell(e, frame) {
     e.senderFrame === frame && !frame.isDestroyed() && !frame.detached &&
     frame.processId === e.processId && frame.url === shellURL;
 }
-ipcMain.handle("local-rebuild-prepare", async (e, entry, session) => {
+ipcMain.handle("local-rebuild-prepare", async (e, entry, session, intent = "rebuild") => {
   try {
     const frame = e.senderFrame;
     if (!inShell(e, frame) || !currentSession(session) || busy ||
-        (entry !== "settingsRebuild" && entry !== "searchRebuild")) return null;
+        (entry !== "settingsRebuild" && entry !== "searchRebuild") ||
+        !["rebuild", "refresh", "clearAndRebuild"].includes(intent)) return null;
     const index = content, owner = lib, db = owner.db, rev = db.rev, window = win;
     const publish = index.publicationSession, frameToken = frame.frameToken;
     const present = () => win === window && inShell(e,frame) && !!frameToken &&
@@ -1326,9 +1331,27 @@ ipcMain.handle("local-rebuild-prepare", async (e, entry, session) => {
       publish?.(owner) === true && !handoffs.has(index.paths(owner).stop);
     await guard.orderTurn();
     if (!present()) return null;
-    const { mode, proof } = guard.local.prepareAction(index.localScope(owner));
+    const scope = index.localScope(owner);
+    if (intent === "clearAndRebuild") {
+      const { stop } = index.paths(owner);
+      const st = index.stopState(owner);
+      if (index.stopping || index.closing || index.failures.has(stop) || index.isolated.has(stop) ||
+          !index.priorIntact(owner) || st === "question" || st === "clearing") return null;
+      let eligible = false;
+      try {
+        if (!st && guard.local.untracked(scope)) eligible = true;
+        else {
+          const r = guard.local.route(scope);
+          eligible = r === "managed" || r === "ordinary";
+        }
+      } catch { eligible = false; }
+      if (!eligible) return null;
+      return userRebuild.prepare(entry, session, frame, present, "clearAndRebuild", undefined, undefined, "clearAndRebuild");
+    }
+    const { mode, proof } = guard.local.prepareAction(scope);
+    if (intent === "refresh" && mode !== "managed" && mode !== "ordinary") return null;
     // 只在受管重建投递前核原轮。送出本轮后代次必须改变，不能把旧票当作新票的授权。
-    if (mode !== "managed") return userRebuild.prepare(entry,session,frame,present,mode,proof);
+    if (mode !== "managed") return userRebuild.prepare(entry,session,frame,present,mode,proof,undefined,intent);
     const origin = index.queryScope(), live = index.live, ticket = index.publication;
     const epoch = live && Atomics.load(live.epoch, 0);
     return userRebuild.prepare(entry,session,frame,present,mode,proof, () =>
@@ -1337,19 +1360,51 @@ ipcMain.handle("local-rebuild-prepare", async (e, entry, session) => {
         index.maintained && live.worker === index.worker && live.epoch === index.epoch && !live.exited &&
         Atomics.load(live.epoch, 0) === epoch && Atomics.load(live.epoch, 2) === 1 &&
         !Atomics.load(live.retire, 0) && !Atomics.load(live.retire, 1) &&
-        ticket?.start && Atomics.load(ticket.start, 0) === 1 && index.canPublish()));
+        ticket?.start && Atomics.load(ticket.start, 0) === 1 && index.canPublish()), intent);
   } catch { return null; }
 });
-ipcMain.handle("local-rebuild-activate", (e, entry, session, request, notice) => {
+ipcMain.handle("local-rebuild-activate", (e, entry, session, request, notice, intent = "rebuild") => {
   try {
-    if (!inShell(e,e.senderFrame) || busy || !currentSession(session)) throw Error();
+    if (!inShell(e,e.senderFrame) || busy || !currentSession(session) ||
+        !["rebuild", "refresh", "clearAndRebuild"].includes(intent)) throw Error();
     return userRebuild.invoke(e,entry,session,request,notice,
       action => {
         decisions.set(action,Object.freeze({entry,request,action,decision:randomUUID()}));
         return libraryRequest(e,"rebuildIndex",undefined,session,action);
-      });
+      }, intent);
   } catch { return { error:"重建入口已失效，请核对当前库和索引状态" }; }
 });
+// 仅对本次显式新建且尚无任何资料的空库在激活后执行创世托管初始化；外部/恢复/升级/迁址库绝不进入此路径。
+function autoFoundNewLibrary(e, owner) {
+  const index = content, frame = e?.senderFrame;
+  if (!frame || !inShell(e, frame) || !owner || lib !== owner || index.lib !== owner ||
+      owner.db.rev !== 0 || owner.db.items.length !== 0 ||
+      owner.db.migration || owner.instance || owner.priorRoots?.length ||
+      index.foundingRoute(owner) !== "found") return false;
+  const scope = index.localScope(owner);
+  if (!guard.local.canFound(scope)) return false;
+  const { mode, proof } = guard.local.prepareAction(scope);
+  if (mode !== "found" || !proof?.genesis) return false;
+  const db = owner.db, activeSession = index.publicationSession, session = accessToken;
+  const frameToken = frame.frameToken, window = win;
+  const present = () => win === window && inShell(e, frame) && !!frameToken &&
+    frame.frameToken === frameToken && currentSession(session) && !closing &&
+    lib === owner && owner.db === db && db.rev === 0 && content === index &&
+    index.lib === owner && config === index.profile && index.publicationSession === activeSession &&
+    activeSession?.(owner) === true && !handoffs.has(index.paths(owner).stop);
+  const request = userRebuild.prepare("createLibrary", session, frame, present, "found", proof);
+  return userRebuild.invoke(e, "createLibrary", session, request, "338/e5175", (action) => {
+    decisions.set(action, Object.freeze({ entry: "createLibrary", request, action, decision: randomUUID() }));
+    try {
+      recordDecision(index, owner, {
+        kind: "rebuild", notice: "338/e5175", event: e, frame, current: present, action,
+      });
+      return index.localMode(owner) === "managed";
+    } finally {
+      decisions.delete(action);
+    }
+  });
+}
 // 只有隔离预加载在原卡片的真实点击中发起查询。许可只归当前窗口的
 // 这一份详情，不能把路径、清单或排序持有交给页面，也不能跨等待借用持有。
 let originalView;
@@ -1571,7 +1626,8 @@ async function useOriginal(e, cmd, arg, session) {
 }
 // 普通桥只转原三个参数，页面不能自行提交重建，也无法把动作塞进附加参数。
 ipcMain.handle("library", (e, cmd, arg, session) =>
-  cmd === "revokeIndex" ? {error:"无此用户操作"} : cmd === "rebuildIndex" ? { error:"请从当前重建入口操作" } :
+  cmd === "revokeIndex" ? {error:"无此用户操作"} :
+  cmd === "rebuildIndex" || cmd === "clearAndRebuild" ? { error:"请从当前重建入口操作" } :
   cmd === "preview" && arg?.search ? searchPreview(e, arg, session) : libraryRequest(e,cmd,arg,session));
 async function libraryRequest(e, cmd, arg, session, action) {
   // 设置快照也含本库位置和进度，等待期间换文档后不能交给后继页面。
@@ -1625,13 +1681,16 @@ async function libraryRequest(e, cmd, arg, session, action) {
     // 命中、空结果与重试提示都属于原页。保留原结果引用，末检后直接交付。
     function deliver(data) {
       // 只给界面一个提示。禁读结果仍为空，按钮须在原生点击时重新取得独立证明。
-      if (sameLibrary() && !busy && data?.paused && !data.residual && !data.awaiting && !data.manualRetry &&
-          !owner.db.migration && !owner.instance && !owner.priorRoots?.length) {
+      if (sameLibrary() && !busy && data?.paused && !data.residual && !data.awaiting && !data.manualRetry) {
         try {
-          if (owner.db.rev===0 && content.foundingRoute(owner)==="found" &&
-              guard.local.canFound(content.localScope(owner))) data={...data,firstIndex:true};
-          else if (owner.db.rev>0 && !content.stopState(owner) && guard.local.untracked(content.localScope(owner)))
-            data={...data,untracked:true};
+          if (owner.db.rev === 0 && !owner.db.migration && !owner.instance && !owner.priorRoots?.length &&
+              content.foundingRoute(owner) === "found" &&
+              guard.local.canFound(content.localScope(owner)))
+            data = { ...data, firstIndex: true };
+          else if (!content.stopState(owner) && guard.local.untracked(content.localScope(owner)))
+            data = { ...data, untracked: true };
+          else if (content.stopState(owner) === "paused" && content.rebuildRoute(owner) === "cleared")
+            data = { ...data, cleared: true };
         } catch {}
       }
       return !sameLibrary() ? { error: sessionError } : { data };
@@ -1967,11 +2026,61 @@ async function libraryRequest(e, cmd, arg, session, action) {
       let reset, renewal, submitted = false;
       try {
         const db = owner.db, rev = db.rev;
-        const bound = () => current() && process.hrtime.bigint()<actionUntil && !!frame && index.lib === owner &&
+        const bound = () => current() && !!frame && index.lib === owner &&
           owner.db === db && db.rev === rev && index.publicationSession === activeSession &&
           activeSession(owner) && !handoffs.has(index.paths(owner).stop);
         ensure(arg === undefined && bound(), "重建命令已失效");
+        if (action.mode === "clearAndRebuild") {
+          const { stop } = index.paths(owner);
+          const st = index.stopState(owner);
+          ensure(index.priorIntact(owner) && st !== "question" && st !== "clearing" &&
+            !index.failures.has(stop) && !index.isolated.has(stop), "当前状态需先核对，不能合并重建");
+          let isUntracked = false;
+          try { isUntracked = !st && guard.local.untracked(index.localScope(owner)); } catch {}
+          if (!isUntracked) {
+            const curRoute = index.rebuildRoute(owner);
+            ensure(curRoute === "managed" || curRoute === "ordinary", "重建条件已变化");
+          }
+          const ok = await confirm(
+            isUntracked ? "开启并建立本库搜索索引？" : "清空缓存并重新建立索引？",
+            isUntracked
+              ? "将先清理本库旧缓存记录，再在本机离线解析资料用于搜索（重开自动续建）。原件与备份不变；向 AI 发送内容仍需单独勾选。"
+              : "将先清除本机索引缓存，再按当前资料重新建立离线索引（重开自动续建）。原件与备份保留；向 AI 发送内容仍需单独勾选。",
+            isUntracked ? "开启并建立" : "清空并重建",
+          );
+          if (!ok) return { data: false };
+          ensure(bound(), "重建会话已变化");
+          // 阶段 1：严格复用 requestClear 完整落盘与零残留校验；任一步失败立即中止，绝不进入阶段 2。
+          const stage1 = await requestClear("clearIndex", reply, { skipConfirm: true });
+          ensure(stage1 === true && bound() && index.stopState(owner) === "paused" &&
+            !handoffs.has(stop), "清理未完成，重建已中止");
+          const stageUntil = process.hrtime.bigint() + 15000000000n;
+          await guard.orderTurn(stageUntil);
+          ensure(bound() && process.hrtime.bigint() < stageUntil &&
+            index.stopState(owner) === "paused" && index.rebuildRoute(owner) === "cleared", "清理后顺位已变化");
+          const next = guard.local.prepareAction(index.localScope(owner));
+          ensure(next.mode === "cleared" && next.proof, "清理后顺位未就绪");
+          userRebuild.escalate(action, next.proof);
+          // 阶段 2：同事务写入重建授权并启动索引发布。
+          submitted = true;
+          recordDecision(index, owner, {
+            kind: "rebuild", notice: "338/e5175", event: e, frame, current: bound, action,
+          });
+          ensure(bound() && index.localMode(owner) === "managed", "授权已失效");
+          const pending = index.sync(owner, undefined, true, null, undefined, undefined, stageUntil);
+          const scope = index.queryScope(), managedRound = index.starting;
+          ensure(pending && managedRound && managedRound.promise === pending, "未取得本轮清单");
+          managedRound.explicit = true;
+          ensure((await pending) === true && bound() &&
+            index.sameQuery(scope) && index.canPublish() && index.maintained &&
+            !index.blocked(owner) && index.localMode(owner) === "managed" &&
+            process.hrtime.bigint() < stageUntil &&
+            (!managedRound.ticket || index.allowPublication(managedRound)), "索引未就绪");
+          delete reply.disabled;
+          return { data: true, indexGeneration: index.generation };
+        }
         const until=actionUntil;
+        ensure(process.hrtime.bigint()<until, "重建命令已失效");
         const route = action.mode === "found" ? index.foundingRoute(owner) : index.rebuildRoute(owner);
         ensure(route === action.mode, "重建条件已变化");
         if (route !== "ordinary") {
@@ -2026,7 +2135,8 @@ async function libraryRequest(e, cmd, arg, session, action) {
         index.maintained = true;
         index.resetting = null;
         return { data: true, indexGeneration: index.generation };
-      } catch {
+      } catch (err) {
+        decisions.delete(action);
         // 投后失败不表示没有维护写入。只撤自己的票，不能收走同线程的后继。
         reset?.retire();
         if (renewal?.ticket && index.publication === renewal.ticket && index.sameQuery(renewal.scope))
@@ -2035,7 +2145,12 @@ async function libraryRequest(e, cmd, arg, session, action) {
           index.publicationSession = null;
           index.suspend();
         }
-        return { error: "重建未获确认，请核对当前库和索引状态" };
+        return {
+          ...(reply.disabled ? { disabled: reply.disabled } : {}),
+          error: action.mode === "clearAndRebuild" && err?.message ? err.message : "重建未获确认，请核对当前库和索引状态",
+        };
+      } finally {
+        decisions.delete(action);
       }
     }
     // 只给这次回收的原窗口补充提示。资料结果与索引状态分开，不改变只读调用的返回时机。
@@ -2108,6 +2223,15 @@ async function libraryRequest(e, cmd, arg, session, action) {
         attachReview("registration", reply.saveOutcome?.savedCount ?? 0);
         return { ...reply, error: "资料库登记未确认，请先核对已保存的资料，勿重复提交" };
       }
+    }
+    // 新建空库在确认创建并完成创世登记后立即自动启用本机离线索引，避免首存资料后退化为未纳管状态。
+    if (cmd === "create" && lib && lib !== currentLib &&
+        data?.db === lib.db && data.root === lib.root && data.accessToken === accessToken &&
+        lib.db.rev === 0 && lib.db.items.length === 0 &&
+        !lib.db.migration && !lib.instance && !lib.priorRoots?.length) {
+      switchingLibrary = false;
+      try { autoFoundNewLibrary(e, lib); }
+      catch {}
     }
     // 仅成功激活的新登记会话可进入。此后同步结束切库，不把授权动作放进 finally。
     if ((cmd === "start" || cmd === "open") && lib && lib !== currentLib &&

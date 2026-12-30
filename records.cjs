@@ -301,7 +301,7 @@ function latest(f,s,digest){
       const item=stock.items.find(x=>x.kind==="marker");
       need(w.grant===2&&hex(w.proof)&&w.proof===action.proof&&w.genesis&&action.creation===w.genesis.request&&
         b.genesis===w.proof&&item?.founding===true&&item.stamp===w.marker&&item.intent===action.operation&&
-        item.parent===f.dirId&&action.notice==="338/e5175"&&["settingsRebuild","searchRebuild"].includes(action.entry));
+        item.parent===f.dirId&&action.notice==="338/e5175"&&["settingsRebuild","searchRebuild","createLibrary"].includes(action.entry));
     }else need(w.operation.kind!=="found"&&b.genesis===undefined);
     return "managed";
   }
