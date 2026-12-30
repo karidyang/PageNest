@@ -500,7 +500,7 @@ async function purge() {
   render();
   msg(s.warnings.join("、") || "已永久删除");
 }
-async function extra(cmd, x) {
+async function extra(cmd, x, fullAction) {
   switch (cmd) {
     case "more":
       limit += 60;
@@ -668,6 +668,11 @@ async function extra(cmd, x) {
       modelCache = null;
       draftModel = train(working);
       draftHints();
+      break;
+    default:
+      if (typeof organizeAction === "function") {
+        return organizeAction(cmd, x, fullAction);
+      }
       break;
   }
 }
@@ -1284,6 +1289,7 @@ function updateMove() {
 }
 desktop.progress((s) => {
   if ($("progress")) $("progress").textContent = s;
+  if (typeof updateOrganizeProgress === "function") updateOrganizeProgress(s);
 });
 // 逐条结论必须与原批次和旧回包同时吻合。总数、错误文字和附件次序都不能补齐缺项。
 function checkedSaveReview(reply, count) {

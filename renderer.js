@@ -580,6 +580,26 @@ function fmtTime(t) {
 function undoBar() {
   const u = machine().undo;
   if (!u) return "";
+  if (u.kind === "auto-organize") {
+    const org = u.organize || {};
+    const extra = [
+      org.templateName ? esc(org.templateName) : "",
+      org.createdFolders?.length ? "新建 " + org.createdFolders.length + " 个目录" : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    return (
+      '<div class="undobar org-undobar" id="undoBar">' +
+      i("undo") +
+      '<div class="grow"><b>最近一次智能整理</b><span class="small">' +
+      fmtTime(u.at) +
+      " · " +
+      u.count +
+      " 条资料" +
+      (extra ? " · " + extra : "") +
+      '</span></div><button class="outline" id="autoOrganizeUndoBtn" data-a="autoOrganizeUndo">撤销本次整理</button></div>'
+    );
+  }
   return (
     '<div class="undobar" id="undoBar">' +
     i("undo") +
@@ -1484,6 +1504,9 @@ function projectTop(p, rs) {
       )
       .join("") +
     "</nav>";
+  const looseCount = items.filter(
+    (r) => !r.deleted && r.p === p && (r.dir || 0) === 0,
+  ).length;
   const ph =
     '<div class="page-head">' +
     crumbs +
@@ -1491,7 +1514,13 @@ function projectTop(p, rs) {
     (here
       ? '<button class="btn" data-a="up">' + i("left") + "上一级</button>"
       : "") +
-    '<button class="btn" data-a="mkdir">' +
+    '<button class="btn org-entry-btn" id="autoOrganizeBtn" data-a="openAutoOrganize">' +
+    i("spark") +
+    "智能整理" +
+    (looseCount
+      ? '<span class="org-count-badge"> · ' + looseCount + "</span>"
+      : "") +
+    '</button><button class="btn" data-a="mkdir">' +
     i("newFolder") +
     '新建文件夹</button><button class="btn accent" data-a="add">' +
     i("plus") +
@@ -1548,7 +1577,13 @@ function projectTop(p, rs) {
     '<button class="firstdir" data-a="mkdir">' +
       i("plus") +
       "在这里新建子文件夹</button>";
-  return ph + hero + fh + "</div>";
+  return (
+    ph +
+    (machine().undo?.kind === "auto-organize" ? undoBar() : "") +
+    hero +
+    fh +
+    "</div>"
+  );
 }
 
 const stat = (n, l, cls) =>
@@ -1598,7 +1633,7 @@ function sourceBar() {
     "</button></div>" +
     "</div>" +
     "</section>" +
-    undoBar()
+    (projectId() >= 0 && machine().undo?.kind === "auto-organize" ? "" : undoBar())
   );
 }
 
@@ -1786,15 +1821,28 @@ function settingsPage() {
     '" data-a="togglePrefill" aria-label="AI 自动预填目录"><span></span></button></div></section>' +
     '<section class="setcard"><div class="row"><span class="symbol">' +
     i("undo") +
-    '</span><div class="grow"><h3>最近一次 AI 归档</h3><small>' +
+    '</span><div class="grow"><h3>' +
+    (u?.kind === "auto-organize" ? "最近一次智能整理" : "最近一次 AI 归档") +
+    "</h3><small>" +
     (u
-      ? fmtTime(u.at) +
-        " · " +
-        u.count +
-        " 条资料。刷新或重启后仍可撤销，直到下一次 AI 归档替换它。"
-      : "暂无可撤销的 AI 归档。") +
+      ? u.kind === "auto-organize"
+        ? fmtTime(u.at) +
+          " · " +
+          u.count +
+          " 条资料" +
+          (u.organize?.templateName ? " · " + esc(u.organize.templateName) : "") +
+          "。刷新或重启后仍可撤销，已二次编辑的条目将安全跳过。"
+        : fmtTime(u.at) +
+          " · " +
+          u.count +
+          " 条资料。刷新或重启后仍可撤销，直到下一次 AI 归档替换它。"
+      : "暂无可撤销的整理或归档。") +
     "</small></div>" +
-    (u ? '<button class="outline" data-a="undo">撤销</button>' : "") +
+    (u
+      ? u.kind === "auto-organize"
+        ? '<button class="outline" id="settingsAutoOrganizeUndoBtn" data-a="autoOrganizeUndo">撤销本次整理</button>'
+        : '<button class="outline" data-a="undo">撤销</button>'
+      : "") +
     "</div></section>" +
     '<section class="setcard"><div class="row"><span class="symbol">' +
     i("trash") +
@@ -2348,6 +2396,8 @@ function closeDialog() {
   stopAnalysis();
   draftResult = null;
   if (modal === "models") stopProbe();
+  if (modal === "organize" && typeof cleanupOrganizeWizard === "function")
+    cleanupOrganizeWizard();
   if (draft.length)
     call(
       "release",
@@ -3072,7 +3122,7 @@ async function act(a, submit, pointer) {
     case "purgeOk":
       return purge();
     default:
-      return extra(cmd, x);
+      return extra(cmd, x, a);
     case "mkdir":
       mkdir();
       break;

@@ -27,6 +27,7 @@ const include = [
   "organize-templates.js",
   "organize-engine.js",
   "organize-ai.js",
+  "organize-ui.js",
   "protection.js",
   "capacity.js",
   "migration.js",
@@ -175,10 +176,10 @@ function exact(dir, names) {
 target(version, process.platform, process.arch);
 target(version, process.argv[2] ?? platform, process.argv[3] ?? arch);
 if (process.argv.length > 4) throw Error("不接受额外构建参数");
-if (new Set(include).size !== 46 || include.length !== 46) throw Error("运行文件清单不完整");
+if (new Set(include).size !== 47 || include.length !== 47) throw Error("运行文件清单不完整");
 // 待签清单由同一冻结底本产生，不能在运行打包器时自行接受陌生输入。
 const originals = new Map(Object.entries({
-  "actions.js": "f401f645e7db921bceeadab411457612904306b992804511fba242e34097fd83",
+  "actions.js": "533cb36b4618a7fc63e606539a0f300a3145bb429e5eb515cf8fd55710d2cd7e",
   "adapter.cjs": "be40b73192f3f7b938e02611cf3613368f7590e37ea3200c88e7599290b54ed7",
   "ai-content.js": "4c810e179a8fd75a3deec4126deaa1ccfe689fa5a69235364141658c509a6781",
   "assets/png/pagenest-favicon-32.png": "7a63fa4cd8b8fbb101393f6ad1bba54c609f1c65612f9c85213c3d016beb3750",
@@ -195,7 +196,7 @@ const originals = new Map(Object.entries({
   "index-list.cjs": "c09699737c73fabb60b9ae7c81f098bb1859fc969f4253c3095ef60714f196dd",
   "index-resume.cjs": "b7a12dd9c8408a232277e90f8ffd8b0e2dc5b821c9940f3dcbe7b392706005cf",
   "index-worker.js": "4822f921f3f7724c82d3a95c8c6cb334b837b61762b862410495441d5158b06b",
-  "index.html": "56ccaa99c4f95d9c6a68a5fc12db69ad35848c56e77a1c4a59e80013fc959f58",
+  "index.html": "080af586f537fd5416ee1cb372d8e30f41872866b859434aa561372e631017b5",
   "install-anchor.cjs": "64f1ef1effa31794ab899cbd9151b8ebfc295c79e23d63627640a7ba7bb6b4c7",
   "ledger.cjs": "be3fffc6a94e19fad435fe095a7e0d4917ca5a78642793c9d755768cc7cdb38a",
   "library.js": "3c9bf80e4af55ea371a7ac4b70f2fff6a945af704abcde7afcdaa94c06c13304",
@@ -205,11 +206,12 @@ const originals = new Map(Object.entries({
   "model-cli.js": "7c2a8728e937018e8a9459c908a43322bcd975fb7a2ff7020f2c4682ec9c52cf",
   "model-ui.js": "7ecc0c75067c8ca11059270ba72a341e03d6ee3eeeb42a0d0d99b8c7654c0ae0",
   "order-host.cjs": "0fbba7375d9e90ac92a5cb3a0e3b1998d2f339a77d5b1a4ebd11e4eb2ef051e0",
-  "order-install.cjs": "ca7de8a6ac76a2a94524b41915b7bac38d5f66e855d91d46e00c37007ae864d4",
+  "order-install.cjs": "a4fbba4b4c80b57a5967d9fc635b5ed8f47d67c28124b285d1634965746d9a60",
   "order-wiring.cjs": "d50992411a61cc10461352aa3ecebb9e207fdf0cfb56b0343f316302e0fac7f0",
   "organize-ai.js": "3149575cdbe554ffe2c88afafd80ed5ce38b5dd3c591f52a7ec2fa5829a303f4",
   "organize-engine.js": "bc84fddbed8717e0d345ee98780f8d19b9139a83a5b72d0a8c07d316f4561aeb",
   "organize-templates.js": "34ca641e61aae4b36f3a087429099b0a5830c92c00ef27c5160369da24538473",
+  "organize-ui.js": "a0dd3c1063018bf7df78ff7408316908f817f9166f5cda2ce4ff72c3db047229",
   "package.json": "edb0c26801db3b7392d1186b109fd96c9aa4bbfa11574016bd7c5cefe1eae51b",
   "preload.js": "964d3431f02b175657e09c5b30f9670189b00dda856c07262d3042e13e46707a",
   "private.cjs": "da24ef4bd64fc87d9602c30b634c59aa7cf426b57220275a019bbdedcb05b6b2",
@@ -219,11 +221,11 @@ const originals = new Map(Object.entries({
   "read-text.js": "d052f444bbcc025aab006e3b56bc4f01a165bcb78d6eb249bf0e84cad9b561fc",
   "rebuild-action.cjs": "4cdd8a57343eaf4afccaa351ad45c431b9c6d0aa5f421374c210ff0b61d9a0ab",
   "records.cjs": "7391a7f72296a01bef00df8c5a3d0bdab3c9ea0590b0b0616ea7c7e6a6e80c2e",
-  "renderer.js": "f409bf7b8d0fae252f489097998dc5761e46a0d67926066980fcedb29d1edb5f",
+  "renderer.js": "ea5152b701295f40a4b6c538a7197c5dabff6a75591fb4525f4fa6cd2fc86fbf",
   "reopen.cjs": "87136939beaff714140d915abe39d43768183e246ecb328baa9594c5f6f05c04",
   "schema.sql": "c6645397283bd7af486cc6de86db6ed516aff12365f84fe45b8af59faed24b44",
   "store.cjs": "878767eea1262d1a5587eec7cd9cdfae2abc98a8c8c07c881c4db84d008bccf3",
-  "style.css": "0b67c16fac129f2a4807389525b4d30ef00893e774288238182c22b0fe58d56b"
+  "style.css": "d795c550c75d87ce10a9e2afd529232dd63ede1eb2f8e1b78011f3770f924850"
 }));
 const relocated = new Map(Object.entries({
   "install-anchor.cjs": "08e385ebea86c1b3b3fe431acc29e0e34457e4e97895f9ff18d5b677a5270518",
@@ -314,7 +316,7 @@ const options = {
           execFileSync("/usr/bin/codesign", ["--verify", "--strict", targetFile], { stdio: "ignore" });
         }
         const manifestNames = [...include.filter((n) => n !== "order-install.cjs"), ...generatedProducts].sort();
-        if (manifestNames.length !== 49) throw Error("自构建清单项数不符");
+        if (manifestNames.length !== 50) throw Error("自构建清单项数不符");
         const manifestFiles = {};
         for (const name of manifestNames) {
           manifestFiles[name] = digest(path.join(dir, name), undefined, signedNative.has(name));

@@ -1,0 +1,1803 @@
+/* 拾页第二阶段：智能整理向导 UI 与持久化撤销交互（批次 3） */
+(function (global) {
+  "use strict";
+
+  const host = {
+    $: (id) => (typeof $ === "function" ? $(id) : host.$(id)),
+    esc: (v) => (typeof esc === "function" ? esc(v) : global.esc?.(v)),
+    openDialog: (...a) => (typeof openDialog === "function" ? openDialog(...a) : global.openDialog?.(...a)),
+    closeDialog: () => (typeof closeDialog === "function" ? closeDialog() : global.closeDialog?.()),
+    msg: (...a) => (typeof msg === "function" ? msg(...a) : host.msg(...a)),
+    render: (...a) => (typeof render === "function" ? render(...a) : global.render?.(...a)),
+    go: (...a) => (typeof go === "function" ? go(...a) : global.go?.(...a)),
+    sync: (db) => (typeof sync === "function" ? sync(db) : global.sync?.(db)),
+    call: (...a) => (typeof call === "function" ? call(...a) : host.call(...a)),
+    modelCall: (...a) => (typeof modelCall === "function" ? modelCall(...a) : host.modelCall(...a)),
+    lookup: () => (typeof lookup === "function" ? lookup() : host.lookup()),
+    pathName: (p, d) => (typeof pathName === "function" ? pathName(p, d) : global.pathName?.(p, d)),
+    providerLabel: () => (typeof providerLabel === "function" ? providerLabel() : global.providerLabel?.()),
+    projectId: () => (typeof projectId === "function" ? projectId() : global.projectId?.()),
+    items: () => (typeof items !== "undefined" ? items : host.items()),
+    folders: () => (typeof folders !== "undefined" ? folders : global.folders || []),
+    projects: () => (typeof projects !== "undefined" ? projects : global.projects || []),
+    settings: () => (typeof settings !== "undefined" ? settings : global.settings || {}),
+    modelSettings: () => (typeof modelSettings !== "undefined" ? modelSettings : global.modelSettings || { mode: "off" }),
+    accessToken: () => (typeof accessToken !== "undefined" ? accessToken : global.accessToken),
+    modal: () => (typeof modal !== "undefined" ? modal : global.modal),
+    here: () => (typeof here !== "undefined" ? here : global.here),
+    resetHere: () => { if (typeof here !== "undefined") here = 0; else global.here = 0; },
+  };
+
+  const MAX_UTF8_FILENAME_BYTES = 180;
+  const MAX_TITLE_LEN = 100;
+  const WIN_RESERVED_RE = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i;
+  const BAD_NAME_RE = /[\\/:*?"<>|\x00-\x1f\x7f]|[. ]$/;
+
+  function htmlEsc(v) {
+    const e = host.esc(v); if (typeof e === "string") return e;
+    return String(v ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function utf8Bytes(str) {
+    if (typeof TextEncoder !== "undefined") {
+      return new TextEncoder().encode(String(str || "")).length;
+    }
+    if (typeof Buffer !== "undefined") {
+      return Buffer.byteLength(String(str || ""), "utf8");
+    }
+    return String(str || "").length * 3;
+  }
+
+  function normKey(s) {
+    return String(s || "").normalize("NFC").trim().toLowerCase();
+  }
+
+  function splitLockedExt(fileName) {
+    const raw = String(fileName || "");
+    const dot = raw.lastIndexOf(".");
+    if (dot <= 0 || dot === raw.length - 1) {
+      return { stem: raw, ext: "" };
+    }
+    const ext = raw.slice(dot).toLowerCase();
+    if (!/^\.[a-z0-9]{1,12}$/.test(ext)) {
+      return { stem: raw, ext: "" };
+    }
+    return { stem: raw.slice(0, dot), ext };
+  }
+
+  function composeLockedFileName(stemInput, lockedExt) {
+    const stem = String(stemInput ?? "").normalize("NFC").trim();
+    const ext = String(lockedExt || "").toLowerCase();
+    if (!stem) return "";
+    return stem + ext;
+  }
+
+  function safeFileNameCheck(fileName) {
+    if (typeof fileName !== "string") return { ok: false, reason: "文件名无效" };
+    const nfc = fileName.normalize("NFC");
+    if (!nfc || !nfc.trim()) return { ok: false, reason: "文件名不能为空" };
+    if (/^\.\.?$/.test(nfc)) return { ok: false, reason: "文件名不能为 . 或 .." };
+    if (BAD_NAME_RE.test(nfc) || WIN_RESERVED_RE.test(nfc)) {
+      return { ok: false, reason: "文件名包含非法字符或系统保留名" };
+    }
+    if (utf8Bytes(nfc) > MAX_UTF8_FILENAME_BYTES) {
+      return { ok: false, reason: "文件名超出 180 字节上限" };
+    }
+    return { ok: true, reason: "" };
+  }
+
+  function targetDirKeyOf(row) {
+    if (row.targetSlotId) return "slot:" + row.targetSlotId;
+    return "dir:" + (row.targetDir || 0);
+  }
+
+  /**
+   * 实时校验审核表全部选中行：检查标题非空、扩展名锁定、safeName、180B 限长、
+   * 组合内子附件重名、以及批后逻辑目录同名冲突（支持同批 A↔B 互换）。
+   */
+  function validateReviewPlan(rows, dbItems, projectIndex) {
+    const selectedById = new Map();
+    for (const r of rows || []) {
+      if (r.selected) selectedById.set(r.id, r);
+    }
+
+    // 1) 未参与本批的活跃条目占据槽位；选中条目中未改名的附件也占据目标目录槽位
+    const staticOccupied = new Map(); // slotKey -> itemTitle
+    for (const item of dbItems || []) {
+      if (item.deleted || item.p !== projectIndex) continue;
+      if (selectedById.has(item.id)) continue;
+      const dKey = "dir:" + (item.dir || 0);
+      for (const f of item.files || []) {
+        staticOccupied.set(
+          `${projectIndex}|${dKey}|${normKey(f.name)}`,
+          item.title || f.name,
+        );
+      }
+    }
+
+    const batchCounts = new Map(); // fullKey -> count
+    for (const row of rows || []) {
+      if (!row.selected) continue;
+      const dKey = targetDirKeyOf(row);
+      for (const fp of row.files || []) {
+        const finalName = fp.willRename ? fp.afterName : fp.beforeName;
+        const fullKey = `${projectIndex}|${dKey}|${normKey(finalName)}`;
+        batchCounts.set(fullKey, (batchCounts.get(fullKey) || 0) + 1);
+      }
+    }
+
+    const rowErrors = new Map();
+    let totalErrors = 0;
+
+    for (const row of rows || []) {
+      const errs = [];
+      if (row.selected) {
+        const t = String(row.afterTitle || "").trim();
+        if (!t) errs.push("标题不能为空");
+        else if ([...t].length > MAX_TITLE_LEN) errs.push("标题不能超过 100 字");
+
+        const dKey = targetDirKeyOf(row);
+        const intraUsed = new Set();
+        for (const fp of row.files || []) {
+          const finalName = fp.willRename ? fp.afterName : fp.beforeName;
+          const locked = splitLockedExt(fp.beforeName).ext;
+          if (fp.willRename) {
+            const chk = safeFileNameCheck(finalName);
+            if (!chk.ok) {
+              errs.push(`「${fp.beforeName}」：${chk.reason}`);
+              continue;
+            }
+            if (locked && !finalName.toLowerCase().endsWith(locked)) {
+              errs.push(`「${fp.beforeName}」：扩展名 ${locked} 已锁定，不可更改`);
+              continue;
+            }
+          }
+          const nk = normKey(finalName);
+          if (intraUsed.has(nk)) {
+            errs.push(`组合资料内存在重名附件：${finalName}`);
+          } else {
+            intraUsed.add(nk);
+          }
+          const fullKey = `${projectIndex}|${dKey}|${nk}`;
+          if (staticOccupied.has(fullKey)) {
+            errs.push(`目标目录已有同名文件：${finalName}`);
+          } else if ((batchCounts.get(fullKey) || 0) > 1) {
+            errs.push(`本批整理目标目录内重名冲突：${finalName}`);
+          }
+        }
+      }
+      if (errs.length) {
+        rowErrors.set(row.id, errs);
+        totalErrors += errs.length;
+      }
+    }
+
+    return { valid: totalErrors === 0, totalErrors, rowErrors };
+  }
+
+  function formatUndoFeedback(res) {
+    const restored = res?.restoredCount ?? 0;
+    const skipped = Array.isArray(res?.skipped) ? res.skipped : [];
+    const removed = Array.isArray(res?.removedFolders) ? res.removedFolders : [];
+    const kept = Array.isArray(res?.keptFolders) ? res.keptFolders : [];
+
+    const parts = [`已恢复 ${restored} 条资料`];
+    if (skipped.length) parts.push(`跳过 ${skipped.length} 条冲突资料`);
+    if (removed.length) parts.push(`回收 ${removed.length} 个空目录`);
+    if (kept.length) parts.push(`保留 ${kept.length} 个非空或仍被引用的目录`);
+    return {
+      summary: "撤销智能整理完成 · " + parts.join("，"),
+      hasDetails: skipped.length > 0 || kept.length > 0,
+      restored,
+      skipped,
+      removed,
+      kept,
+    };
+  }
+
+  function renderUndoDetailsHtml(res) {
+    const fb = formatUndoFeedback(res);
+    let html = '<div class="org-undo-report">';
+    html += '<p class="org-undo-summary">' + htmlEsc(fb.summary) + "</p>";
+    if (fb.skipped.length) {
+      html += '<div class="org-undo-sec"><h4>已跳过条目（保留现状，未覆盖）</h4><ul class="org-undo-list">';
+      for (const s of fb.skipped) {
+        html +=
+          '<li><b>' +
+          htmlEsc(s.title || "条目 #" + s.id) +
+          '</b><span class="org-err-inline"> · ' +
+          htmlEsc(s.reason || "检测到二次修改冲突") +
+          "</span></li>";
+      }
+      html += "</ul></div>";
+    }
+    if (fb.removed.length) {
+      html +=
+        '<div class="org-undo-sec"><h4>已回收空目录</h4><p class="small">' +
+        fb.removed.map((f) => htmlEsc(f.name || String(f.id))).join("、") +
+        "</p></div>";
+    }
+    if (fb.kept.length) {
+      html += '<div class="org-undo-sec"><h4>已保留新建目录</h4><ul class="org-undo-list">';
+      for (const k of fb.kept) {
+        html +=
+          '<li><b>' +
+          htmlEsc(k.name || String(k.id)) +
+          '</b><span class="small"> · ' +
+          htmlEsc(k.reason || "目录内仍有资料") +
+          "</span></li>";
+      }
+      html += "</ul></div>";
+    }
+    html +=
+      '<div class="row org-footer"><span class="grow"></span><button class="primary" data-a="close">知道了</button></div>';
+    html += "</div>";
+    return html;
+  }
+
+  // ===================== 浏览器交互向导 =====================
+  let orgState = null;
+
+  function resetOrganizeState() {
+    if (orgState && (orgState.aiBusy || orgState.aiClassifyBusy)) {
+      try {
+        host.modelCall("cancel");
+      } catch {}
+    }
+    orgState = null;
+  }
+
+  function projectLooseCount(p) {
+    return host.items().filter(
+      (r) => !r.deleted && r.p === p && (r.dir || 0) === 0,
+    ).length;
+  }
+
+  function projectAllCount(p) {
+    return host.items().filter((r) => !r.deleted && r.p === p).length;
+  }
+
+  function projectPendingCount(p, includeSubfolders) {
+    return host.items()
+      .filter(
+        (r) =>
+          !r.deleted &&
+          r.p === p &&
+          (includeSubfolders ? true : (r.dir || 0) === 0),
+      )
+      .reduce(
+        (sum, r) => sum + (r.files || []).filter((f) => !!f.pending).length,
+        0,
+      );
+  }
+
+  function sampleRenamePreview(state) {
+    const p = state.projectIndex;
+    const sample = host.items().find(
+      (r) =>
+        !r.deleted &&
+        r.p === p &&
+        (state.includeSubfolders ? true : (r.dir || 0) === 0) &&
+        (r.files || []).some((f) => !f.pending),
+    );
+    if (!sample) return "";
+    const f = sample.files.find((x) => !x.pending);
+    const { ext } = splitLockedExt(f.name);
+    const tpl = getActiveTemplateFolders(state);
+    const firstLabel = (tpl?.[0]?.shortLabel || "归类").slice(0, 6);
+    const d = new Date(sample.created || Date.now());
+    const dateStr =
+      String(d.getFullYear()) +
+      String(d.getMonth() + 1).padStart(2, "0") +
+      String(d.getDate()).padStart(2, "0");
+    const m = (f.original || f.name).match(/(20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])/);
+    const prefix = m ? m[1] + m[2] + m[3] : dateStr;
+    const core = splitLockedExt(f.name).stem.replace(/[^\p{L}\p{N}_-]+/gu, "").slice(0, 12) || "资料示例";
+    return `${f.name} → ${prefix}_${firstLabel}_${core}${ext}`;
+  }
+
+  function getActiveTemplateFolders(state) {
+    if (state.mode === "ai" && Array.isArray(state.aiTreeFolders) && state.aiTreeFolders.length) {
+      return state.aiTreeFolders;
+    }
+    const all = [
+      ...(state.templates?.builtin || []),
+      ...(state.templates?.custom || []),
+    ];
+    const picked = all.find((t) => t.id === state.selectedTemplateId) || all[0];
+    return picked ? picked.folders || [] : [];
+  }
+
+  function getActiveTemplateMeta(state) {
+    if (state.mode === "ai") {
+      return { id: "ai-suggested", name: "AI 建议结构" };
+    }
+    const all = [
+      ...(state.templates?.builtin || []),
+      ...(state.templates?.custom || []),
+    ];
+    const picked = all.find((t) => t.id === state.selectedTemplateId) || all[0];
+    return {
+      id: picked?.id || "general-5",
+      name: picked?.name || "通用五段式编号模板",
+    };
+  }
+
+  async function openAutoOrganizeWizard(projectIdx) {
+    const p = Number.isInteger(projectIdx) ? projectIdx : host.projectId();
+    if (!Number.isInteger(p) || p < 0 || !host.projects()?.[p]) {
+      host.msg("请先进入一个项目后再使用智能整理");
+      return;
+    }
+    const loose = projectLooseCount(p);
+    const all = projectAllCount(p);
+    orgState = {
+      step: 1,
+      projectIndex: p,
+      projectName: host.projects()[p].n,
+      includeSubfolders: loose === 0 && all > 0,
+      mode: "builtin",
+      templates: { builtin: [], custom: [], warning: "" },
+      selectedTemplateId: "general-5",
+      customEditor: null,
+      renameFiles: true,
+      renameCompositeFiles: true, // Q1 默认 true
+      aiIncludeContent: false,
+      aiTreePreview: null,
+      aiTreeFolders: null,
+      aiBusy: false,
+      aiStatus: "",
+      aiError: "",
+      plan: null,
+      filterTab: "all",
+      userEditedIds: new Set(),
+      aiClassifyPreview: null,
+      aiClassifyIncludeContent: false,
+      aiClassifyBusy: false,
+      aiClassifyStatus: "",
+      aiClassifyError: "",
+      aiClassifyWarnings: [],
+      loadingPreview: false,
+      applying: false,
+    };
+
+    try {
+      const tplData = await host.call("organizeTemplatesList");
+      if (!orgState) return;
+      orgState.templates = tplData || { builtin: [], custom: [], warning: "" };
+    } catch (e) {
+      if (!orgState) return;
+      orgState.aiError = e.message || "无法读取整理模板";
+    }
+    renderOrganizeWizard();
+  }
+
+  function renderWizardStepsHeader(step) {
+    const steps = [
+      [1, "1. 范围与方案"],
+      [2, "2. 审核与微调"],
+      [3, "3. 执行整理"],
+    ];
+    return (
+      '<div class="org-steps" role="list">' +
+      steps
+        .map(
+          ([n, label]) =>
+            '<span class="org-step' +
+            (step === n ? " active" : step > n ? " done" : "") +
+            '" role="listitem">' +
+            htmlEsc(label) +
+            "</span>",
+        )
+        .join('<span class="org-step-sep" aria-hidden="true">›</span>') +
+      "</div>"
+    );
+  }
+
+  function renderStep1Html(state) {
+    const p = state.projectIndex;
+    const loose = projectLooseCount(p);
+    const all = projectAllCount(p);
+    const pendingCount = projectPendingCount(p, state.includeSubfolders);
+    const modelEnabled = host.modelSettings()?.mode && host.modelSettings().mode !== "off";
+    const builtinList = state.templates?.builtin || [];
+    const customList = state.templates?.custom || [];
+
+    let html = '<div class="org-scroll" id="orgScroll">';
+    if (state.templates?.warning) {
+      html += '<p class="org-warn-banner">' + htmlEsc(state.templates.warning) + "</p>";
+    }
+
+    // 1. 整理范围
+    html += '<section class="org-sec">';
+    html += '<h3 class="org-sec-title">整理范围 · ' + htmlEsc(state.projectName) + "</h3>";
+    html += '<div class="org-scope-row">';
+    html +=
+      '<label class="org-radio"><input type="radio" name="orgScope" value="root"' +
+      (!state.includeSubfolders ? " checked" : "") +
+      ' data-org-change="scope"><span>仅项目根目录散放文件（' +
+      loose +
+      " 份）</span></label>";
+    html +=
+      '<label class="org-radio"><input type="radio" name="orgScope" value="all"' +
+      (state.includeSubfolders ? " checked" : "") +
+      ' data-org-change="scope"><span>包含子目录文件（共 ' +
+      all +
+      " 份）</span></label>";
+    html += "</div>";
+    if (pendingCount > 0) {
+      html +=
+        '<p class="org-info-banner">检测到 ' +
+        pendingCount +
+        " 个待核对原件附件：整理时将仅移动目录并保留其原文件名，避免影响原件核验。</p>";
+    }
+    html += "</section>";
+
+    // 2. 目录结构方案
+    html += '<section class="org-sec">';
+    html += '<h3 class="org-sec-title">目录结构方案</h3>';
+    html += '<div class="seg org-mode-seg" role="tablist">';
+    html +=
+      '<button type="button" role="tab" aria-selected="' +
+      (state.mode === "builtin") +
+      '" class="' +
+      (state.mode === "builtin" ? "on" : "") +
+      '" data-a="orgMode:builtin">内置模板</button>';
+    html +=
+      '<button type="button" role="tab" aria-selected="' +
+      (state.mode === "custom") +
+      '" class="' +
+      (state.mode === "custom" ? "on" : "") +
+      '" data-a="orgMode:custom">自定义模板</button>';
+    html +=
+      '<button type="button" role="tab" aria-selected="' +
+      (state.mode === "ai") +
+      '" class="' +
+      (state.mode === "ai" ? "on" : "") +
+      (!modelEnabled ? " muted" : "") +
+      '" data-a="orgMode:ai">AI 建议结构</button>';
+    html += "</div>";
+
+    if (state.mode === "builtin") {
+      html += '<div class="org-tpl-grid">';
+      for (const tpl of builtinList) {
+        const on = state.selectedTemplateId === tpl.id;
+        html +=
+          '<button type="button" class="org-tpl-card' +
+          (on ? " sel" : "") +
+          '" data-a="orgPickTpl:' +
+          htmlEsc(tpl.id) +
+          '">' +
+          '<div class="org-tpl-head"><b>' +
+          htmlEsc(tpl.name) +
+          '</b><span class="org-badge">' +
+          (tpl.folders?.length || 0) +
+          " 个子目录</span></div>" +
+          '<p class="small">' +
+          htmlEsc(tpl.description || "") +
+          "</p>" +
+          '<div class="org-chips">' +
+          (tpl.folders || [])
+            .map((f) => '<span class="org-chip">' + htmlEsc(f.name) + "</span>")
+            .join("") +
+          "</div></button>";
+      }
+      html += "</div>";
+      html +=
+        '<p class="small org-hint">按需创建：仅创建实际分入文件的子目录，已存在的同语义目录自动复用，绝不产生空文件夹。</p>';
+    } else if (state.mode === "custom") {
+      html += '<div class="org-custom-bar"><span class="small">自定义模板保存在本机，最多 20 套。</span><button type="button" class="outline" data-a="orgCustomNew">＋ 新建模板</button></div>';
+      if (state.customEditor) {
+        const ed = state.customEditor;
+        html += '<div class="org-custom-form">';
+        html +=
+          '<label for="orgCustomName">模板名称</label><input id="orgCustomName" maxlength="40" value="' +
+          htmlEsc(ed.name) +
+          '" placeholder="例如：市场活动归档模板">';
+        html +=
+          '<label for="orgCustomDesc">适用说明（可选）</label><input id="orgCustomDesc" maxlength="80" value="' +
+          htmlEsc(ed.description) +
+          '" placeholder="简要说明适用场景">';
+        html +=
+          '<label for="orgCustomFolders">编号子目录（每行一个，1 至 20 个）</label><textarea id="orgCustomFolders" rows="5" placeholder="01_方案与预算&#10;02_素材原稿&#10;03_定稿交付">' +
+          htmlEsc(ed.foldersText) +
+          "</textarea>";
+        html +=
+          '<div class="row org-custom-actions"><button type="button" class="outline" data-a="orgCustomCancel">取消编辑</button><button type="button" class="primary" data-a="orgCustomSave">保存模板</button></div>';
+        html += "</div>";
+      }
+      if (!customList.length) {
+        html += '<p class="small org-empty-note">暂无自定义模板，可点击上方「新建模板」创建，或从 AI 建议结构另存。</p>';
+      } else {
+        html += '<div class="org-tpl-grid">';
+        for (const tpl of customList) {
+          const on = state.selectedTemplateId === tpl.id;
+          html +=
+            '<div class="org-tpl-card' +
+            (on ? " sel" : "") +
+            '">' +
+            '<div class="org-tpl-head"><button type="button" class="org-tpl-pick grow" data-a="orgPickTpl:' +
+            htmlEsc(tpl.id) +
+            '"><b>' +
+            htmlEsc(tpl.name) +
+            '</b></button><button type="button" class="outline sm" data-a="orgCustomEdit:' +
+            htmlEsc(tpl.id) +
+            '">编辑</button><button type="button" class="outline sm danger" data-a="orgCustomDel:' +
+            htmlEsc(tpl.id) +
+            '">删除</button></div>' +
+            (tpl.description ? '<p class="small">' + htmlEsc(tpl.description) + "</p>" : "") +
+            '<div class="org-chips">' +
+            (tpl.folders || [])
+              .map((f) => '<span class="org-chip">' + htmlEsc(f.name) + "</span>")
+              .join("") +
+            "</div></div>";
+        }
+        html += "</div>";
+      }
+    } else {
+      // AI 建议结构
+      if (!modelEnabled) {
+        html +=
+          '<div class="org-ai-disabled"><p class="small">当前未启用模型（模型处于关闭状态）。如需使用「AI 建议结构」，请先前往设置配置本机 Ollama、HTTPS API 或 CLI 模型。</p><button type="button" class="outline" data-a="orgGotoSettings">前往模型设置</button></div>';
+      } else {
+        html += '<div class="org-ai-box">';
+        html +=
+          '<p class="small">当前模型：<b>' +
+          htmlEsc(host.providerLabel() || host.modelSettings().mode) +
+          "</b>。生成前会先在本机展示脱敏外发预览，确认后才发送单次请求。</p>";
+        html +=
+          '<label class="check"><input type="checkbox" id="orgAiTreeContent" data-org-change="aiTreeContent"' +
+          (state.aiIncludeContent ? " checked" : "") +
+          ">本次包含正文与 OCR 摘录（默认关闭；单条限 300 字、整批限 6000 字，自动脱敏）</label>";
+        html +=
+          '<div class="row org-ai-btns"><button type="button" class="outline" id="orgAiTreePreviewBtn" data-a="orgAiTreePreview"' +
+          (state.aiBusy ? " disabled" : "") +
+          ">生成脱敏外发预览（零网络）</button>" +
+          (state.aiBusy
+            ? '<button type="button" class="outline danger" data-a="orgAiCancel">取消请求</button>'
+            : "") +
+          "</div>";
+
+        if (state.aiStatus) {
+          html += '<p class="small" role="status">' + htmlEsc(state.aiStatus) + "</p>";
+        }
+        if (state.aiError) {
+          html += '<p class="org-err-banner" role="alert">' + htmlEsc(state.aiError) + "</p>";
+        }
+
+        if (state.aiTreePreview) {
+          const pv = state.aiTreePreview;
+          html += '<div class="org-ai-preview" id="orgAiTreePreviewCard">';
+          html +=
+            '<div class="org-ai-preview-head"><b>即将外发的脱敏数据预览</b><span class="small">共 ' +
+            pv.itemCount +
+            " 条元信息" +
+            (pv.excerptCount ? ` · 含 ${pv.excerptCount} 条脱敏摘录（${pv.excerptChars} 字）` : " · 不含正文/OCR 摘录") +
+            "</span></div>";
+          html +=
+            '<details class="org-json-details" open><summary>查看脱敏 JSON 载荷（不含本机路径与密钥）</summary><pre class="org-json-pre" id="orgAiTreeJson">' +
+            htmlEsc(pv.payloadJson) +
+            "</pre></details>";
+          html +=
+            '<div class="row org-ai-confirm-row"><button type="button" class="primary" id="orgAiTreeConfirmBtn" data-a="orgAiTreeRun"' +
+            (state.aiBusy ? " disabled" : "") +
+            ">确认外发并生成建议目录树</button></div>";
+          html += "</div>";
+        }
+
+        if (Array.isArray(state.aiTreeFolders) && state.aiTreeFolders.length) {
+          const existingFolders = host.folders().filter(
+            (f) => f.p === state.projectIndex,
+          );
+          html += '<div class="org-ai-tree-editor" id="orgAiTreeEditor">';
+          html +=
+            '<div class="row org-tree-head"><b>可编辑 AI 建议目录树（' +
+            state.aiTreeFolders.length +
+            ' 个）</b><span class="grow"></span><button type="button" class="outline sm" data-a="orgAiTreeAdd">＋ 新增目录</button><button type="button" class="outline sm" data-a="orgAiTreeSaveTpl">另存为自定义模板</button></div>';
+          html += '<div class="org-tree-rows">';
+          state.aiTreeFolders.forEach((f, idx) => {
+            html += '<div class="org-tree-row">';
+            html +=
+              '<input class="org-tree-name" maxlength="48" value="' +
+              htmlEsc(f.name) +
+              '" data-org-tree="name:' +
+              idx +
+              '" aria-label="目录名">';
+            html +=
+              '<input class="org-tree-short" maxlength="12" value="' +
+              htmlEsc(f.shortLabel || "") +
+              '" data-org-tree="shortLabel:' +
+              idx +
+              '" placeholder="简称" aria-label="目录简称">';
+            html +=
+              '<select class="org-tree-reuse" data-org-tree="reuse:' +
+              idx +
+              '" aria-label="复用已有目录"><option value="">新建子目录</option>' +
+              existingFolders
+                .map(
+                  (ex) =>
+                    '<option value="' +
+                    ex.id +
+                    '"' +
+                    (f.reuseFolderId === ex.id ? " selected" : "") +
+                    ">复用：" +
+                    htmlEsc(ex.n) +
+                    "</option>",
+                )
+                .join("") +
+              "</select>";
+            html += '<div class="org-tree-ops">';
+            html +=
+              '<button type="button" class="outline sm" data-a="orgAiTreeUp:' +
+              idx +
+              '"' +
+              (idx === 0 ? " disabled" : "") +
+              ">↑</button>";
+            html +=
+              '<button type="button" class="outline sm" data-a="orgAiTreeDown:' +
+              idx +
+              '"' +
+              (idx === state.aiTreeFolders.length - 1 ? " disabled" : "") +
+              ">↓</button>";
+            html +=
+              '<button type="button" class="outline sm danger" data-a="orgAiTreeDel:' +
+              idx +
+              '"' +
+              (state.aiTreeFolders.length <= 1 ? " disabled" : "") +
+              ">删</button>";
+            html += "</div>";
+            if (f.reason) {
+              html += '<div class="org-tree-reason small">' + htmlEsc(f.reason) + "</div>";
+            }
+            html += "</div>";
+          });
+          html += "</div></div>";
+        }
+        html += "</div>";
+      }
+    }
+    html += "</section>";
+
+    // 3. 规范重命名设置
+    const sampleLine = sampleRenamePreview(state);
+    html += '<section class="org-sec">';
+    html += '<h3 class="org-sec-title">规范重命名</h3>';
+    html +=
+      '<label class="check"><input type="checkbox" id="orgRenameFiles" data-org-change="renameFiles"' +
+      (state.renameFiles ? " checked" : "") +
+      ">同步规范展示标题与库内磁盘文件名（锁定扩展名，保持校验完整）</label>";
+    if (sampleLine && state.renameFiles) {
+      html += '<p class="small org-sample">样例预览：<code>' + htmlEsc(sampleLine) + "</code></p>";
+    }
+    html +=
+      '<label class="check"><input type="checkbox" id="orgKeepComposite" data-org-change="keepComposite"' +
+      (!state.renameCompositeFiles ? " checked" : "") +
+      (!state.renameFiles ? " disabled" : "") +
+      ">组合资料仅改标题、保留子附件原名</label>";
+    html += "</section>";
+
+    html += "</div>";
+
+    const canProceed =
+      !state.loadingPreview &&
+      !state.aiBusy &&
+      (state.includeSubfolders ? all > 0 : loose > 0) &&
+      (state.mode !== "ai" || (Array.isArray(state.aiTreeFolders) && state.aiTreeFolders.length > 0)) &&
+      (state.mode !== "custom" || customList.some((t) => t.id === state.selectedTemplateId));
+
+    html += '<div class="row org-footer">';
+    html += '<button type="button" class="outline" data-a="close">取消</button>';
+    html += '<span class="grow"></span>';
+    html +=
+      '<button type="button" class="primary" id="orgNextStepBtn" data-a="orgToStep2"' +
+      (canProceed ? "" : " disabled") +
+      ">" +
+      (state.loadingPreview ? "正在分析…" : "下一步：生成整理预览") +
+      "</button>";
+    html += "</div>";
+    return html;
+  }
+
+  function renderStep2Html(state) {
+    const plan = state.plan;
+    const rows = plan?.items || [];
+    const validation = validateReviewPlan(rows, host.items(), state.projectIndex);
+    const modelEnabled = host.modelSettings()?.mode && host.modelSettings().mode !== "off";
+
+    const counts = {
+      all: rows.length,
+      good: rows.filter((r) => r.level === "good").length,
+      close: rows.filter((r) => r.level === "close").length,
+      none: rows.filter((r) => r.level === "none").length,
+      skipped: rows.filter((r) => !r.selected).length,
+    };
+    const missIds = rows
+      .filter((r) => !r.selected || r.level !== "good")
+      .map((r) => r.id);
+
+    const visibleRows = rows.filter((r) => {
+      if (state.filterTab === "good") return r.level === "good";
+      if (state.filterTab === "close") return r.level === "close";
+      if (state.filterTab === "none") return r.level === "none";
+      if (state.filterTab === "skipped") return !r.selected;
+      return true;
+    });
+
+    const slots = plan?.slots || [];
+    const existingOtherFolders = host.folders().filter(
+      (f) =>
+        f.p === state.projectIndex &&
+        !slots.some((s) => s.existingFolderId === f.id),
+    );
+
+    let html = '<div class="org-step2-top">';
+    html += '<div class="org-filter-bar" role="tablist">';
+    for (const [key, label] of [
+      ["all", "全部"],
+      ["good", "已归类"],
+      ["close", "候选接近"],
+      ["none", "待确认"],
+      ["skipped", "已跳过"],
+    ]) {
+      html +=
+        '<button type="button" role="tab" aria-selected="' +
+        (state.filterTab === key) +
+        '" class="org-pill' +
+        (state.filterTab === key ? " on" : "") +
+        '" data-a="orgFilter:' +
+        key +
+        '">' +
+        label +
+        " (" +
+        counts[key] +
+        ")</button>";
+    }
+    html += "</div>";
+    html += '<div class="org-ai-recheck-bar">';
+    if (modelEnabled) {
+      html +=
+        '<button type="button" class="outline" id="orgAiClassifyPreviewBtn" data-a="orgAiClassifyPreview"' +
+        (state.aiClassifyBusy || !missIds.length ? " disabled" : "") +
+        ">仅对未命中项用 AI 复判 (" +
+        missIds.length +
+        ")</button>";
+      if (state.aiClassifyBusy) {
+        html +=
+          '<button type="button" class="outline danger" data-a="orgAiCancel">取消</button>';
+      }
+    } else {
+      html +=
+        '<button type="button" class="outline" disabled title="请先在设置中配置模型">仅对未命中项用 AI 复判（未配模型）</button>';
+    }
+    html += "</div>";
+    html += "</div>";
+
+    html += '<div class="org-scroll" id="orgScroll">';
+
+    if (state.aiClassifyStatus) {
+      html += '<p class="small" role="status">' + htmlEsc(state.aiClassifyStatus) + "</p>";
+    }
+    if (state.aiClassifyError) {
+      html += '<p class="org-err-banner" role="alert">' + htmlEsc(state.aiClassifyError) + "</p>";
+    }
+    if (state.aiClassifyWarnings.length) {
+      html +=
+        '<div class="org-warn-banner" id="orgAiWarnings">' +
+        state.aiClassifyWarnings.map((w) => "<div>" + htmlEsc(w) + "</div>").join("") +
+        "</div>";
+    }
+
+    if (state.aiClassifyPreview) {
+      const pv = state.aiClassifyPreview;
+      html += '<div class="org-ai-preview" id="orgAiClassifyPreviewCard">';
+      html +=
+        '<div class="org-ai-preview-head"><b>AI 复判外发脱敏预览</b><span class="small">共 ' +
+        pv.itemCount +
+        " 条 · 分 " +
+        pv.batchCount +
+        " 批发送" +
+        (pv.excerptCount ? ` · 含 ${pv.excerptCount} 条脱敏摘录` : " · 不含正文/OCR 摘录") +
+        "</span></div>";
+      html +=
+        '<label class="check"><input type="checkbox" data-org-change="aiClassifyContent"' +
+        (state.aiClassifyIncludeContent ? " checked" : "") +
+        ">包含正文与 OCR 摘录（更改后将刷新脱敏预览）</label>";
+      html +=
+        '<details class="org-json-details"><summary>查看首批脱敏 JSON 载荷</summary><pre class="org-json-pre">' +
+        htmlEsc(pv.batches?.[0]?.payloadJson || "{}") +
+        "</pre></details>";
+      html +=
+        '<div class="row org-ai-confirm-row"><button type="button" class="outline sm" data-a="orgAiClassifyDismiss">收起</button><button type="button" class="primary sm" id="orgAiClassifyConfirmBtn" data-a="orgAiClassifyRun"' +
+        (state.aiClassifyBusy ? " disabled" : "") +
+        ">确认外发并复判</button></div>";
+      html += "</div>";
+    }
+
+    if (!visibleRows.length) {
+      html += '<p class="small org-empty-note">当前筛选条件下没有资料条目。</p>';
+    } else {
+      html += '<div class="org-review-list">';
+      for (const row of visibleRows) {
+        const errs = validation.rowErrors.get(row.id) || [];
+        const badgeCls =
+          row.aiFallback
+            ? "fallback"
+            : row.level === "good"
+              ? "good"
+              : row.level === "close"
+                ? "close"
+                : "none";
+        const badgeText =
+          row.aiFallback
+            ? "离线降级"
+            : row.level === "good"
+              ? "已归类"
+              : row.level === "close"
+                ? "候选接近"
+                : "待确认";
+        const curTargetVal = row.targetSlotId
+          ? "slot:" + row.targetSlotId
+          : "dir:" + (row.targetDir || 0);
+
+        html +=
+          '<article class="org-row' +
+          (row.selected ? " selected" : "") +
+          (errs.length ? " has-err" : "") +
+          '" data-row-id="' +
+          row.id +
+          '">';
+
+        // 行头：勾选 + 原位置/原名 + 置信徽章 + 依据
+        html += '<div class="org-row-head">';
+        html +=
+          '<label class="org-row-check"><input type="checkbox" data-org-row="select:' +
+          row.id +
+          '"' +
+          (row.selected ? " checked" : "") +
+          '><span class="org-orig-title">' +
+          htmlEsc(row.beforeTitle) +
+          "</span></label>";
+        html +=
+          '<span class="org-conf-badge ' +
+          badgeCls +
+          '">' +
+          badgeText +
+          (row.confidence ? " · " + Math.round(row.confidence * 100) + "%" : "") +
+          "</span>";
+        html += "</div>";
+
+        html +=
+          '<div class="org-row-meta small">原位置：' +
+          htmlEsc(host.pathName(row.beforeP, row.beforeDir) || state.projectName) +
+          " · " +
+          htmlEsc(row.why || "") +
+          "</div>";
+
+        // 候选接近 Top-2 快捷芯片
+        if (row.level === "close" && Array.isArray(row.candidates) && row.candidates.length) {
+          html += '<div class="org-top2-chips"><span class="small">快捷选择：</span>';
+          for (const c of row.candidates.slice(0, 2)) {
+            const val = c.existingFolderId !== null ? "dir:" + c.existingFolderId : "slot:" + c.slotId;
+            html +=
+              '<button type="button" class="org-chip-btn' +
+              (curTargetVal === val ? " on" : "") +
+              '" data-a="orgQuickPick:' +
+              row.id +
+              ":" +
+              htmlEsc(val) +
+              '">' +
+              htmlEsc(c.name) +
+              (c.willCreate ? " [新建]" : "") +
+              "</button>";
+          }
+          html += "</div>";
+        }
+
+        // 编辑区：目标目录 + 新标题
+        html += '<div class="org-row-grid">';
+        html += '<div class="org-field"><span class="org-field-lbl">目标子目录</span><select data-org-row="target:' + row.id + '">';
+        html +=
+          '<option value="dir:' +
+          (row.beforeDir || 0) +
+          '"' +
+          (curTargetVal === "dir:" + (row.beforeDir || 0) ? " selected" : "") +
+          ">保持原位置（不移动）</option>";
+        for (const s of slots) {
+          const v = s.existingFolderId !== null ? "dir:" + s.existingFolderId : "slot:" + s.slotId;
+          html +=
+            '<option value="' +
+            htmlEsc(v) +
+            '"' +
+            (curTargetVal === v ? " selected" : "") +
+            ">" +
+            htmlEsc(s.name) +
+            (s.willCreate ? " [新建]" : " [已有]") +
+            "</option>";
+        }
+        for (const ex of existingOtherFolders) {
+          const v = "dir:" + ex.id;
+          html +=
+            '<option value="' +
+            htmlEsc(v) +
+            '"' +
+            (curTargetVal === v ? " selected" : "") +
+            ">" +
+            htmlEsc(ex.n) +
+            " [已有]</option>";
+        }
+        html += "</select></div>";
+
+        html +=
+          '<div class="org-field"><span class="org-field-lbl">新展示标题</span><input type="text" maxlength="100" value="' +
+          htmlEsc(row.afterTitle) +
+          '" data-org-row="title:' +
+          row.id +
+          '"' +
+          (!row.selected ? " disabled" : "") +
+          "></div>";
+        html += "</div>";
+
+        // 附件磁盘名编辑区（锁定扩展名）
+        if (row.files && row.files.length) {
+          html += '<div class="org-file-edits">';
+          row.files.forEach((fp, fIdx) => {
+            const locked = splitLockedExt(fp.beforeName);
+            const curParts = splitLockedExt(fp.afterName);
+            const stemVal = locked.ext && fp.afterName.toLowerCase().endsWith(locked.ext)
+              ? fp.afterName.slice(0, -locked.ext.length)
+              : curParts.stem;
+            html += '<div class="org-file-line">';
+            html +=
+              '<span class="org-file-orig small" title="' +
+              htmlEsc(fp.beforeName) +
+              '">' +
+              htmlEsc(fp.beforeName) +
+              " →</span>";
+            if (fp.blockedByPending) {
+              html += '<span class="small org-pending-tag">原件待核对，保持原文件名</span>';
+            } else if (!state.renameFiles || (row.isComposite && !state.renameCompositeFiles)) {
+              html +=
+                '<span class="small org-file-keep">' +
+                htmlEsc(fp.beforeName) +
+                "（保持原磁盘名）</span>";
+            } else {
+              html +=
+                '<div class="org-stem-wrap"><input type="text" class="org-stem-input" value="' +
+                htmlEsc(stemVal) +
+                '" data-org-row="file:' +
+                row.id +
+                ":" +
+                fIdx +
+                '"' +
+                (!row.selected ? " disabled" : "") +
+                ' aria-label="新磁盘文件名">' +
+                (locked.ext
+                  ? '<span class="org-ext-lock" aria-label="锁定扩展名">' +
+                    htmlEsc(locked.ext) +
+                    "</span>"
+                  : "") +
+                "</div>";
+            }
+            html += "</div>";
+          });
+          html += "</div>";
+        }
+
+        if (errs.length) {
+          html +=
+            '<div class="org-row-errs" role="alert">' +
+            errs.map((e) => "<div>" + htmlEsc(e) + "</div>").join("") +
+            "</div>";
+        }
+        html += "</article>";
+      }
+      html += "</div>";
+    }
+    html += "</div>";
+
+    // 底部实时摘要与提交按钮
+    const selectedRows = rows.filter((r) => r.selected);
+    const neededNewSlots = computeNeededNewFolders(plan, selectedRows);
+    const renameFileCount = selectedRows.reduce(
+      (sum, r) => sum + (r.files || []).filter((fp) => fp.willRename && fp.afterName !== fp.beforeName).length,
+      0,
+    );
+
+    html += '<div class="org-summary-bar">';
+    html +=
+      '<div class="org-summary-text small">已选 <b>' +
+      selectedRows.length +
+      "</b> 条 · 新建 <b>" +
+      neededNewSlots.length +
+      "</b> 个目录 · 同步改名 <b>" +
+      renameFileCount +
+      "</b> 个附件" +
+      (!validation.valid
+        ? ' · <span class="org-err-inline">存在 ' + validation.totalErrors + " 处名称/冲突错误</span>"
+        : "") +
+      "</div>";
+    html += '<div class="row org-footer-btns">';
+    html += '<button type="button" class="outline" data-a="orgBackStep1">上一步</button>';
+    html +=
+      '<button type="button" class="primary" id="orgApplyBtn" data-a="orgApply"' +
+      (!selectedRows.length || !validation.valid || state.applying || state.aiClassifyBusy
+        ? " disabled"
+        : "") +
+      ">确认执行整理</button>";
+    html += "</div></div>";
+
+    return html;
+  }
+
+  function computeNeededNewFolders(plan, selectedRows) {
+    const slotById = new Map((plan?.slots || []).map((s) => [s.slotId, s]));
+    const needed = new Set();
+    for (const r of selectedRows || []) {
+      if (!r.targetSlotId) continue;
+      let cur = slotById.get(r.targetSlotId);
+      while (cur && cur.willCreate) {
+        needed.add(cur.slotId);
+        cur = cur.parentSlotId ? slotById.get(cur.parentSlotId) : null;
+      }
+    }
+    return (plan?.slots || [])
+      .filter((s) => needed.has(s.slotId))
+      .map((s) => ({
+        slotId: s.slotId,
+        name: s.name,
+        parentSlotId: s.parentSlotId ?? null,
+        parentExistingFolderId:
+          s.parentSlotId == null
+            ? 0
+            : (slotById.get(s.parentSlotId)?.existingFolderId ?? null),
+      }));
+  }
+
+  function renderOrganizeWizard() {
+    if (!orgState) return;
+    const scrollEl = host.$("orgScroll");
+    const prevScroll = scrollEl ? scrollEl.scrollTop : 0;
+
+    const bodyHtml =
+      '<div class="org-wizard">' +
+      renderWizardStepsHeader(orgState.step) +
+      (orgState.step === 1 ? renderStep1Html(orgState) : renderStep2Html(orgState)) +
+      "</div>";
+
+    host.openDialog("organize", "智能整理 · " + orgState.projectName, bodyHtml, true);
+    const nextScroll = host.$("orgScroll");
+    if (nextScroll && prevScroll) nextScroll.scrollTop = prevScroll;
+    bindOrganizeInputs();
+  }
+
+  function bindOrganizeInputs() {
+    const overlay = host.$("overlay");
+    if (!overlay || !orgState) return;
+
+    overlay.onchange = (e) => {
+      if (!orgState) return;
+      const el = e.target;
+      const chg = el.dataset?.orgChange;
+      if (chg === "scope") {
+        orgState.includeSubfolders = el.value === "all";
+        orgState.aiTreePreview = null;
+        renderOrganizeWizard();
+        return;
+      }
+      if (chg === "renameFiles") {
+        orgState.renameFiles = !!el.checked;
+        renderOrganizeWizard();
+        return;
+      }
+      if (chg === "keepComposite") {
+        // 勾选「组合资料仅改标题、保留子附件原名」=> renameCompositeFiles = false
+        orgState.renameCompositeFiles = !el.checked;
+        renderOrganizeWizard();
+        return;
+      }
+      if (chg === "aiTreeContent") {
+        orgState.aiIncludeContent = !!el.checked;
+        orgState.aiTreePreview = null;
+        renderOrganizeWizard();
+        return;
+      }
+      if (chg === "aiClassifyContent") {
+        orgState.aiClassifyIncludeContent = !!el.checked;
+        orgState.aiClassifyPreview = null;
+        triggerAiClassifyPreview();
+        return;
+      }
+
+      const treeBind = el.dataset?.orgTree;
+      if (treeBind && orgState.aiTreeFolders) {
+        const [field, idxStr] = treeBind.split(":");
+        const item = orgState.aiTreeFolders[Number(idxStr)];
+        if (item) {
+          if (field === "reuse") {
+            item.reuseFolderId = el.value ? Number(el.value) : null;
+          } else {
+            item[field] = el.value;
+          }
+        }
+        return;
+      }
+
+      const rowBind = el.dataset?.orgRow;
+      if (rowBind && orgState.plan) {
+        const [kind, idStr, fIdxStr] = rowBind.split(":");
+        const row = orgState.plan.items.find((x) => x.id === Number(idStr));
+        if (!row) return;
+        orgState.userEditedIds.add(row.id);
+        if (kind === "select") {
+          row.selected = !!el.checked;
+          renderOrganizeWizard();
+        } else if (kind === "target") {
+          applyTargetSelection(row, el.value);
+          renderOrganizeWizard();
+        }
+      }
+    };
+
+    overlay.oninput = (e) => {
+      if (!orgState) return;
+      const el = e.target;
+      const treeBind = el.dataset?.orgTree;
+      if (treeBind && orgState.aiTreeFolders) {
+        const [field, idxStr] = treeBind.split(":");
+        const item = orgState.aiTreeFolders[Number(idxStr)];
+        if (item && field !== "reuse") item[field] = el.value;
+        return;
+      }
+      const rowBind = el.dataset?.orgRow;
+      if (!rowBind || !orgState.plan) return;
+      const [kind, idStr, fIdxStr] = rowBind.split(":");
+      const row = orgState.plan.items.find((x) => x.id === Number(idStr));
+      if (!row) return;
+      orgState.userEditedIds.add(row.id);
+      if (kind === "title") {
+        row.afterTitle = el.value;
+        updateLiveValidationInPlace();
+      } else if (kind === "file") {
+        const fp = row.files?.[Number(fIdxStr)];
+        if (!fp || fp.blockedByPending) return;
+        const lockedExt = splitLockedExt(fp.beforeName).ext;
+        fp.afterName = composeLockedFileName(el.value, lockedExt);
+        fp.willRename = fp.afterName !== fp.beforeName;
+        updateLiveValidationInPlace();
+      }
+    };
+  }
+
+  function applyTargetSelection(row, val) {
+    if (val.startsWith("slot:")) {
+      const slotId = val.slice(5);
+      const slot = orgState.plan.slots.find((s) => s.slotId === slotId);
+      row.targetSlotId = slotId;
+      row.targetDir = 0;
+      row.targetFolderName = slot ? slot.name : "";
+      row.willCreateFolder = !!slot?.willCreate;
+      row.selected = true;
+    } else if (val.startsWith("dir:")) {
+      const dirId = Number(val.slice(4));
+      const slot = orgState.plan.slots.find((s) => s.existingFolderId === dirId);
+      const folder = host.folders().find((f) => f.id === dirId);
+      row.targetSlotId = null;
+      row.targetDir = dirId;
+      row.targetFolderName = slot?.name || folder?.n || "";
+      row.willCreateFolder = false;
+      if (dirId !== row.beforeDir) row.selected = true;
+    }
+  }
+
+  function updateLiveValidationInPlace() {
+    if (!orgState || !orgState.plan) return;
+    const rows = orgState.plan.items;
+    const validation = validateReviewPlan(rows, host.items(), orgState.projectIndex);
+    const applyBtn = host.$("orgApplyBtn");
+    const selectedRows = rows.filter((r) => r.selected);
+    if (applyBtn) {
+      applyBtn.disabled =
+        !selectedRows.length || !validation.valid || orgState.applying || orgState.aiClassifyBusy;
+    }
+    const overlay = host.$("overlay");
+    if (!overlay) return;
+    for (const card of overlay.querySelectorAll(".org-row[data-row-id]")) {
+      const id = Number(card.dataset.rowId);
+      const errs = validation.rowErrors.get(id) || [];
+      card.classList.toggle("has-err", errs.length > 0);
+      let box = card.querySelector(".org-row-errs");
+      if (errs.length) {
+        if (!box) {
+          box = document.createElement("div");
+          box.className = "org-row-errs";
+          box.setAttribute("role", "alert");
+          card.appendChild(box);
+        }
+        box.innerHTML = errs.map((e) => "<div>" + htmlEsc(e) + "</div>").join("");
+      } else if (box) {
+        box.remove();
+      }
+    }
+    const summaryEl = overlay.querySelector(".org-summary-text");
+    if (summaryEl) {
+      const needed = computeNeededNewFolders(orgState.plan, selectedRows);
+      const renameCount = selectedRows.reduce(
+        (sum, r) => sum + (r.files || []).filter((fp) => fp.willRename && fp.afterName !== fp.beforeName).length,
+        0,
+      );
+      summaryEl.innerHTML =
+        "已选 <b>" +
+        selectedRows.length +
+        "</b> 条 · 新建 <b>" +
+        needed.length +
+        "</b> 个目录 · 同步改名 <b>" +
+        renameCount +
+        "</b> 个附件" +
+        (!validation.valid
+          ? ' · <span class="org-err-inline">存在 ' + validation.totalErrors + " 处名称/冲突错误</span>"
+          : "");
+    }
+  }
+
+  async function triggerAiTreePreview() {
+    if (!orgState || orgState.aiBusy) return;
+    orgState.aiBusy = true;
+    orgState.aiError = "";
+    orgState.aiStatus = "正在本机生成脱敏预览（零网络）…";
+    renderOrganizeWizard();
+    try {
+      const pv = await host.modelCall("organizeAiTreePreview", {
+        projectIndex: orgState.projectIndex,
+        includeSubfolders: orgState.includeSubfolders,
+        includeContent: orgState.aiIncludeContent,
+      });
+      if (!orgState) return;
+      orgState.aiTreePreview = pv;
+      orgState.aiStatus = "脱敏预览已就绪，请核对后点击「确认外发并生成建议目录树」。";
+    } catch (e) {
+      if (!orgState) return;
+      orgState.aiError = e.message || "生成脱敏预览失败";
+      orgState.aiStatus = "";
+    } finally {
+      if (orgState) {
+        orgState.aiBusy = false;
+        renderOrganizeWizard();
+      }
+    }
+  }
+
+  async function triggerAiTreeRun() {
+    if (!orgState || orgState.aiBusy || !orgState.aiTreePreview) return;
+    const pv = orgState.aiTreePreview;
+    orgState.aiBusy = true;
+    orgState.aiError = "";
+    orgState.aiStatus = "正在请求模型生成建议目录树…";
+    renderOrganizeWizard();
+    try {
+      const res = await host.modelCall("organizeAiTreeRun", {
+        confirmToken: pv.confirmToken,
+        payloadDigest: pv.payloadDigest,
+      });
+      if (!orgState) return;
+      orgState.aiTreePreview = null;
+      orgState.aiTreeFolders = (res.folders || []).map((f) => ({
+        name: f.name,
+        shortLabel: f.shortLabel,
+        reuseFolderId: f.reuseFolderId ?? null,
+        reason: f.reason || "",
+      }));
+      orgState.aiStatus = "已生成 " + orgState.aiTreeFolders.length + " 个建议子目录，可自由编辑或排序后再继续。";
+    } catch (e) {
+      if (!orgState) return;
+      orgState.aiTreePreview = null;
+      orgState.aiError = (e.message || "模型请求失败") + "，可重试或切换回内置模板离线整理。";
+      orgState.aiStatus = "";
+    } finally {
+      if (orgState) {
+        orgState.aiBusy = false;
+        renderOrganizeWizard();
+      }
+    }
+  }
+
+  async function generateStep2Plan() {
+    if (!orgState || orgState.loadingPreview) return;
+    orgState.loadingPreview = true;
+    orgState.aiError = "";
+    renderOrganizeWizard();
+    try {
+      const meta = getActiveTemplateMeta(orgState);
+      const arg = {
+        projectIndex: orgState.projectIndex,
+        includeSubfolders: orgState.includeSubfolders,
+        renameFiles: orgState.renameFiles,
+        renameCompositeFiles: orgState.renameCompositeFiles,
+        templateId: meta.id,
+        templateName: meta.name,
+      };
+      if (orgState.mode === "ai") {
+        arg.templateFolders = (orgState.aiTreeFolders || []).map((f, idx) => ({
+          code: String(idx + 1).padStart(2, "0"),
+          name: String(f.name || "").trim(),
+          shortLabel: String(f.shortLabel || "").trim(),
+          reuseFolderId: f.reuseFolderId ?? null,
+          keywords: [],
+          auxKeywords: [],
+          exts: [],
+          kindHints: [],
+        }));
+      }
+      const plan = await host.call("organizePreviewOffline", arg);
+      if (!orgState) return;
+      orgState.plan = plan;
+      orgState.step = 2;
+      orgState.filterTab = "all";
+      orgState.userEditedIds = new Set();
+      orgState.aiClassifyPreview = null;
+      orgState.aiClassifyWarnings = [];
+      orgState.aiClassifyError = "";
+      orgState.aiClassifyStatus = "";
+    } catch (e) {
+      if (!orgState) return;
+      orgState.aiError = e.message || "生成整理预览失败";
+    } finally {
+      if (orgState) {
+        orgState.loadingPreview = false;
+        renderOrganizeWizard();
+      }
+    }
+  }
+
+  async function triggerAiClassifyPreview() {
+    if (!orgState || !orgState.plan || orgState.aiClassifyBusy) return;
+    const missIds = orgState.plan.items
+      .filter((r) => !r.selected || r.level !== "good")
+      .map((r) => r.id);
+    if (!missIds.length) {
+      host.msg("当前没有需要 AI 复判的未命中条目");
+      return;
+    }
+    orgState.aiClassifyBusy = true;
+    orgState.aiClassifyError = "";
+    orgState.aiClassifyStatus = "正在生成 AI 复判脱敏预览（零网络）…";
+    renderOrganizeWizard();
+    try {
+      const arg = {
+        projectIndex: orgState.projectIndex,
+        targetItemIds: missIds,
+        includeSubfolders: orgState.includeSubfolders,
+        includeContent: orgState.aiClassifyIncludeContent,
+        renameFiles: orgState.renameFiles,
+        renameCompositeFiles: orgState.renameCompositeFiles,
+      };
+      if (orgState.mode === "ai") {
+        arg.aiFolders = orgState.aiTreeFolders;
+      } else {
+        arg.templateId = getActiveTemplateMeta(orgState).id;
+      }
+      const pv = await host.modelCall("organizeAiClassifyPreview", arg);
+      if (!orgState) return;
+      orgState.aiClassifyPreview = pv;
+      orgState.aiClassifyStatus = "";
+    } catch (e) {
+      if (!orgState) return;
+      orgState.aiClassifyError = e.message || "无法生成 AI 复判预览";
+      orgState.aiClassifyStatus = "";
+    } finally {
+      if (orgState) {
+        orgState.aiClassifyBusy = false;
+        renderOrganizeWizard();
+      }
+    }
+  }
+
+  async function triggerAiClassifyRun() {
+    if (!orgState || !orgState.plan || !orgState.aiClassifyPreview || orgState.aiClassifyBusy) {
+      return;
+    }
+    const pv = orgState.aiClassifyPreview;
+    orgState.aiClassifyBusy = true;
+    orgState.aiClassifyError = "";
+    orgState.aiClassifyStatus = "正在串行调用模型复判未命中条目…";
+    renderOrganizeWizard();
+    try {
+      const res = await host.modelCall("organizeAiClassifyRun", {
+        confirmToken: pv.confirmToken,
+        payloadDigest: pv.payloadDigest,
+      });
+      if (!orgState || !orgState.plan) return;
+      orgState.aiClassifyPreview = null;
+      orgState.aiClassifyWarnings = Array.isArray(res.warnings) ? res.warnings : [];
+      const mergedById = new Map((res.items || []).map((x) => [x.id, x]));
+      orgState.plan.items = orgState.plan.items.map((existing) => {
+        // 保留用户已手改的行
+        if (orgState.userEditedIds.has(existing.id)) return existing;
+        return mergedById.get(existing.id) || existing;
+      });
+      if (Array.isArray(res.slots) && res.slots.length) {
+        orgState.plan.slots = res.slots;
+      }
+      orgState.aiClassifyStatus =
+        `复判完成：成功 ${res.completedBatches}/${res.batchCount} 批` +
+        (res.failedBatches ? `（${res.failedBatches} 批已降级回离线结果）` : "");
+    } catch (e) {
+      if (!orgState) return;
+      orgState.aiClassifyPreview = null;
+      orgState.aiClassifyError =
+        (e.message || "AI 复判失败") + "，已保留当前离线规则结果与手工修改。";
+      orgState.aiClassifyStatus = "";
+    } finally {
+      if (orgState) {
+        orgState.aiClassifyBusy = false;
+        renderOrganizeWizard();
+      }
+    }
+  }
+
+  async function executeAutoOrganize() {
+    if (!orgState || !orgState.plan || orgState.applying) return;
+    const rows = orgState.plan.items;
+    const validation = validateReviewPlan(rows, host.items(), orgState.projectIndex);
+    const selectedRows = rows.filter((r) => r.selected);
+    if (!selectedRows.length || !validation.valid) return;
+
+    orgState.applying = true;
+    const meta = getActiveTemplateMeta(orgState);
+    const foldersToCreate = computeNeededNewFolders(orgState.plan, selectedRows);
+    const payload = {
+      projectIndex: orgState.projectIndex,
+      templateId: meta.id,
+      templateName: meta.name,
+      foldersToCreate,
+      items: selectedRows.map((r) => ({
+        id: r.id,
+        moveRev: r.moveRev,
+        targetP: r.targetP,
+        targetDir: r.targetDir,
+        targetSlotId: r.targetSlotId,
+        afterTitle: String(r.afterTitle || "").trim(),
+        files: (r.files || []).map((fp) => ({
+          key: fp.key,
+          afterName: fp.willRename ? fp.afterName : fp.beforeName,
+        })),
+      })),
+    };
+
+    const overlay = host.$("overlay");
+    const guardEl = host.$("guard");
+    if (overlay) overlay.inert = true;
+    if (guardEl) {
+      guardEl.innerHTML =
+        '<div class="cover"><section class="dialog" role="status" aria-live="polite"><div class="org-progress-box"><b>正在执行智能整理…</b><p class="small" id="orgProgressText">正在核对原件与规范目录…</p></div></section></div>';
+    }
+
+    try {
+      const res = await host.call("autoOrganizeApply", payload);
+      host.sync(res.db);
+      resetOrganizeState();
+      host.closeDialog();
+      host.render();
+      const batch = res.batch || res.db?.undo?.batch;
+      const summary =
+        `智能整理完成：已归类 ${res.movedCount} 条` +
+        (res.renamedCount ? `，规范改名 ${res.renamedCount} 个附件` : "") +
+        (res.createdFolders?.length ? `，新建 ${res.createdFolders.length} 个目录` : "");
+      host.msg(summary, batch && "autoOrganizeUndo", (session) => {
+        if (batch && batch === host.settings()?.undo?.batch) {
+          return runAutoOrganizeUndo(session, batch);
+        }
+      });
+    } catch (e) {
+      if (orgState) orgState.applying = false;
+      if (guardEl) guardEl.innerHTML = "";
+      if (overlay) overlay.inert = false;
+      if (orgState) {
+        orgState.aiClassifyError = "执行整理失败：" + (e.message || "请核对资料库状态");
+        renderOrganizeWizard();
+      } else {
+        host.msg("执行整理失败：" + (e.message || ""));
+      }
+    } finally {
+      if (guardEl && !orgState) guardEl.innerHTML = "";
+      if (overlay && !orgState) overlay.inert = false;
+    }
+  }
+
+  async function runAutoOrganizeUndo(
+    session = host.accessToken(),
+    batch = host.settings()?.undo?.batch,
+  ) {
+    if (!batch) {
+      host.msg("暂无可撤销的智能整理批次");
+      return;
+    }
+    const guardEl = host.$("guard");
+    if (guardEl) {
+      guardEl.innerHTML =
+        '<div class="cover"><section class="dialog" role="status">正在安全撤销本次智能整理…</section></div>';
+    }
+    try {
+      const res = await host.call("autoOrganizeUndo", { batch }, session);
+      const changed = res.db?.rev !== host.settings()?.rev;
+      if (res.db) host.sync(res.db);
+      if (guardEl) guardEl.innerHTML = "";
+      // 若当前正停留在被回收的目录内，自动回退到该项目根目录
+      if (host.here() && !host.folders().some((f) => f.id === host.here())) { host.resetHere(); }
+      host.render();
+      if (changed && host.modal() === "search") host.lookup();
+      const fb = formatUndoFeedback(res);
+      host.msg(fb.summary);
+      if (fb.hasDetails) {
+        host.openDialog("undoReport", "撤销智能整理结果", renderUndoDetailsHtml(res));
+      }
+    } catch (e) {
+      if (guardEl) guardEl.innerHTML = "";
+      host.msg("撤销智能整理失败：" + (e.message || ""));
+    }
+  }
+
+  async function saveCustomTemplateFromForm() {
+    if (!orgState || !orgState.customEditor) return;
+    const name = host.$("orgCustomName")?.value?.trim() || "";
+    const description = host.$("orgCustomDesc")?.value?.trim() || "";
+    const rawLines = (host.$("orgCustomFolders")?.value || "")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!name || !rawLines.length) {
+      host.msg("请填写模板名称并至少输入 1 个子目录");
+      return;
+    }
+    try {
+      const saved = await host.call("organizeTemplatesSave", {
+        id: orgState.customEditor.id || undefined,
+        name,
+        description,
+        folders: rawLines.map((fn, idx) => ({
+          code: String(idx + 1).padStart(2, "0"),
+          name: fn,
+        })),
+      });
+      const tplData = await host.call("organizeTemplatesList");
+      if (!orgState) return;
+      orgState.templates = tplData;
+      orgState.selectedTemplateId = saved.id;
+      orgState.customEditor = null;
+      renderOrganizeWizard();
+      host.msg("自定义模板已保存");
+    } catch (e) {
+      host.msg("保存模板失败：" + (e.message || ""));
+    }
+  }
+
+  async function saveAiTreeAsCustomTemplate() {
+    if (!orgState || !Array.isArray(orgState.aiTreeFolders) || !orgState.aiTreeFolders.length) {
+      return;
+    }
+    const name = (orgState.projectName + " · AI 结构").slice(0, 40);
+    try {
+      const saved = await host.call("organizeTemplatesSave", {
+        name,
+        description: "由 AI 建议结构另存",
+        folders: orgState.aiTreeFolders.map((f, idx) => ({
+          code: String(idx + 1).padStart(2, "0"),
+          name: String(f.name || "").trim(),
+          shortLabel: String(f.shortLabel || "").trim(),
+        })),
+      });
+      const tplData = await host.call("organizeTemplatesList");
+      if (!orgState) return;
+      orgState.templates = tplData;
+      host.msg("已另存为自定义模板「" + saved.name + "」");
+    } catch (e) {
+      host.msg("另存模板失败：" + (e.message || ""));
+    }
+  }
+
+  async function organizeAction(cmd, x, fullAction) {
+    switch (cmd) {
+      case "openAutoOrganize":
+        return openAutoOrganizeWizard();
+      case "autoOrganizeUndo":
+        return runAutoOrganizeUndo();
+      case "orgMode":
+        if (!orgState) return true;
+        orgState.mode = x;
+        if (x === "custom" && orgState.templates?.custom?.length) {
+          if (!orgState.templates.custom.some((t) => t.id === orgState.selectedTemplateId)) {
+            orgState.selectedTemplateId = orgState.templates.custom[0].id;
+          }
+        } else if (x === "builtin" && orgState.templates?.builtin?.length) {
+          if (!orgState.templates.builtin.some((t) => t.id === orgState.selectedTemplateId)) {
+            orgState.selectedTemplateId = orgState.templates.builtin[0].id;
+          }
+        }
+        renderOrganizeWizard();
+        return true;
+      case "orgPickTpl":
+        if (!orgState) return true;
+        orgState.selectedTemplateId = x;
+        renderOrganizeWizard();
+        return true;
+      case "orgCustomNew":
+        if (!orgState) return true;
+        orgState.customEditor = { id: "", name: "", description: "", foldersText: "01_立项资料\n02_过程记录\n03_交付定稿" };
+        renderOrganizeWizard();
+        return true;
+      case "orgCustomEdit": {
+        if (!orgState) return true;
+        const t = (orgState.templates?.custom || []).find((c) => c.id === x);
+        if (!t) return true;
+        orgState.customEditor = {
+          id: t.id,
+          name: t.name,
+          description: t.description || "",
+          foldersText: (t.folders || []).map((f) => f.name).join("\n"),
+        };
+        renderOrganizeWizard();
+        return true;
+      }
+      case "orgCustomCancel":
+        if (!orgState) return true;
+        orgState.customEditor = null;
+        renderOrganizeWizard();
+        return true;
+      case "orgCustomSave":
+        await saveCustomTemplateFromForm();
+        return true;
+      case "orgCustomDel": {
+        if (!orgState) return true;
+        try {
+          await host.call("organizeTemplatesDelete", { id: x });
+          const tplData = await host.call("organizeTemplatesList");
+          if (!orgState) return true;
+          orgState.templates = tplData;
+          if (orgState.selectedTemplateId === x) {
+            orgState.selectedTemplateId =
+              tplData.custom?.[0]?.id || tplData.builtin?.[0]?.id || "general-5";
+          }
+          renderOrganizeWizard();
+          host.msg("已删除自定义模板");
+        } catch (e) {
+          host.msg("删除模板失败：" + (e.message || ""));
+        }
+        return true;
+      }
+      case "orgGotoSettings":
+        resetOrganizeState();
+        host.closeDialog();
+        host.go("settings");
+        return true;
+      case "orgAiTreePreview":
+        await triggerAiTreePreview();
+        return true;
+      case "orgAiTreeRun":
+        await triggerAiTreeRun();
+        return true;
+      case "orgAiCancel":
+        try {
+          await host.modelCall("cancel");
+        } catch {}
+        if (orgState) {
+          orgState.aiBusy = false;
+          orgState.aiClassifyBusy = false;
+          orgState.aiStatus = "已取消模型请求";
+          orgState.aiClassifyStatus = "已取消复判请求";
+          renderOrganizeWizard();
+        }
+        return true;
+      case "orgAiTreeAdd":
+        if (!orgState?.aiTreeFolders) return true;
+        if (orgState.aiTreeFolders.length >= 12) {
+          host.msg("最多支持 12 个建议子目录");
+          return true;
+        }
+        orgState.aiTreeFolders.push({
+          name: String(orgState.aiTreeFolders.length + 1).padStart(2, "0") + "_新目录",
+          shortLabel: "新目录",
+          reuseFolderId: null,
+          reason: "",
+        });
+        renderOrganizeWizard();
+        return true;
+      case "orgAiTreeDel": {
+        if (!orgState?.aiTreeFolders || orgState.aiTreeFolders.length <= 1) return true;
+        orgState.aiTreeFolders.splice(Number(x), 1);
+        renderOrganizeWizard();
+        return true;
+      }
+      case "orgAiTreeUp": {
+        const idx = Number(x);
+        if (!orgState?.aiTreeFolders || idx <= 0) return true;
+        const arr = orgState.aiTreeFolders;
+        [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
+        renderOrganizeWizard();
+        return true;
+      }
+      case "orgAiTreeDown": {
+        const idx = Number(x);
+        if (!orgState?.aiTreeFolders || idx >= orgState.aiTreeFolders.length - 1) return true;
+        const arr = orgState.aiTreeFolders;
+        [arr[idx], arr[idx + 1]] = [arr[idx + 1], arr[idx]];
+        renderOrganizeWizard();
+        return true;
+      }
+      case "orgAiTreeSaveTpl":
+        await saveAiTreeAsCustomTemplate();
+        return true;
+      case "orgToStep2":
+        await generateStep2Plan();
+        return true;
+      case "orgBackStep1":
+        if (!orgState) return true;
+        orgState.step = 1;
+        renderOrganizeWizard();
+        return true;
+      case "orgFilter":
+        if (!orgState) return true;
+        orgState.filterTab = x;
+        renderOrganizeWizard();
+        return true;
+      case "orgQuickPick": {
+        if (!orgState?.plan) return true;
+        const parts = String(fullAction || "").split(":");
+        const id = Number(parts[1]);
+        const targetVal = parts.slice(2).join(":");
+        const row = orgState.plan.items.find((r) => r.id === id);
+        if (row) {
+          orgState.userEditedIds.add(row.id);
+          applyTargetSelection(row, targetVal);
+          renderOrganizeWizard();
+        }
+        return true;
+      }
+      case "orgAiClassifyPreview":
+        await triggerAiClassifyPreview();
+        return true;
+      case "orgAiClassifyDismiss":
+        if (!orgState) return true;
+        orgState.aiClassifyPreview = null;
+        renderOrganizeWizard();
+        return true;
+      case "orgAiClassifyRun":
+        await triggerAiClassifyRun();
+        return true;
+      case "orgApply":
+        await executeAutoOrganize();
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  function updateOrganizeProgress(text) {
+    const el = host.$("orgProgressText");
+    if (el && typeof text === "string") el.textContent = text;
+  }
+
+  if (typeof global !== "undefined") {
+    global.organizeAction = organizeAction;
+    global.cleanupOrganizeWizard = resetOrganizeState;
+    global.runAutoOrganizeUndo = runAutoOrganizeUndo;
+    global.updateOrganizeProgress = updateOrganizeProgress;
+  }
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = Object.freeze({
+      MAX_UTF8_FILENAME_BYTES,
+      htmlEsc,
+      splitLockedExt,
+      composeLockedFileName,
+      safeFileNameCheck,
+      validateReviewPlan,
+      formatUndoFeedback,
+      renderUndoDetailsHtml,
+      computeNeededNewFolders,
+    });
+  }
+})(typeof window !== "undefined" ? window : globalThis);

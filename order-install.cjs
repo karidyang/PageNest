@@ -120,7 +120,7 @@ function selfBuildAuthority() {
     SELF_BUILD_MANIFEST.electron === "45.8.2" && SELF_BUILD_MANIFEST.files &&
     Object.isFrozen(SELF_BUILD_MANIFEST.files), "缺少自构建清单或受核发行锚");
   const entries = Object.entries(SELF_BUILD_MANIFEST.files);
-  need(entries.length === 49 && SELF_BUILD_REQUIRED.every(k => P.hex(SELF_BUILD_MANIFEST.files[k])), "自构建清单不完整");
+  need(entries.length === 50 && SELF_BUILD_REQUIRED.every(k => P.hex(SELF_BUILD_MANIFEST.files[k])), "自构建清单不完整");
   need(process.platform === "darwin" && process.arch === "arm64" && process.versions.electron === "45.8.2" &&
     !process.execArgv.includes("--no-addons") && process.resourcesPath === path.dirname(__dirname), "运行环境不符");
   const appDir = fs.realpathSync.native(__dirname);
