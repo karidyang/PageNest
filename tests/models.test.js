@@ -241,11 +241,14 @@ test("附件逐次授权，候选使用正文，取消提取后不得联网", as
     folders: [],
   };
   let calls = 0;
+  let authorized = true;
   const prepare = async () => {
     calls++;
     return {
       attachments: [{ index: 2, ocr: true, text: "潜水训练 练习深度 35 米" }],
       usage: "使用 OCR",
+      revalidate: async () => {},
+      authorize: () => authorized,
     };
   };
   const item = { ...sample, attachments: ["伪造正文"] };
@@ -253,8 +256,21 @@ test("附件逐次授权，候选使用正文，取消提取后不得联网", as
   assert.equal(calls, 0);
   assert.doesNotMatch(s.seen[0].body, /伪造正文|潜水训练/);
   item.includeText = true;
-  const result = await p.run("suggest", item, data, prepare);
+  await assert.rejects(
+    p.run("suggest", item, data, async () => ({
+      attachments: [{ index: 2, ocr: true, text: "潜水训练 练习深度 35 米" }],
+      usage: "使用 OCR",
+    })),
+    /缺少附件授权/,
+  );
+  assert.equal(s.seen.length, 1);
+  authorized = false;
+  await assert.rejects(p.run("suggest", item, data, prepare), /附件已失效/);
   assert.equal(calls, 1);
+  assert.equal(s.seen.length, 1);
+  authorized = true;
+  const result = await p.run("suggest", item, data, prepare);
+  assert.equal(calls, 2);
   assert.equal(result.usage, "使用 OCR");
   const req = JSON.parse(JSON.parse(s.seen[1].body).messages[1].content);
   assert.equal(req.data.attachments[0].text, "潜水训练 练习深度 35 米");
