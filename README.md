@@ -2,6 +2,39 @@
 
 本机单用户桌面资料库。界面沿用 v6，首版功能以需求 0.4 为基础。本版支持附件正文解析、离线 OCR、全文检索，以及逐次授权的附件内容分类。默认离线，不需要账号，未配置遥测。可选模型由用户主动启用。首次启动请选择可写的本地空目录，已有资料库请单独打开。**默认复制到库并保留原件。主动选择并确认移动后，原路径不再保留已成功移入的文件。试用请使用可丢弃的测试副本。**
 
+## 开源自构建与本机运行（macOS Apple Silicon）
+
+本项目采用**开源自构建模式**：无需硬编码 Apple Developer 团队号即可从源码仓库本机编译、打包并日常运行 `拾页.app`，同时保留完整的运行期完整性校验、默认离线边界与本地隐私/索引保护机制。
+
+### 前置依赖
+
+- macOS（Apple Silicon `arm64`，目标系统 `>= 13.0`）
+- Node.js `>= 22.12`（需附带本机 N-API 头文件 `include/node/node_api.h`）
+- Xcode Command Line Tools（提供 `clang`、`clang++`、`swiftc` 与 `/usr/bin/codesign`，可执行 `xcode-select --install` 安装）
+
+### 克隆、构建与运行
+
+```bash
+npm install
+npm run build
+open "dist/out/拾页-darwin-arm64/拾页.app"
+```
+
+构建脚本 `build.js` 会依次执行：
+
+1. 核验全部 43 件运行期源码、图标 `assets/macos/PageNest.icns` 及 `order-native.mm` 的 SHA-256 钉值；
+2. 调用本机 `esbuild`、`clang`、`swiftc` 与 `clang++` 现场编译 `extract.bundle.js`、`dist/publish`、`recognize` 与 `dist/order-native.node`（不复用任何预编译二进制）；
+3. 为原生助手执行 ad-hoc 签名并生成覆盖全部 46 件运行文件的构建期自构建清单写入包内 `order-install.cjs`；
+4. 清理旧 `electron.icns`、自底向上完成 `.app` 的 ad-hoc 签名并执行 `codesign --verify --deep --strict` 复验。
+
+> 如需离线构建，可将经校验的 `electron-v45.8.2-darwin-arm64.zip` 预先置于 `dist/mirror/`，`build.js` 会自动核对校验表并离线打包。
+
+### 运行期校验与未公证分发说明
+
+- **标准配置目录**：自构建 `拾页.app` 默认使用本机标准配置目录 `~/Library/Application Support/拾页`（以及同级控制目录 `local.shiye.desktop.order` 与封签目录 `local.shiye.desktop.identity`），启动时自动收紧 `umask 077` 与 `0700` 权限，不依赖外部回执 `xattr`。
+- **篡改拒启（Fail-Closed）**：每次启动及运行期均核验 `/usr/bin/codesign --verify --deep --strict` 与 46 件自构建清单（含 `schema.sql`、`dist/publish`、`dist/order-native.node`、`recognize`、`main.js` 等）；任意单字节篡改或未经构建直接运行源码均立即拒绝启动。若未来注入真实 Apple Developer 团队号与受核发行锚，仍自动切换回严格发行验签路径。
+- **未签名/未公证说明**：本机自构建产物采用 macOS 本地 ad-hoc 临时签名，未经 Apple Developer ID 签名与公证，不建议直接跨机分发二进制包。本机直接构建的 `拾页.app` 不带下载隔离属性；若经网络传输后触发 Gatekeeper 拦截，建议接收方在本机从源码重新执行 `npm run build`，勿随意信任来历不明的未公证副本。
+
 ## 01 清理确认保护（源码待实包复验）
 
 “清空本库缓存”和“暂停并清理”都会询问。没有已确认的清理意图时，先在本库私有索引目录独占发布 `guard.pending` 并刷盘，失败则不受理。若失败时已留下禁读保护，会同时撤回旧的索引命中、详情及本地附件授权。该凭据只用于禁读停建。正常取消仅撤销本次保护。用户明确选择取消后，保护件独占改名为 `cancel.pending`，目录刷盘并核对同一对象后取消才提交。重开时只见该文件仍需用户重新决定。若弹窗中断、取消失败或已确认但正式和备用意图均未能提交，重开只见待确认保护时不会自动删除、重建或迁址。请先在“隐私与索引缓存”选择“取消待确认清理”，核销旧问题后再重新发起清理并确认。原先已停建的仍保持停建。

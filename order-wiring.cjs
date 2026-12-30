@@ -6,7 +6,6 @@ const side = main ? "main" : "worker";
 const entry = path.join(__dirname, "index-worker.js");
 const tool = path.join(__dirname, "dist", "publish");
 const command = "config-lock-v1", protocol = "order-commit-v1";
-const publishSHA = "c28b93ad4d2382c5f5609c0f480d86ff80f0bc2ed58cda2cfaf1029d3d0011e8";
 const methods = new Set(["localEvidence", "localUpdate", "readClear", "settleClear", "registryUpdate", "confirmRegistry"]);
 const channels = new Set(["birth","start","retire","catalog","revoke"]);
 const shared = (x,n) => x instanceof Int32Array && x.buffer instanceof SharedArrayBuffer &&
@@ -107,10 +106,10 @@ function connect(stopGuard, subscribed) {
     try { host?.orderAuthority.stop(); } finally { stopGuard(); }
   }
   function helper(profile, file) {
-    need(!stopped && file === tool && profile === release.profile && release.helper === publishSHA &&
+    need(!stopped && file === tool && profile === release.profile && hex(release.helper) &&
       release.command === command && directory(profile) === release.identity);
-    need(image(tool, publishSHA, true) === toolStamp);
-    return freeze({profile,helper:file,identity:release.identity,command,ready:true,sha256:publishSHA});
+    need(image(tool, release.helper, true) === toolStamp);
+    return freeze({profile,helper:file,identity:release.identity,command,ready:true,sha256:release.helper});
   }
   function monitor(b,tid) {
     threads.set(b,tid);

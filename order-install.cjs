@@ -1,8 +1,18 @@
 "use strict";
+const fs = require("node:fs"), os = require("node:os"), { execFileSync } = require("node:child_process");
 const P = require("./private.cjs"), R = require("./records.cjs"), S = require("./store.cjs");
 const { need, freeze, plain, hash, json, path, directory, absent, same, id } = P;
 const { isMainThread, workerData } = require("node:worker_threads");
 const anchor = require("./install-anchor.cjs");
+const TEAM = "XXXXXXXXXX", AUTHORITY = null;
+// 构建期由 build.js 写入 46 件运行文件摘要并由 codesign 封签；未经构建的源码树保持 null 默认拒启。
+const SELF_BUILD_MANIFEST = null;
+const SELF_BUILD_REQUIRED = Object.freeze([
+  "schema.sql", "index-worker.js", "extract.bundle.js", "recognize",
+  "dist/publish", "dist/order-native.node", "main.js",
+  "install-anchor.cjs", "cleanup-inventory.cjs", "order-wiring.cjs",
+]);
+const SELF_BUILD_EXECUTABLES = new Set(["recognize", "dist/publish", "dist/order-native.node"]);
 let provider, connection, attempted = false;
 const frames = new WeakMap();
 let mainPort, mainEntry;
@@ -16,13 +26,305 @@ function entrance() {
   need(isMainThread && mainPort && mainEntry===require.cache[path.join(__dirname,"main.js")] && mainEntry.loaded);
   return mainPort;
 }
-// 签名构建必须静态绑定独立平台凭据。安装目录及相邻清单都不能给自己签发首装许可。
-function issuer() {
-  const team = "XXXXXXXXXX", authority = null;
+function canonicalPath(p) {
+  return typeof p === "string" && path.isAbsolute(p) && p !== "/" && path.resolve(p) === p;
+}
+function supportEntity(p) {
+  need(canonicalPath(p) && fs.realpathSync.native(p) === p, "系统支持目录不规范");
+  const s = P.stat(p);
+  need(s.isDirectory() && (s.uid === 0n || s.uid === BigInt(process.getuid())) && !(s.mode & 0o022n) &&
+    s.birthtimeNs > 0n && s.ino > 0n, "系统支持目录属性异常");
+  return P.entity(s);
+}
+function inspectRuntimeFile(file, expected, executable = false) {
+  need(P.hex(expected) && fs.realpathSync.native(file) === file, "运行文件实路径异常");
+  const s = P.stat(file), owner = BigInt(process.getuid());
+  need(s.isFile() && s.nlink === 1n && s.size > 0n && s.birthtimeNs > 0n &&
+    ((s.uid === owner && s.gid === BigInt(process.getgid())) || (s.uid === 0n && s.gid === 0n)) &&
+    !(s.mode & 0o7022n), "运行文件属性异常");
+  if (executable) need((s.mode & 0o7777n) === 0o755n, "运行助手权限异常");
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    const verify = () => need(P.stamp(fs.fstatSync(fd, { bigint: true })) === P.stamp(s) &&
+      P.stamp(P.stat(file)) === P.stamp(s), "运行文件变化");
+    verify(); need(hash(fs.readFileSync(fd)) === expected, "运行文件摘要不符"); verify();
+    return P.stamp(s);
+  } finally { fs.closeSync(fd); }
+}
+function verifyCodesign(targetPath, deep = false) {
+  const args = deep ? ["--verify", "--deep", "--strict", targetPath] : ["--verify", "--strict", targetPath];
+  execFileSync("/usr/bin/codesign", args, { stdio: "ignore", timeout: 15000 });
+}
+function readPrivateJson(file) {
+  const s = P.check(P.stat(file), false);
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  try {
+    const verify = () => need(P.stamp(fs.fstatSync(fd, { bigint: true })) === P.stamp(s) &&
+      P.stamp(P.stat(file)) === P.stamp(s), "安装凭据变化");
+    verify();
+    need(s.size > 0n && s.size < 16384n, "安装凭据长度异常");
+    const raw = fs.readFileSync(fd, "utf8");
+    verify();
+    return { data: P.parse(raw), stamp: P.stamp(s) };
+  } finally { fs.closeSync(fd); }
+}
+function writeExclusivePrivate(dir, file, body) {
+  const dirId = directory(dir);
+  const dirFd = fs.openSync(dir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    need(P.entity(P.check(fs.fstatSync(dirFd, { bigint: true }), true)) === dirId, "凭据目录变化");
+    const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
+    try {
+      const first = P.check(fs.fstatSync(fd, { bigint: true }), false);
+      fs.writeFileSync(fd, body);
+      fs.fsyncSync(fd);
+      const after = P.check(fs.fstatSync(fd, { bigint: true }), false);
+      need(P.entity(first) === P.entity(after) && P.stamp(after) === P.stamp(P.check(P.stat(file), false)), "凭据落盘换件");
+      return P.stamp(after);
+    } finally { fs.closeSync(fd); }
+  } finally {
+    fs.fsyncSync(dirFd);
+    fs.closeSync(dirFd);
+  }
+}
+function tightenSelfBuildEnv(profile) {
+  process.umask(0o077);
+  const home = process.env.HOME || os.homedir();
+  need(canonicalPath(home) && fs.realpathSync.native(home) === home, "用户主目录不规范");
+  const support = path.join(home, "Library", "Application Support");
+  const expectedProfile = path.join(support, "拾页");
+  need(profile === expectedProfile, "配置目录不符");
+  supportEntity(support);
+  const existing = fs.lstatSync(profile, { throwIfNoEntry: false, bigint: true });
+  if (!existing) {
+    fs.mkdirSync(profile, { mode: 0o700 });
+    return;
+  }
+  need(existing.isDirectory() && existing.uid === BigInt(process.getuid()) &&
+    existing.gid === BigInt(process.getgid()) && fs.realpathSync.native(profile) === profile, "配置目录属性异常");
+  if ((existing.mode & 0o7777n) !== 0o700n) {
+    const fd = fs.openSync(profile, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try {
+      const before = fs.fstatSync(fd, { bigint: true });
+      need(P.entity(before) === P.entity(existing), "配置目录变化");
+      fs.chmodSync(profile, 0o700);
+      const after = fs.fstatSync(fd, { bigint: true });
+      need(P.entity(after) === P.entity(existing) && (after.mode & 0o7777n) === 0o700n &&
+        (P.stat(profile).mode & 0o7777n) === 0o700n, "配置目录收紧失败");
+    } finally { fs.closeSync(fd); }
+  }
+}
+function selfBuildAuthority() {
+  need(SELF_BUILD_MANIFEST && Object.isFrozen(SELF_BUILD_MANIFEST) && SELF_BUILD_MANIFEST.version === 1 &&
+    SELF_BUILD_MANIFEST.mode === "oss-self-build" && SELF_BUILD_MANIFEST.appId === "local.shiye.desktop" &&
+    SELF_BUILD_MANIFEST.electron === "45.8.2" && SELF_BUILD_MANIFEST.files &&
+    Object.isFrozen(SELF_BUILD_MANIFEST.files), "缺少自构建清单或受核发行锚");
+  const entries = Object.entries(SELF_BUILD_MANIFEST.files);
+  need(entries.length === 46 && SELF_BUILD_REQUIRED.every(k => P.hex(SELF_BUILD_MANIFEST.files[k])), "自构建清单不完整");
   need(process.platform === "darwin" && process.arch === "arm64" && process.versions.electron === "45.8.2" &&
-    !process.execArgv.includes("--no-addons") && team !== "XXXXXXXXXX" && /^[A-Z0-9]{10}$/.test(team) &&
-    process.resourcesPath === path.dirname(__dirname) && authority && Object.isFrozen(authority), "缺少受核发行锚");
-  return authority;
+    !process.execArgv.includes("--no-addons") && process.resourcesPath === path.dirname(__dirname), "运行环境不符");
+  const appDir = fs.realpathSync.native(__dirname);
+  const resources = fs.realpathSync.native(path.dirname(appDir));
+  need(appDir === __dirname && resources === path.dirname(__dirname) &&
+    resources.endsWith(".app/Contents/Resources") && path.join(resources, "app") === appDir, "发行目录异常");
+  const bundle = path.dirname(path.dirname(resources));
+  verifyCodesign(bundle, true);
+  for (const rel of SELF_BUILD_EXECUTABLES) verifyCodesign(path.join(appDir, rel), false);
+  const fileStamps = new Map();
+  for (const [rel, expected] of entries) {
+    need(typeof rel === "string" && rel.length > 0 && !rel.startsWith("/") && !rel.includes(".."), "清单路径异常");
+    fileStamps.set(path.join(appDir, rel), inspectRuntimeFile(path.join(appDir, rel), expected, SELF_BUILD_EXECUTABLES.has(rel)));
+  }
+  const env = process.env;
+  const home = env.HOME || os.homedir();
+  need(canonicalPath(home) && fs.realpathSync.native(home) === home, "用户主目录不规范");
+  need((!env.CFFIXED_USER_HOME || env.CFFIXED_USER_HOME === home) &&
+    !["XDG_CONFIG_HOME", "SHIYE_ORDER_ROOT", "SHIYE_PROFILE", "SHIYE_APP_SUPPORT", "ELECTRON_USER_DATA_DIR"]
+      .some(k => Object.hasOwn(env, k)), "环境改向");
+  const support = path.join(home, "Library", "Application Support");
+  const profile = path.join(support, "拾页");
+  const supportId = supportEntity(support);
+  const profileId = directory(profile);
+  const anchorDigest = hash(json(SELF_BUILD_MANIFEST));
+  const sealDir = path.join(support, "local.shiye.desktop.identity");
+  const reserveFile = path.join(sealDir, "v1.reserve");
+  const sealFile = path.join(sealDir, "v1.seal");
+  const lockFile = path.join(sealDir, "v1.lock");
+  const orderBase = path.join(support, "local.shiye.desktop.order");
+  const release = freeze({
+    packaged: true,
+    signed: true,
+    selfBuild: true,
+    appId: "local.shiye.desktop",
+    anchor: anchorDigest,
+    uid: process.getuid(),
+    gid: process.getgid(),
+    home,
+    support,
+    supportId,
+    profile,
+    profileId,
+    resources,
+    libraries: [],
+    oldProfiles: [],
+    digests: SELF_BUILD_MANIFEST.files,
+  });
+  const nativeDigest = SELF_BUILD_MANIFEST.files["dist/order-native.node"];
+  const holds = new WeakMap();
+  const waitBuf = new Int32Array(new SharedArrayBuffer(4));
+  function current(r) {
+    if (r !== release) return false;
+    try {
+      if (process.getuid() !== release.uid || process.getgid() !== release.gid) return false;
+      if (supportEntity(support) !== supportId || directory(profile) !== profileId) return false;
+      for (const [p, expectedStamp] of fileStamps) {
+        if (P.stamp(P.stat(p)) !== expectedStamp) return false;
+      }
+      return true;
+    } catch { return false; }
+  }
+  function pinned(r) {
+    need(current(r) === true, "自构建锚点失效");
+    if (absent(sealDir) || absent(sealFile)) return null;
+    directory(sealDir);
+    const { data } = readPrivateJson(sealFile);
+    need(data && data.v === 1 && R.uuid(data.id) && data.pin && data.pin.id === data.id &&
+      typeof data.pin.base === "string" && typeof data.pin.root === "string" &&
+      P.hex(data.pin.digest) && typeof data.pin.entry === "string", "安装封签损坏");
+    return freeze({
+      id: data.pin.id,
+      base: data.pin.base,
+      root: data.pin.root,
+      digest: data.pin.digest,
+      entry: data.pin.entry,
+    });
+  }
+  function admission(r) {
+    need(isMainThread && current(r) === true, "自构建准入失败");
+    if (absent(sealDir)) {
+      need(absent(orderBase) && absent(path.join(profile, "location-v2.json")), "已有安装根或登记");
+      return "initialize";
+    }
+    directory(sealDir);
+    if (!absent(sealFile)) {
+      need(pinned(r) !== null, "安装封签无效");
+      return "open";
+    }
+    need(absent(reserveFile), "首装未完成且不可复用");
+    need(absent(orderBase) && absent(path.join(profile, "location-v2.json")), "已有安装根或登记");
+    return "initialize";
+  }
+  function ensureSealDir() {
+    if (absent(sealDir)) {
+      fs.mkdirSync(sealDir, { mode: 0o700 });
+      const fd = fs.openSync(support, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+      try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    }
+    directory(sealDir);
+  }
+  function enter(r, mode) {
+    need(current(r) === true && (mode === "initialize" || mode === "inspect"), "启动排他参数不符");
+    if (mode === "initialize") ensureSealDir();
+    else directory(sealDir);
+    const payload = json({ pid: process.pid, mode, side: isMainThread ? "main" : "worker" });
+    let lockStamp;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      try {
+        lockStamp = writeExclusivePrivate(sealDir, lockFile, payload);
+        break;
+      } catch (e) {
+        if (e.code !== "EEXIST") throw e;
+        if (attempt === 39) {
+          let stale = false, staleStamp;
+          try {
+            const existing = readPrivateJson(lockFile);
+            staleStamp = existing.stamp;
+            if (Number.isInteger(existing.data?.pid) && existing.data.pid > 0) {
+              try { process.kill(existing.data.pid, 0); }
+              catch (ke) { if (ke.code === "ESRCH") stale = true; }
+            }
+          } catch {}
+          if (stale && P.stamp(P.stat(lockFile)) === staleStamp) {
+            fs.unlinkSync(lockFile);
+            lockStamp = writeExclusivePrivate(sealDir, lockFile, payload);
+            break;
+          }
+          throw Error("启动排他冲突");
+        }
+        Atomics.wait(waitBuf, 0, 0, 50);
+      }
+    }
+    const token = Object.freeze({ mode });
+    holds.set(token, { stamp: lockStamp });
+    return token;
+  }
+  function leave(hold) {
+    const info = holds.get(hold);
+    need(info, "启动排他令牌无效");
+    holds.delete(hold);
+    directory(sealDir);
+    need(P.stamp(P.check(P.stat(lockFile), false)) === info.stamp, "启动排他锁变化");
+    fs.unlinkSync(lockFile);
+    const fd = fs.openSync(sealDir, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    return true;
+  }
+  function reserve(r, installId) {
+    need(isMainThread && current(r) === true && R.uuid(installId), "首装预约无效");
+    ensureSealDir();
+    need(absent(sealFile), "安装已封签");
+    writeExclusivePrivate(sealDir, reserveFile, json({ v: 1, id: installId, anchor: anchorDigest, profile: profileId }));
+    return true;
+  }
+  function seal(r, installId, pin) {
+    need(isMainThread && current(r) === true && R.uuid(installId), "封签条件不符");
+    plain(pin);
+    need(pin.id === installId, "封签身份不符");
+    directory(sealDir);
+    const reserved = readPrivateJson(reserveFile);
+    need(reserved.data.v === 1 && reserved.data.id === installId && reserved.data.anchor === anchorDigest &&
+      reserved.data.profile === profileId, "首装预约不符");
+    writeExclusivePrivate(sealDir, sealFile, json({ v: 1, id: installId, pin }));
+    return true;
+  }
+  function attestNative(core) {
+    return current(release) === true && !!core && Object.isFrozen(core) && core.abi === 8 &&
+      ["directory", "openDir", "release", "verifyHeld", "unlinkHeld", "publishHeld", "attest"]
+        .every(k => typeof core[k] === "function");
+  }
+  function verifyRelease(r, core) {
+    need(r === release && attestNative(core) === true, "自构建原生模块核验失败");
+    verifyCodesign(bundle, true);
+    for (const rel of SELF_BUILD_EXECUTABLES) verifyCodesign(path.join(appDir, rel), false);
+    for (const [rel, expected] of entries) {
+      need(inspectRuntimeFile(path.join(appDir, rel), expected, SELF_BUILD_EXECUTABLES.has(rel)) ===
+        fileStamps.get(path.join(appDir, rel)), "自构建文件变化");
+    }
+    return true;
+  }
+  return Object.freeze({
+    nativeDigest,
+    attest: () => release,
+    current,
+    admission,
+    pinned,
+    reserve,
+    seal,
+    enter,
+    leave,
+    attestNative,
+    verifyRelease,
+  });
+}
+// 注入真实 Apple Developer 团队号时严格走受核发行锚；开源自构建模式走构建期清单 + codesign 校验。
+function issuer() {
+  if (TEAM !== "XXXXXXXXXX") {
+    need(process.platform === "darwin" && process.arch === "arm64" && process.versions.electron === "45.8.2" &&
+      !process.execArgv.includes("--no-addons") && /^[A-Z0-9]{10}$/.test(TEAM) &&
+      process.resourcesPath === path.dirname(__dirname) && AUTHORITY && Object.isFrozen(AUTHORITY), "缺少受核发行锚");
+    return AUTHORITY;
+  }
+  return selfBuildAuthority();
 }
 function anchorSource() {
   if (!provider) provider = issuer();
@@ -31,6 +333,7 @@ function anchorSource() {
 function boot(profile) {
   need(isMainThread && !attempted && !connection);
   attempted = true;
+  if (TEAM === "XXXXXXXXXX") tightenSelfBuildEnv(profile);
   const source = anchorSource(), release = plain(source.attest());
   need(source.current(release) === true && profile === release.profile);
   // 先取独立一次性状态。检查失败或冷开抛错绝不能转到首装。

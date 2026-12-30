@@ -1251,10 +1251,10 @@ class ContentIndex {
         (!explicit && !!this.resetting) ||
         (!explicit && this.awaitingRetry.has(stop)) ||
         (!explicit && this.publication && !this.canPublish()) ||
-        !this.localMode(lib) ||
         present(request) ||
         present(question) ||
-        present(cancelling)
+        present(cancelling) ||
+        !this.localMode(lib)
       );
     } catch {
       // 无法核对保护件时也不能把旧的视图、摘录或任务当作已获授权。

@@ -13,8 +13,12 @@ function secure(s,dir){
     (dir?s.isDirectory():s.isFile()&&s.nlink===1n),"派生实体不安全");
   return s;
 }
-// 构建时固定原生件摘要。任何替换和禁加载都必须中断，不能从路径参数或旧缓存补证。
-const nativeSHA="b0b2645afe8cd30e3ac6d4ad90a5f05116d6a83f6001a15b84dc18d573751bc9";
+// 原生件摘要由受 codesign 保护的构建期自构建清单或受核发行锚提供，任何替换和禁加载均须中断。
+function expectedNativeSHA(){
+  const digest=require("./order-install.cjs").anchorSource().nativeDigest;
+  if(typeof digest!=="string"||!/^[a-f0-9]{64}$/.test(digest))throw Error("原生模块身份不符");
+  return digest;
+}
 let binary, loadedStamp;
 function loadBinary(){
   const file=require("node:path").join(__dirname,"order-native.node");
@@ -29,7 +33,7 @@ function loadBinary(){
   try{
     const verify=()=>requireValid(stamp(info)===stamp(fs.fstatSync(fd,big))&&stamp(info)===stamp(stat(file))&&
       fs.realpathSync.native(file)===file);
-    verify();requireValid(hash(fs.readFileSync(fd))===nativeSHA);verify();
+    verify();requireValid(hash(fs.readFileSync(fd))===expectedNativeSHA());verify();
     if(!binary){
       const image=require("./order-native.node");
       requireValid(image.abi===8&&Object.isFrozen(image)&&typeof image.attest==="function");
@@ -43,7 +47,7 @@ const commands=new WeakMap();
 let current;
 function source(role){
   const core=loadBinary();
-  if(core.attest()!==true)throw Error("发行身份未核准");
+  if(require("./order-install.cjs").anchorSource().attestNative(core)!==true)throw Error("发行身份未核准");
   need(role==="inventory"&&current,"缺清册持有");
   return current;
 }

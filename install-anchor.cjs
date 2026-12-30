@@ -37,8 +37,12 @@ function owned(s,dir) {
     (dir?s.isDirectory():s.isFile()&&s.nlink===1n),"私有实体");
   return s;
 }
-// 构建时固定原生件摘要。任何替换和禁加载都必须中断，不能从路径参数或旧缓存补证。
-const nativeSHA="b0b2645afe8cd30e3ac6d4ad90a5f05116d6a83f6001a15b84dc18d573751bc9";
+// 原生件摘要由受 codesign 保护的构建期自构建清单或受核发行锚提供，任何替换和禁加载均须中断。
+function expectedNativeSHA(){
+  const digest=require("./order-install.cjs").anchorSource().nativeDigest;
+  if(!hex(digest))throw Error("原生模块身份不符");
+  return digest;
+}
 let binary, loadedStamp;
 function loadBinary(){
   const file=require("node:path").join(__dirname,"order-native.node");
@@ -53,7 +57,7 @@ function loadBinary(){
   try{
     const verify=()=>requireValid(stamp(info)===stamp(fs.fstatSync(fd,big))&&stamp(info)===stamp(stat(file))&&
       fs.realpathSync.native(file)===file);
-    verify();requireValid(hash(fs.readFileSync(fd))===nativeSHA);verify();
+    verify();requireValid(hash(fs.readFileSync(fd))===expectedNativeSHA());verify();
     if(!binary){
       const image=require("./order-native.node");
       requireValid(image.abi===8&&Object.isFrozen(image)&&typeof image.attest==="function");
@@ -62,11 +66,11 @@ function loadBinary(){
     return binary;
   }finally{fs.closeSync(fd)}
 }
-// 团队号及独立权威未交付时由原生校验直接拒绝。正式适配须静态编入并与宿主同步取证。
+// 正式发行锚或自构建清单核验原生模块身份；缺锚、篡改或签名异常一律拒启。
 function source(role){
-  const core=loadBinary();
-  if(core.attest()!==true)throw Error("发行身份未核准");
   const system=require("./order-install.cjs");
+  const core=loadBinary();
+  if(system.anchorSource().attestNative(core)!==true)throw Error("发行身份未核准");
   return role==="anchor"?system.anchorSource():system.inventorySource();
 }
 function directory(p,privateLeaf=true){
@@ -125,7 +129,12 @@ function platform(){
 }
 function verifyRelease(r){
   const resource=r.resources;
-  check(binary.attest()===true&&resource===path.join(__dirname,"..")&&path.join(resource,"app")===__dirname,"发行目录");
+  check(resource===path.join(__dirname,"..")&&path.join(resource,"app")===__dirname,"发行目录");
+  if(r.selfBuild===true){
+    check(platform().verifyRelease(r,binary)===true,"发行签名不符");
+    return;
+  }
+  check(binary.attest()===true,"发行目录");
   const bundle=path.dirname(path.dirname(resource));
   for(const [file,role] of [[bundle,"app"],[path.join(__dirname,"dist","publish"),"publish"],
       [path.join(__dirname,"recognize"),"recognize"],[path.join(__dirname,"order-native.node"),"native"]])
@@ -274,8 +283,9 @@ function first(n,r,l) {
 }
 function context(r,base,app){
   const env=process.env;
-  check((!env.HOME||env.HOME===r.home)&&!["CFFIXED_USER_HOME","XDG_CONFIG_HOME","SHIYE_ORDER_ROOT",
-    "SHIYE_PROFILE","SHIYE_APP_SUPPORT","ELECTRON_USER_DATA_DIR"].some(k=>Object.hasOwn(env,k)),"环境改向");
+  check((!env.HOME||env.HOME===r.home)&&(!env.CFFIXED_USER_HOME||env.CFFIXED_USER_HOME===r.home)&&
+    !["XDG_CONFIG_HOME","SHIYE_ORDER_ROOT","SHIYE_PROFILE","SHIYE_APP_SUPPORT","ELECTRON_USER_DATA_DIR"]
+      .some(k=>Object.hasOwn(env,k)),"环境改向");
   const blocked=[r.profile,...r.libraries,...r.oldProfiles,app];
   if(process.cwd()!=="/")blocked.push(process.cwd());
   check(blocked.every(p=>canonical(p)&&!intersects(p,base)),"控制根冲突");

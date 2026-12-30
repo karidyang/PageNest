@@ -1,12 +1,16 @@
 const fs = require("node:fs"),
+  os = require("node:os"),
   path = require("node:path"),
-  { createHash } = require("node:crypto");
+  { createHash } = require("node:crypto"),
+  { execFileSync } = require("node:child_process");
 const platform = "darwin", arch = "arm64", version = "45.8.2";
 const cache = path.join(__dirname, "dist", "mirror");
 const zip = path.join(cache, "electron-v45.8.2-darwin-arm64.zip");
 const zipDigest = "4b70082b29acbb746d1a0d4f20290ca7f988f2c07a29a2082b2b3b88bac79b1e";
 const appIcon = "assets/macos/PageNest.icns";
 const appIconDigest = "ca963703daaa82e23dba4c2d81ba81afb83cf1b2d926724252ccd1d7511cd9ef";
+const nativeSource = "order-native.mm";
+const nativeSourceDigest = "4b387a9cb921edce09e5b213273fb123aae895777c942714ed5869d28bb57e8b";
 // 只打包运行文件，防止本地测试资料和构建缓存随应用分发。
 const include = [
   "main.js",
@@ -60,18 +64,60 @@ for (const item of include) {
     includeDirs.add(d);
   }
 }
-// 这些摘要只适用于签名前的四件原始输出。签后仍需以最终助手为准单独核准。
+// 四件构建产物由本机工具链现场编译，经临时签名后写入自构建运行清单。
 const bundle = "extract.bundle.js";
-const products = new Map([
-  [bundle, "c5ffb97ea7b922e0b71d03a2e369d0b13d9c16a14893bbc0d7cfb8cbb308075d"],
-  ["recognize", "a944012babe10b691aa0268a8f26e1f07d468f58c736784eb94c1776be1d6b5f"],
-  ["dist/order-native.node", "b0b2645afe8cd30e3ac6d4ad90a5f05116d6a83f6001a15b84dc18d573751bc9"],
-  ["dist/publish", "c28b93ad4d2382c5f5609c0f480d86ff80f0bc2ed58cda2cfaf1029d3d0011e8"],
+const generatedProducts = [bundle, "recognize", "dist/order-native.node", "dist/publish"];
+const signedNative = new Map([
+  ["dist/order-native.node", "local.shiye.desktop.order-native"],
+  ["dist/publish", "local.shiye.desktop.publish"],
+  ["recognize", "local.shiye.desktop.recognize"],
 ]);
 
 function target(v, p, a) {
   if (v !== version || p !== platform || a !== arch)
-    throw Error("仅支持 Electron 45.8.2 的 darwin-arm64 离线构建");
+    throw Error("仅支持 Electron 45.8.2 的 darwin-arm64 构建");
+}
+function nodeIncludeDir() {
+  for (const exe of [process.execPath, fs.realpathSync(process.execPath)]) {
+    const inc = path.join(path.dirname(exe), "..", "include", "node");
+    if (fs.existsSync(path.join(inc, "node_api.h"))) {
+      regular(path.join(inc, "node_api.h"));
+      return inc;
+    }
+  }
+  throw Error("未找到本机 Node N-API 头文件 node_api.h");
+}
+function compileNative(outFile, targetArch) {
+  const src = path.join(__dirname, nativeSource);
+  digest(src, nativeSourceDigest);
+  const inc = nodeIncludeDir();
+  execFileSync("clang++", [
+    "-arch", targetArch,
+    "-mmacosx-version-min=13.0",
+    "-I", inc,
+    "-DNAPI_VERSION=8",
+    "-Werror", "-Wall", "-Wextra",
+    "-std=c++17",
+    "-fvisibility=hidden",
+    "-fexceptions", "-fobjc-exceptions",
+    "-fno-cxx-exceptions", "-fno-rtti", "-fno-modules",
+    "-nostdlib++",
+    "-O2",
+    "-bundle",
+    "-undefined", "dynamic_lookup",
+    "-Wl,-no_implicit_dylibs",
+    "-framework", "Security",
+    "-framework", "Foundation",
+    src,
+    "-o", outFile,
+  ], { stdio: "inherit" });
+  digest(outFile, undefined, true);
+}
+function adhocSign(targetPath, identifier) {
+  const args = ["--force", "--sign", "-", "--timestamp=none"];
+  if (identifier) args.push("--identifier", identifier);
+  args.push(targetPath);
+  execFileSync("/usr/bin/codesign", args, { stdio: "inherit" });
 }
 function regular(file) {
   const s = fs.lstatSync(file, { bigint: true });
@@ -137,9 +183,9 @@ const originals = new Map(Object.entries({
   "assets/svg/pagenest-logo-mark-fullbleed.svg": "d22cd8c6691f02490f4eb4a283d242f908381c868244f5bb572b05c64a6f16b9",
   "capacity.js": "f445a4ed75874506cf42bb7c05cdb569423db0b0a0e1501a396c6a1f868f62d2",
   "chunks.js": "372c7bf0d87cacf4013893b237cfc3214de2145ae832f4559f289b22300fe661",
-  "cleanup-inventory.cjs": "378268910b5150cb59e5fba22054103d5650bbe68108e0161bb97283bd4d8f31",
+  "cleanup-inventory.cjs": "9804040df7b94bba61bb3719bf72c8fa783226107f5c28a95d17e7d62092ad6b",
   "cli-proxy.js": "f917ba8464b9eb9831e208cdc1d5194819ecb0a519e9d07fa170742fd90b907f",
-  "content.js": "3a67e4d759ce49afaa488a0b1be008660a147316b033b39ca383c425659bee06",
+  "content.js": "7cdd1b672503ccfae7d51ff316eec18e31a9a6e5574988f8c20fb1d57cda427d",
   "guard.js": "6a5278be6f26bead511130685c83b5d433e7627de218fb838e2763c82150fad6",
   "holder-session.js": "754c892ee5f91ee695cef28d5fcc943cdbd85040e74023497dbbccebdfe21cf1",
   "index-lifecycle.js": "acf626b3d03fd5328006eb32e374e30af9f92ecec59f6b63a3967e15a0a703d6",
@@ -147,7 +193,7 @@ const originals = new Map(Object.entries({
   "index-resume.cjs": "b7a12dd9c8408a232277e90f8ffd8b0e2dc5b821c9940f3dcbe7b392706005cf",
   "index-worker.js": "4822f921f3f7724c82d3a95c8c6cb334b837b61762b862410495441d5158b06b",
   "index.html": "56ccaa99c4f95d9c6a68a5fc12db69ad35848c56e77a1c4a59e80013fc959f58",
-  "install-anchor.cjs": "07faa8375ef053b0599ec9b2c6aef512000172182a6339256ba91bd961d4550e",
+  "install-anchor.cjs": "64f1ef1effa31794ab899cbd9151b8ebfc295c79e23d63627640a7ba7bb6b4c7",
   "ledger.cjs": "be3fffc6a94e19fad435fe095a7e0d4917ca5a78642793c9d755768cc7cdb38a",
   "library.js": "07c7289829f02293f416d1f353cee4af61522b329d126852d1895ae5fb89704d",
   "local-files.cjs": "aa46c2c728d91ce28e583414c915226d1675233c8b96f7ee9e6344f47f224fd0",
@@ -156,8 +202,8 @@ const originals = new Map(Object.entries({
   "model-cli.js": "7c2a8728e937018e8a9459c908a43322bcd975fb7a2ff7020f2c4682ec9c52cf",
   "model-ui.js": "7ecc0c75067c8ca11059270ba72a341e03d6ee3eeeb42a0d0d99b8c7654c0ae0",
   "order-host.cjs": "0fbba7375d9e90ac92a5cb3a0e3b1998d2f339a77d5b1a4ebd11e4eb2ef051e0",
-  "order-install.cjs": "fc737d3f87fc083a11beda717781cf858a223b93407a9504d31c9d879c74c6b8",
-  "order-wiring.cjs": "764c0d8fecc8efc4bba15145b959a320f63af4eba9b26948d771437765faf211",
+  "order-install.cjs": "3ce5a79cca129fe4ab36b45b8db08451c6deb5a88a45304d1e719f172a831e72",
+  "order-wiring.cjs": "d50992411a61cc10461352aa3ecebb9e207fdf0cfb56b0343f316302e0fac7f0",
   "package.json": "edb0c26801db3b7392d1186b109fd96c9aa4bbfa11574016bd7c5cefe1eae51b",
   "preload.js": "964d3431f02b175657e09c5b30f9670189b00dda856c07262d3042e13e46707a",
   "private.cjs": "da24ef4bd64fc87d9602c30b634c59aa7cf426b57220275a019bbdedcb05b6b2",
@@ -174,38 +220,42 @@ const originals = new Map(Object.entries({
   "style.css": "0b67c16fac129f2a4807389525b4d30ef00893e774288238182c22b0fe58d56b"
 }));
 const relocated = new Map(Object.entries({
-  "install-anchor.cjs": "fbece6c729894df0290de1c00d1ab421ddfbf7687925b373337a21c9db1273d2",
-  "cleanup-inventory.cjs": "4c1bcac9deadc589325c0bbcb66f37f4dee3a5cf167d1aff644dcd19b0445f64"
+  "install-anchor.cjs": "08e385ebea86c1b3b3fe431acc29e0e34457e4e97895f9ff18d5b677a5270518",
+  "cleanup-inventory.cjs": "b4feb0ace3cefa6b884de1bd0445be4f08d839767f73be7f87eba689a206816c"
 }));
 for (const n of include) {
   if (!originals.has(n)) throw Error("未钉住运行件");
   digest(path.join(__dirname,n), originals.get(n));
 }
 digest(path.join(__dirname, appIcon), appIconDigest);
+digest(path.join(__dirname, nativeSource), nativeSourceDigest);
+nodeIncludeDir();
 const pkgMeta = metadata("package.json");
 if (pkgMeta.icon !== appIcon) throw Error("package.json 图标配置不符");
-const native = path.join(__dirname,"order-native.node");
-digest(native,products.get("dist/order-native.node"));
-if ((regular(native).mode & 0o7777n) !== 0o755n) throw Error("原生件模式不符");
 const pinned = pkgMeta.devDependencies;
 for (const [name, required] of [["electron", version], ["@electron/packager", "18.4.4"]]) {
   const installed = metadata("node_modules/" + name + "/package.json");
   if (pinned[name] !== required || installed.name !== name || installed.version !== required)
-    throw Error("离线构建版本不符 " + name);
+    throw Error("构建依赖版本不符 " + name);
 }
-// 镜像与本地校验表必须分别匹配固定值，任一缺失都在加载打包器前停止。
 if (metadata("node_modules/electron/checksums.json")[path.basename(zip)] !== zipDigest)
-  throw Error("离线校验表不符");
-digest(zip, zipDigest);
+  throw Error("Electron 校验表不符");
+const hasOfflineMirror = fs.existsSync(zip);
+if (hasOfflineMirror) digest(zip, zipDigest);
+const stageTmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "shiye-build-"));
+fs.chmodSync(stageTmp, 0o700);
+try { fs.chownSync(stageTmp, process.getuid(), process.getgid()); } catch {}
 
+let sealedManifest, sealedInstallerDigest;
 const options = {
   dir: __dirname,
   name: "拾页",
   platform,
   arch,
   electronVersion: version,
-  electronZipDir: cache,
-  out: path.join(__dirname, "dist/phase1-r9-final/trial"),
+  ...(hasOfflineMirror ? { electronZipDir: cache } : {}),
+  tmpdir: fs.realpathSync(stageTmp),
+  out: path.join(__dirname, "dist", "out"),
   overwrite: false,
   appBundleId: "local.shiye.desktop",
   icon: path.join(__dirname, appIcon),
@@ -222,9 +272,8 @@ const options = {
         exact(path.join(dir, "assets", "png"), ["pagenest-favicon-32.png", "pagenest-icon-512.png"]);
         exact(path.join(dir, "assets", "svg"), ["pagenest-logo-mark-fullbleed.svg"]);
         for (const [name,expected] of originals) digest(path.join(dir,name),expected);
-        digest(native,products.get("dist/order-native.node"));
         require("./build-content.js")(dir, p, a);
-        fs.copyFileSync(native,path.join(dir,"dist/order-native.node"),fs.constants.COPYFILE_EXCL);
+        compileNative(path.join(dir, "dist/order-native.node"), a);
         // 源树与打包树各只允许一个静态路径。转换前后分别钉住字节，禁止运行时路径回退。
         for (const [name] of relocated) {
           const file=path.join(dir,name);
@@ -251,7 +300,39 @@ const options = {
         exact(path.join(dir, "assets", "png"), ["pagenest-favicon-32.png", "pagenest-icon-512.png"]);
         exact(path.join(dir, "assets", "svg"), ["pagenest-logo-mark-fullbleed.svg"]);
         for (const [name, expected] of originals) digest(path.join(dir, name), relocated.get(name) ?? expected);
-        for (const [name, expected] of products) digest(path.join(dir, name), expected, name !== bundle);
+        // 先核助手权限并完成临时签名，再按最终字节生成 46 件自构建运行清单。
+        for (const [rel, roleId] of signedNative) {
+          const targetFile = path.join(dir, rel);
+          digest(targetFile, undefined, true);
+          adhocSign(targetFile, roleId);
+          execFileSync("/usr/bin/codesign", ["--verify", "--strict", targetFile], { stdio: "ignore" });
+        }
+        const manifestNames = [...include.filter((n) => n !== "order-install.cjs"), ...generatedProducts].sort();
+        if (manifestNames.length !== 46) throw Error("自构建清单项数不符");
+        const manifestFiles = {};
+        for (const name of manifestNames) {
+          manifestFiles[name] = digest(path.join(dir, name), undefined, signedNative.has(name));
+        }
+        const manifest = {
+          version: 1,
+          mode: "oss-self-build",
+          appId: "local.shiye.desktop",
+          electron: version,
+          files: manifestFiles,
+        };
+        const installerFile = path.join(dir, "order-install.cjs");
+        const installerSrc = fs.readFileSync(installerFile, "utf8");
+        const sentinel = "const SELF_BUILD_MANIFEST = null;";
+        if (installerSrc.split(sentinel).length - 1 !== 1) throw Error("自构建清单占位符不符");
+        const sealedInstaller = installerSrc.replace(
+          sentinel,
+          "const SELF_BUILD_MANIFEST = freeze(" + JSON.stringify(manifest) + ");",
+        );
+        if (sealedInstaller.includes(sentinel)) throw Error("自构建清单写入失败");
+        fs.writeFileSync(installerFile, sealedInstaller,
+          { flag: fs.constants.O_WRONLY | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW });
+        sealedManifest = manifest;
+        sealedInstallerDigest = digest(installerFile);
       } catch (error) {
         return done(error);
       }
@@ -262,14 +343,33 @@ const options = {
     (buildPath, v, p, a, done) => {
       try {
         target(v, p, a);
-        const contents = path.join(buildPath, "拾页.app", "Contents");
+        const appBundle = path.join(buildPath, "拾页.app");
+        const contents = path.join(appBundle, "Contents");
         const resources = path.join(contents, "Resources");
+        const appDir = path.join(resources, "app");
         const stale = path.join(resources, "electron.icns");
         if (fs.existsSync(stale)) fs.unlinkSync(stale);
         const plist = fs.readFileSync(path.join(contents, "Info.plist"), "utf8");
         if (!/<key>CFBundleIconFile<\/key>\s*<string>PageNest\.icns<\/string>/.test(plist))
           throw Error("Info.plist 图标配置不符");
         digest(path.join(resources, "PageNest.icns"), appIconDigest);
+        // 自底向上为框架、Helper 与外层 .app 执行临时签名，不改动 Resources/app 内已核原生件字节。
+        const frameworksDir = path.join(contents, "Frameworks");
+        if (fs.existsSync(frameworksDir)) {
+          const fwEntries = fs.readdirSync(frameworksDir).sort();
+          for (const entry of fwEntries) {
+            if (entry.endsWith(".framework")) adhocSign(path.join(frameworksDir, entry));
+          }
+          for (const entry of fwEntries) {
+            if (entry.endsWith(".app")) adhocSign(path.join(frameworksDir, entry));
+          }
+        }
+        adhocSign(appBundle, "local.shiye.desktop");
+        execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", appBundle], { stdio: "inherit" });
+        for (const [name, expected] of Object.entries(sealedManifest.files)) {
+          digest(path.join(appDir, name), expected, signedNative.has(name));
+        }
+        digest(path.join(appDir, "order-install.cjs"), sealedInstallerDigest);
       } catch (error) {
         return done(error);
       }
@@ -282,7 +382,12 @@ const options = {
   },
 };
 const { packager } = require("./node_modules/@electron/packager");
-packager(options).then(console.log).catch((error) => {
-  console.error(error);
-  process.exitCode = 1;
-});
+packager(options)
+  .then(console.log)
+  .catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  })
+  .finally(() => {
+    fs.rmSync(stageTmp, { recursive: true, force: true });
+  });
