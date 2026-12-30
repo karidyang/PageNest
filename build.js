@@ -154,7 +154,7 @@ const originals = new Map(Object.entries({
   "main.js": "a4098cdb168cf8483721e6bfe4be79e7376356cf614081ccc817192644c5f257",
   "migration.js": "24a187a46d42ffbbcb43d47308493e298f65eaf83eedb1522009e16d648ee1ac",
   "model-cli.js": "7c2a8728e937018e8a9459c908a43322bcd975fb7a2ff7020f2c4682ec9c52cf",
-  "model-ui.js": "83326c40dad6c776b8ba95ba6b689d9476dfcaa817c644f6f35f7a968a846117",
+  "model-ui.js": "7ecc0c75067c8ca11059270ba72a341e03d6ee3eeeb42a0d0d99b8c7654c0ae0",
   "order-host.cjs": "f6c9debe2a7ba4767c2c909fd1b69def0f052e08123622b0fa39616016da3910",
   "order-install.cjs": "fc737d3f87fc083a11beda717781cf858a223b93407a9504d31c9d879c74c6b8",
   "order-wiring.cjs": "a1c84b9c5fc9ed863d62ad454672da3d185fa9cc7799a51fc3fec1c5e86dbc06",

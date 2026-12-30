@@ -2,7 +2,8 @@ let modelSettings = { mode: "off" },
   detected = {},
   analysisJob,
   draftResult,
-  probe;
+  probe,
+  savingModelJob;
 const labels = {
   off: "关闭 · 离线文本匹配",
   ollama: "本机 Ollama",
@@ -214,6 +215,7 @@ async function modelAction(cmd, x) {
     mode = $("provider").value;
   try {
     if (cmd === "pickCLI") {
+      if (savingModelJob) return;
       const file = await modelCall("pick");
       if (file && status === $("modelState")) {
         $("cliFile").value = file;
@@ -222,6 +224,7 @@ async function modelAction(cmd, x) {
       return;
     }
     if (cmd === "modelTest" || cmd === "modelList") {
+      if (savingModelJob) return;
       const list = cmd === "modelList";
       status.innerHTML =
         (list ? "正在查询本机服务…" : "正在用合成示例测试，不读取资料库…") +
@@ -259,42 +262,79 @@ async function modelAction(cmd, x) {
       return;
     }
     stopProbe();
-    let saved;
+    if (savingModelJob) return;
     if (cmd === "clearModels") {
       if (!window.confirm("关闭模型并清除所有接入设置与已存密钥？")) return;
-      saved = await modelCall("clear");
-    } else {
-      let config = { model: $("modelName")?.value };
-      if (mode === "cli")
-        Object.assign(config, {
-          adapter: $("adapter").value,
-          proxy: $("proxyMode")
-            ? { mode: $("proxyMode").value, url: $("proxyUrl")?.value }
-            : undefined,
-          file: $("cliFile").value,
-          args: $("cliArgs")?.value.split("\n").filter(Boolean) || [],
-        });
-      else
-        Object.assign(config, {
-          url: $("endpoint")?.value,
-          clearKey: $("clearKey")?.checked,
-        });
-      const key = $("apiKey")?.value;
-      if ($("apiKey")) $("apiKey").value = "";
-      saved = await modelCall("save", { mode, config, key });
+    }
+    const job = (savingModelJob = { status });
+    const enableBtn = $("enableModel"),
+      testBtn = $("testModel"),
+      clearBtn = status?.closest?.(".modelPanel")?.querySelector?.('[data-a="clearModels"]');
+    const setBusy = (busy) => {
+      if (status !== $("modelState")) return;
+      if (enableBtn) enableBtn.disabled = busy;
+      if (testBtn) testBtn.disabled = busy;
+      if (clearBtn) clearBtn.disabled = busy;
+    };
+    setBusy(true);
+    status.textContent = cmd === "clearModels" ? "正在清除配置…" : "正在保存…";
+    let saved;
+    try {
+      if (cmd === "clearModels") {
+        saved = await modelCall("clear");
+      } else {
+        let config = { model: $("modelName")?.value };
+        if (mode === "cli")
+          Object.assign(config, {
+            adapter: $("adapter").value,
+            proxy: $("proxyMode")
+              ? { mode: $("proxyMode").value, url: $("proxyUrl")?.value }
+              : undefined,
+            file: $("cliFile").value,
+            args: $("cliArgs")?.value.split("\n").filter(Boolean) || [],
+          });
+        else
+          Object.assign(config, {
+            url: $("endpoint")?.value,
+            clearKey: $("clearKey")?.checked,
+          });
+        const key = $("apiKey")?.value;
+        saved = await modelCall("save", { mode, config, key });
+        if (status === $("modelState") && $("apiKey")) $("apiKey").value = "";
+      }
+    } finally {
+      if (savingModelJob === job) savingModelJob = null;
+      setBusy(false);
     }
     modelSettings = saved;
+    const sameModal = modal === "models" && status === $("modelState");
+    if (cmd === "clearModels") {
+      render();
+      if (sameModal) modelDialog("已清除全部配置");
+      return;
+    }
+    const savedNotice =
+      "已保存 · " +
+      providerLabel() +
+      (mode === "api" ? " · 密钥" + saved.credential : "");
+    // 仅关闭本次「模型接入」弹窗本身，绝不误关异步期间切换出的其他弹窗。
+    if (sameModal) closeDialog();
     render();
-    if (status === $("modelState"))
-      modelDialog(
-        cmd === "clearModels"
-          ? "已清除全部配置"
-          : "已保存 · " +
-              providerLabel() +
-              (mode === "api" ? " · 密钥" + saved.credential : ""),
-      );
+    if (modal === "capture" && typeof draftHints === "function" && $("aiHint"))
+      draftHints();
+    else if (
+      modal === "batch" &&
+      typeof renderReview === "function" &&
+      $("overlay")?.querySelector?.(".review")
+    )
+      renderReview();
+    msg(savedNotice);
+    if (sameModal && !modal && page === "settings")
+      $("body")
+        ?.querySelector?.('[data-a="models"]')
+        ?.focus?.({ preventScroll: true });
   } catch (e) {
-    status.textContent = e.message;
+    if (status === $("modelState")) status.textContent = e.message;
   }
 }
 function stopAnalysis() {
