@@ -156,6 +156,95 @@ test("UX1-1：library.js 写入 db.undo.organize.projectName 且校验向后兼�
   }
 });
 
+test("UX1-3（R4 P1）：validFileLog 严格复用 validId、64位小写十六进制 hash 与 safeName，篡改库 Library.open 必拒且磁盘原样不变，合法库可正常打开并撤销", async () => {
+  const { Library } = require(path.join(ROOT, "library"));
+  const { createHash } = require("node:crypto");
+  const sha256 = (s) => createHash("sha256").update(s).digest("hex");
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "ux1-r4-lib-"));
+  const srcDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ux1-r4-src-"));
+  try {
+    const lib = await Library.create(dir, "secret-ux1-r4");
+    await lib.commit((db) => {
+      db.projects.push({ n: "合同档案A", k: 0 });
+    });
+    const sampleFile = path.join(srcDir, "采购合同.txt");
+    await fsp.writeFile(sampleFile, "年度设备采购合同正文");
+    const desc = await lib.describe(sampleFile);
+    await lib.save({
+      transfer: "copy",
+      title: "采购合同",
+      text: "",
+      kind: "文档",
+      note: "",
+      src: "",
+      p: 0,
+      dir: 0,
+      files: [desc],
+    });
+    const r1 = lib.db.items[0];
+    const applied = await lib.applyAutoOrganize({
+      projectIndex: 0,
+      templateId: "tpl-biz",
+      templateName: "商务项目模板",
+      foldersToCreate: [
+        { slotId: "s1", name: "01-合同", parentSlotId: null, parentExistingFolderId: 0 },
+      ],
+      items: [
+        {
+          id: r1.id,
+          moveRev: r1.moveRev || 0,
+          targetSlotId: "s1",
+          afterTitle: "采购合同",
+          files: [{ key: r1.files[0].key, afterName: "2026-采购合同.txt" }],
+        },
+      ],
+    });
+    assert.equal(applied.db.undo.organize.items[0].files.length, 1);
+
+    const libJsonPath = path.join(dir, "library.json");
+    const validDiskBytes = fs.readFileSync(libJsonPath, "utf8");
+
+    const tamperCases = [
+      ['beforeKey="bad"', (fl) => { fl.beforeKey = "bad"; }],
+      ['afterKey="bad"', (fl) => { fl.afterKey = "bad"; }],
+      ['hash="x"', (fl) => { fl.hash = "x"; }],
+      ['hash="A".repeat(64)', (fl) => { fl.hash = "A".repeat(64); }],
+      ['beforeName="../escape.txt"', (fl) => { fl.beforeName = "../escape.txt"; }],
+      ['afterName="bad/name.txt"', (fl) => { fl.afterName = "bad/name.txt"; }],
+    ];
+
+    for (const [label, mutateFl] of tamperCases) {
+      const raw = JSON.parse(validDiskBytes);
+      mutateFl(raw.db.undo.organize.items[0].files[0]);
+      raw.checksum = sha256(JSON.stringify(raw.db));
+      const tamperedStr = JSON.stringify(raw);
+      fs.writeFileSync(libJsonPath, tamperedStr);
+
+      await assert.rejects(
+        () => Library.open(dir, "secret-ux1-r4"),
+        /智能整理撤销记录错误/,
+        `篡改 ${label} 时 Library.open 必须严格拒绝`,
+      );
+      assert.equal(
+        fs.readFileSync(libJsonPath, "utf8"),
+        tamperedStr,
+        `拒绝加载 ${label} 后磁盘 library.json 必须保持原样不变`,
+      );
+    }
+
+    // 恢复合法库夹具 -> 正常打开并成功执行撤销
+    fs.writeFileSync(libJsonPath, validDiskBytes);
+    const healthy = await Library.open(dir, "secret-ux1-r4");
+    const undone = await healthy.undoAutoOrganize(applied.batch);
+    assert.equal(undone.restoredCount, 1);
+    assert.equal(undone.db.undo, null);
+    assert.equal(undone.db.items[0].files[0].name, "采购合同.txt");
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+    await fsp.rm(srcDir, { recursive: true, force: true });
+  }
+});
+
 test("UX1-2：撤销条仅在对应项目页与设置页显示，其他项目/首页/全部/收集箱/星标零串台，且全程 XSS 转义", () => {
   const rendererSrc = readSrc("renderer.js");
   assert.match(

@@ -199,7 +199,7 @@ const originals = new Map(Object.entries({
   "index.html": "080af586f537fd5416ee1cb372d8e30f41872866b859434aa561372e631017b5",
   "install-anchor.cjs": "64f1ef1effa31794ab899cbd9151b8ebfc295c79e23d63627640a7ba7bb6b4c7",
   "ledger.cjs": "be3fffc6a94e19fad435fe095a7e0d4917ca5a78642793c9d755768cc7cdb38a",
-  "library.js": "48b54b5c8aa476d6aa32b4ba017cd259d4093c763961ea3ffd27cb9d719f16f9",
+  "library.js": "000b18eee1b6cacec2b2d8c5db118cb0f4f0ed0013bbff842b6e0becd82c154c",
   "local-files.cjs": "aa46c2c728d91ce28e583414c915226d1675233c8b96f7ee9e6344f47f224fd0",
   "main.js": "4df2dccf273a4d0a17948824e8fc53f251bc37fa79b4c60c1da59978bbf7e73b",
   "migration.js": "24a187a46d42ffbbcb43d47308493e298f65eaf83eedb1522009e16d648ee1ac",

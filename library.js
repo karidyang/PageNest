@@ -605,8 +605,7 @@ function validate(db) {
             !Array.isArray(cf) &&
             Number.isSafeInteger(cf.id) &&
             cf.id > 0 &&
-            typeof cf.n === "string" &&
-            cf.n.trim().length > 0 &&
+            safeName(cf.n) &&
             Number.isInteger(cf.p) &&
             cf.p >= 0 &&
             cf.p < db.projects.length &&
@@ -618,17 +617,13 @@ function validate(db) {
           fl &&
             typeof fl === "object" &&
             !Array.isArray(fl) &&
-            typeof fl.beforeKey === "string" &&
-            fl.beforeKey.length > 0 &&
-            typeof fl.afterKey === "string" &&
-            fl.afterKey.length > 0 &&
-            typeof fl.beforeName === "string" &&
-            fl.beforeName.length > 0 &&
-            typeof fl.afterName === "string" &&
-            fl.afterName.length > 0 &&
+            validId(fl.beforeKey) &&
+            validId(fl.afterKey) &&
+            safeName(fl.beforeName) &&
+            safeName(fl.afterName) &&
             typeof fl.hash === "string" &&
-            fl.hash.length > 0 &&
-            (fl.original === undefined || typeof fl.original === "string"),
+            /^[0-9a-f]{64}$/.test(fl.hash) &&
+            (fl.original === undefined || safeName(fl.original)),
         );
       const validItemLog = (it) =>
         Boolean(
