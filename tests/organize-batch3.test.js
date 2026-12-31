@@ -1254,3 +1254,183 @@ test("B3-11（P1-1 + P2-3）：手动取消已归类项绝不进入 AI 复判计
   assert.ok(pvReq);
   assert.deepEqual(pvReq.arg.targetItemIds, [13]);
 });
+
+test("B3-12（复审 P1）：AI 复判与建议结构预览在途变更实时丢弃旧响应，确认前强校验代次与清单", async () => {
+  const mkRacePlan = () => ({
+    projectIndex: 1,
+    slots: [{ slotId: "tpl:0", name: "01_项目管理", shortLabel: "项目管理", existingFolderId: null, willCreate: true }],
+    foldersToCreate: [],
+    items: [
+      {
+        id: 21, moveRev: 0, kind: "文件", isComposite: false, selected: true, level: "close", confidence: 0.45,
+        why: "候选接近", candidates: [{ slotId: "tpl:0", folderName: "01_项目管理", confidence: 0.45 }],
+        beforeP: 1, beforeDir: 0, targetP: 1, targetDir: 0,
+        targetSlotId: "tpl:0", targetFolderName: "01_项目管理", willCreateFolder: true,
+        beforeTitle: "xqyzwv.pdf", afterTitle: "xqyzwv",
+        files: [{ key: "k21", beforeName: "xqyzwv.pdf", afterName: "xqyzwv.pdf", willRename: false }],
+      },
+      {
+        id: 22, moveRev: 0, kind: "文件", isComposite: false, selected: false, level: "none", confidence: 0,
+        why: "未命中", candidates: [], beforeP: 1, beforeDir: 0, targetP: 1, targetDir: 0,
+        targetSlotId: null, targetFolderName: "", willCreateFolder: false,
+        beforeTitle: "vzzzyq.pdf", afterTitle: "vzzzyq.pdf",
+        files: [{ key: "k22", beforeName: "vzzzyq.pdf", afterName: "vzzzyq.pdf", willRename: false }],
+      },
+    ],
+  });
+
+  // 1) Step 2：挂起 AI 复判预览（2 条：[21, 22]）-> 在途取消勾选 #21(xqyzwv) -> 放行旧响应
+  let resolveStaleClassify;
+  let classifyPreviewCount = 0;
+  const runCalls = [];
+  const previewArgs = [];
+  const env1 = loadBrowserWizard({
+    call: async (cmd) => {
+      if (cmd === "organizeTemplatesList") return { builtin: organizeTemplates.BUILTIN_TEMPLATES, custom: [], warning: "" };
+      if (cmd === "organizePreviewOffline") return mkRacePlan();
+      return {};
+    },
+    modelCall: async (cmd, arg) => {
+      if (cmd === "organizeAiClassifyPreview") {
+        classifyPreviewCount++;
+        previewArgs.push(arg);
+        if (classifyPreviewCount === 1) {
+          return await new Promise((resolve) => {
+            resolveStaleClassify = () => resolve({
+              itemCount: 2,
+              batchCount: 1,
+              excerptCount: 0,
+              batches: [{ payloadJson: JSON.stringify({ items: [{ id: 21 }, { id: 22 }] }) }],
+              confirmToken: "tok-stale-2",
+              payloadDigest: "1".repeat(64),
+            });
+          });
+        }
+        return {
+          itemCount: arg.targetItemIds.length,
+          batchCount: 1,
+          excerptCount: 0,
+          batches: [{ payloadJson: JSON.stringify({ items: arg.targetItemIds.map((id) => ({ id })) }) }],
+          confirmToken: "tok-fresh-1",
+          payloadDigest: "2".repeat(64),
+        };
+      }
+      if (cmd === "organizeAiClassifyRun") {
+        runCalls.push(arg);
+        return { completedBatches: 1, batchCount: 1, failedBatches: 0, items: [], warnings: [] };
+      }
+      return {};
+    },
+  });
+
+  await env1.sandbox.organizeAction("openAutoOrganize");
+  await env1.sandbox.organizeAction("orgToStep2");
+
+  // 发起第 1 次预览（挂起，此时目标是 [21, 22]）
+  const pStale = env1.sandbox.organizeAction("orgAiClassifyPreview");
+  await Promise.resolve();
+  assert.equal(classifyPreviewCount, 1);
+  assert.deepEqual(Array.from(previewArgs[0].targetItemIds), [21, 22]);
+
+  // 在预览尚未返回前，用户立刻取消勾选 xqyzwv (#21)
+  env1.nodes.overlay.onchange({ target: { dataset: { orgRow: "select:21" }, checked: false } });
+
+  // 放行迟到的旧预览响应（含 2 条及旧令牌 tok-stale-2）
+  resolveStaleClassify();
+  await pStale;
+
+  const htmlAfterStale = env1.dialogs.at(-1).html;
+  assert.doesNotMatch(htmlAfterStale, /id="orgAiClassifyPreviewCard"/, "迟到的旧预览绝不能回填到 UI");
+  assert.match(htmlAfterStale, /仅对未命中项用 AI 复判 \(1\)/, "按钮计数必须实时更新为 1");
+  assert.doesNotMatch(htmlAfterStale, /id="orgAiClassifyPreviewBtn"[^>]*disabled/, "丢弃旧预览后按钮应可立即重新生成预览");
+
+  // 尝试确认发送绝不能用旧令牌发起 organizeAiClassifyRun
+  await env1.sandbox.organizeAction("orgAiClassifyRun");
+  assert.equal(runCalls.length, 0, "旧令牌 tok-stale-2 绝不能进入 organizeAiClassifyRun");
+
+  // 重新发起预览并确认：仅包含剩余 1 条 (#22 vzzzyq) 与新令牌 tok-fresh-1
+  await env1.sandbox.organizeAction("orgAiClassifyPreview");
+  assert.equal(classifyPreviewCount, 2);
+  assert.deepEqual(Array.from(previewArgs[1].targetItemIds), [22]);
+  assert.match(env1.dialogs.at(-1).html, /id="orgAiClassifyPreviewCard"/);
+  await env1.sandbox.organizeAction("orgAiClassifyRun");
+  assert.equal(runCalls.length, 1);
+  assert.equal(runCalls[0].confirmToken, "tok-fresh-1");
+
+  // 2) Step 1 同形竞态：挂起 aiTreePreview -> 在途切换项目/范围/摘录开关 -> 迟到旧响应必须丢弃且绝不发送旧令牌
+  for (const mutation of ["project", "scope", "aiTreeContent", "mode"]) {
+    let resolveStaleTree;
+    let treePreviewCount = 0;
+    const treeRunCalls = [];
+    const envT = loadBrowserWizard({
+      projects: [{ n: "项目A" }, { n: "项目B" }],
+      items: [
+        { id: 1, p: 0, dir: 0, deleted: false, kind: "文件", title: "A.pdf", files: [{ key: "ka", name: "A.pdf" }] },
+        { id: 2, p: 1, dir: 0, deleted: false, kind: "文件", title: "B.pdf", files: [{ key: "kb", name: "B.pdf" }] },
+      ],
+      call: async (cmd) => {
+        if (cmd === "organizeTemplatesList") return { builtin: organizeTemplates.BUILTIN_TEMPLATES, custom: [], warning: "" };
+        return {};
+      },
+      modelCall: async (cmd, arg) => {
+        if (cmd === "organizeAiTreePreview") {
+          treePreviewCount++;
+          if (treePreviewCount === 1) {
+            return await new Promise((resolve) => {
+              resolveStaleTree = () => resolve({
+                itemCount: 1,
+                excerptCount: 0,
+                payloadJson: JSON.stringify({ stale: mutation }),
+                confirmToken: `tok-tree-stale-${mutation}`,
+                payloadDigest: "3".repeat(64),
+              });
+            });
+          }
+          return {
+            itemCount: 1,
+            excerptCount: arg.includeContent ? 1 : 0,
+            payloadJson: JSON.stringify({ fresh: mutation }),
+            confirmToken: `tok-tree-fresh-${mutation}`,
+            payloadDigest: "4".repeat(64),
+          };
+        }
+        if (cmd === "organizeAiTreeRun") {
+          treeRunCalls.push(arg);
+          return { folders: [{ name: "01_资料", shortLabel: "资料", reuseFolderId: null, reason: "" }] };
+        }
+        return {};
+      },
+    });
+
+    await envT.sandbox.organizeAction("openAutoOrganize");
+    await envT.sandbox.organizeAction("orgMode", "ai");
+    const pTreeStale = envT.sandbox.organizeAction("orgAiTreePreview");
+    await Promise.resolve();
+    assert.equal(treePreviewCount, 1);
+
+    if (mutation === "project") {
+      envT.nodes.overlay.onchange({ target: { dataset: { orgChange: "project" }, value: "0" } });
+    } else if (mutation === "scope") {
+      envT.nodes.overlay.onchange({ target: { dataset: { orgChange: "scope" }, value: "all" } });
+    } else if (mutation === "aiTreeContent") {
+      envT.nodes.overlay.onchange({ target: { dataset: { orgChange: "aiTreeContent" }, checked: true } });
+    } else if (mutation === "mode") {
+      await envT.sandbox.organizeAction("orgMode", "builtin");
+      await envT.sandbox.organizeAction("orgMode", "ai");
+    }
+
+    resolveStaleTree();
+    await pTreeStale;
+
+    assert.doesNotMatch(envT.dialogs.at(-1).html, /id="orgAiTreePreviewCard"/, `Step 1(${mutation}) 迟到旧预览绝不能回填`);
+    await envT.sandbox.organizeAction("orgAiTreeRun");
+    assert.equal(treeRunCalls.length, 0, `Step 1(${mutation}) 旧令牌绝不能进入 organizeAiTreeRun`);
+
+    // 重新生成并确认，使用新令牌成功
+    await envT.sandbox.organizeAction("orgAiTreePreview");
+    assert.match(envT.dialogs.at(-1).html, /id="orgAiTreePreviewCard"/);
+    await envT.sandbox.organizeAction("orgAiTreeRun");
+    assert.equal(treeRunCalls.length, 1);
+    assert.equal(treeRunCalls[0].confirmToken, `tok-tree-fresh-${mutation}`);
+  }
+});

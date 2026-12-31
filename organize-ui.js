@@ -510,9 +510,41 @@
     return !!state && orgState === state && !state.closed;
   }
 
+  function sameIdList(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  function invalidateAiTreePreview(state) {
+    if (!state) return;
+    state.aiTreePreviewGen = (state.aiTreePreviewGen || 0) + 1;
+    state.aiTreePreview = null;
+    if (state.aiTreePreviewing) {
+      state.aiTreePreviewing = false;
+      state.aiBusy = false;
+      state.aiStatus = "";
+    }
+  }
+
+  function invalidateAiClassifyPreview(state) {
+    if (!state) return;
+    state.aiClassifyPreviewGen = (state.aiClassifyPreviewGen || 0) + 1;
+    state.aiClassifyPreview = null;
+    if (state.aiClassifyPreviewing) {
+      state.aiClassifyPreviewing = false;
+      state.aiClassifyBusy = false;
+      state.aiClassifyStatus = "";
+    }
+  }
+
   function resetOrganizeState() {
     if (orgState) {
       orgState.closed = true;
+      invalidateAiTreePreview(orgState);
+      invalidateAiClassifyPreview(orgState);
       if (orgState.aiBusy || orgState.aiClassifyBusy) {
         try {
           host.modelCall("cancel");
@@ -651,6 +683,8 @@
       renameCompositeFiles: true, // Q1 默认 true
       aiIncludeContent: false,
       aiTreePreview: null,
+      aiTreePreviewGen: 0,
+      aiTreePreviewing: false,
       aiTreeFolders: null,
       aiBusy: false,
       aiStatus: "",
@@ -659,6 +693,8 @@
       filterTab: "all",
       userEditedIds: new Set(),
       aiClassifyPreview: null,
+      aiClassifyPreviewGen: 0,
+      aiClassifyPreviewing: false,
       aiClassifyIncludeContent: false,
       aiClassifyBusy: false,
       aiClassifyStatus: "",
@@ -1494,7 +1530,8 @@
           const pLoose = projectLooseCount(nextP);
           const pAll = projectAllCount(nextP);
           orgState.includeSubfolders = pLoose === 0 && pAll > 0;
-          orgState.aiTreePreview = null;
+          invalidateAiTreePreview(orgState);
+          invalidateAiClassifyPreview(orgState);
           orgState.aiTreeFolders = null;
           orgState.plan = null;
           refreshTemplateEstimates(orgState, true);
@@ -1504,31 +1541,34 @@
       }
       if (chg === "scope") {
         orgState.includeSubfolders = el.value === "all";
-        orgState.aiTreePreview = null;
+        invalidateAiTreePreview(orgState);
+        invalidateAiClassifyPreview(orgState);
         refreshTemplateEstimates(orgState, true);
         renderOrganizeWizard();
         return;
       }
       if (chg === "renameFiles") {
         orgState.renameFiles = !!el.checked;
+        invalidateAiClassifyPreview(orgState);
         renderOrganizeWizard();
         return;
       }
       if (chg === "keepComposite") {
         // 勾选「组合资料仅改标题、保留子附件原名」=> renameCompositeFiles = false
         orgState.renameCompositeFiles = !el.checked;
+        invalidateAiClassifyPreview(orgState);
         renderOrganizeWizard();
         return;
       }
       if (chg === "aiTreeContent") {
         orgState.aiIncludeContent = !!el.checked;
-        orgState.aiTreePreview = null;
+        invalidateAiTreePreview(orgState);
         renderOrganizeWizard();
         return;
       }
       if (chg === "aiClassifyContent") {
         orgState.aiClassifyIncludeContent = !!el.checked;
-        orgState.aiClassifyPreview = null;
+        invalidateAiClassifyPreview(orgState);
         triggerAiClassifyPreview();
         return;
       }
@@ -1560,11 +1600,11 @@
           } else if (row.selected) {
             row.manualUnchecked = false;
           }
-          orgState.aiClassifyPreview = null;
+          invalidateAiClassifyPreview(orgState);
           renderOrganizeWizard();
         } else if (kind === "target") {
           applyTargetSelection(row, el.value);
-          orgState.aiClassifyPreview = null;
+          invalidateAiClassifyPreview(orgState);
           renderOrganizeWizard();
         }
       }
@@ -1737,25 +1777,46 @@
   async function triggerAiTreePreview() {
     const state = orgState;
     if (!isAliveState(state) || state.aiBusy) return;
+    const reqGen = (state.aiTreePreviewGen = (state.aiTreePreviewGen || 0) + 1);
+    const projectIndex = state.projectIndex;
+    const includeSubfolders = Boolean(state.includeSubfolders);
+    const includeContent = Boolean(state.aiIncludeContent);
+    state.aiTreePreview = null;
     state.aiBusy = true;
+    state.aiTreePreviewing = true;
     state.aiError = "";
     state.aiStatus = "正在本机生成脱敏预览（零网络）…";
     renderOrganizeWizard();
     try {
       const pv = await host.modelCall("organizeAiTreePreview", {
-        projectIndex: state.projectIndex,
-        includeSubfolders: state.includeSubfolders,
-        includeContent: state.aiIncludeContent,
+        projectIndex,
+        includeSubfolders,
+        includeContent,
       });
-      if (!isAliveState(state)) return;
-      state.aiTreePreview = pv;
+      const stillValid =
+        isAliveState(state) &&
+        state.step === 1 &&
+        state.mode === "ai" &&
+        state.aiTreePreviewGen === reqGen &&
+        state.projectIndex === projectIndex &&
+        Boolean(state.includeSubfolders) === includeSubfolders &&
+        Boolean(state.aiIncludeContent) === includeContent;
+      if (!stillValid) return;
+      state.aiTreePreview = {
+        ...pv,
+        _reqGen: reqGen,
+        _projectIndex: projectIndex,
+        _includeSubfolders: includeSubfolders,
+        _includeContent: includeContent,
+      };
       state.aiStatus = "脱敏预览已就绪，请核对后点击「确认外发并生成建议目录树」。";
     } catch (e) {
-      if (!isAliveState(state)) return;
+      if (!isAliveState(state) || state.aiTreePreviewGen !== reqGen) return;
       state.aiError = e.message || "生成脱敏预览失败";
       state.aiStatus = "";
     } finally {
-      if (isAliveState(state)) {
+      if (isAliveState(state) && state.aiTreePreviewGen === reqGen) {
+        state.aiTreePreviewing = false;
         state.aiBusy = false;
         renderOrganizeWizard();
       }
@@ -1766,6 +1827,17 @@
     const state = orgState;
     if (!isAliveState(state) || state.aiBusy || !state.aiTreePreview) return;
     const pv = state.aiTreePreview;
+    const previewMatches =
+      pv._reqGen === state.aiTreePreviewGen &&
+      state.projectIndex === pv._projectIndex &&
+      Boolean(state.includeSubfolders) === Boolean(pv._includeSubfolders) &&
+      Boolean(state.aiIncludeContent) === Boolean(pv._includeContent);
+    if (!previewMatches) {
+      invalidateAiTreePreview(state);
+      state.aiError = "项目、范围或摘录选项已变化，请重新生成预览后再发送";
+      renderOrganizeWizard();
+      return;
+    }
     state.aiBusy = true;
     state.aiError = "";
     state.aiStatus = "正在请求模型生成建议目录树…";
@@ -1776,7 +1848,7 @@
         payloadDigest: pv.payloadDigest,
       });
       if (!isAliveState(state)) return;
-      state.aiTreePreview = null;
+      invalidateAiTreePreview(state);
       state.aiTreeFolders = (res.folders || []).map((f) => ({
         name: f.name,
         shortLabel: f.shortLabel,
@@ -1786,7 +1858,7 @@
       state.aiStatus = "已生成 " + state.aiTreeFolders.length + " 个建议子目录，可自由编辑或排序后再继续。";
     } catch (e) {
       if (!isAliveState(state)) return;
-      state.aiTreePreview = null;
+      invalidateAiTreePreview(state);
       state.aiError = (e.message || "模型请求失败") + "，可重试或切换回内置模板离线整理。";
       state.aiStatus = "";
     } finally {
@@ -1837,7 +1909,7 @@
       state.step = 2;
       state.filterTab = "all";
       state.userEditedIds = new Set();
-      state.aiClassifyPreview = null;
+      invalidateAiClassifyPreview(state);
       state.aiClassifyWarnings = [];
       state.aiClassifyError = "";
       state.aiClassifyStatus = "";
@@ -1855,21 +1927,27 @@
   async function triggerAiClassifyPreview() {
     const state = orgState;
     if (!isAliveState(state) || !state.plan || state.aiClassifyBusy) return;
-    const missIds = getAiRecheckTargets(state.plan.items).map((r) => r.id);
-    if (!missIds.length) {
+    const targetIds = getAiRecheckTargets(state.plan.items).map((r) => r.id);
+    if (!targetIds.length) {
       host.msg("当前没有需要 AI 复判的未命中条目");
       return;
     }
+    const reqGen = (state.aiClassifyPreviewGen = (state.aiClassifyPreviewGen || 0) + 1);
+    const projectIndex = state.projectIndex;
+    const includeSubfolders = Boolean(state.includeSubfolders);
+    const includeContent = Boolean(state.aiClassifyIncludeContent);
+    state.aiClassifyPreview = null;
     state.aiClassifyBusy = true;
+    state.aiClassifyPreviewing = true;
     state.aiClassifyError = "";
     state.aiClassifyStatus = "正在生成 AI 复判脱敏预览（零网络）…";
     renderOrganizeWizard();
     try {
       const arg = {
-        projectIndex: state.projectIndex,
-        targetItemIds: missIds,
-        includeSubfolders: state.includeSubfolders,
-        includeContent: state.aiClassifyIncludeContent,
+        projectIndex,
+        targetItemIds: targetIds.slice(),
+        includeSubfolders,
+        includeContent,
         renameFiles: state.renameFiles,
         renameCompositeFiles: state.renameCompositeFiles,
       };
@@ -1879,15 +1957,32 @@
         arg.templateId = getActiveTemplateMeta(state).id;
       }
       const pv = await host.modelCall("organizeAiClassifyPreview", arg);
-      if (!isAliveState(state)) return;
-      state.aiClassifyPreview = pv;
+      const liveIds = getAiRecheckTargets(state.plan?.items).map((r) => r.id);
+      const stillValid =
+        isAliveState(state) &&
+        state.step === 2 &&
+        state.aiClassifyPreviewGen === reqGen &&
+        state.projectIndex === projectIndex &&
+        Boolean(state.includeSubfolders) === includeSubfolders &&
+        Boolean(state.aiClassifyIncludeContent) === includeContent &&
+        sameIdList(liveIds, targetIds);
+      if (!stillValid) return;
+      state.aiClassifyPreview = {
+        ...pv,
+        _reqGen: reqGen,
+        _targetIds: targetIds.slice(),
+        _includeContent: includeContent,
+        _projectIndex: projectIndex,
+        _includeSubfolders: includeSubfolders,
+      };
       state.aiClassifyStatus = "";
     } catch (e) {
-      if (!isAliveState(state)) return;
+      if (!isAliveState(state) || state.aiClassifyPreviewGen !== reqGen) return;
       state.aiClassifyError = e.message || "无法生成 AI 复判预览";
       state.aiClassifyStatus = "";
     } finally {
-      if (isAliveState(state)) {
+      if (isAliveState(state) && state.aiClassifyPreviewGen === reqGen) {
+        state.aiClassifyPreviewing = false;
         state.aiClassifyBusy = false;
         renderOrganizeWizard();
       }
@@ -1900,6 +1995,19 @@
       return;
     }
     const pv = state.aiClassifyPreview;
+    const liveIds = getAiRecheckTargets(state.plan.items).map((r) => r.id);
+    const previewMatches =
+      pv._reqGen === state.aiClassifyPreviewGen &&
+      sameIdList(liveIds, pv._targetIds) &&
+      Boolean(state.aiClassifyIncludeContent) === Boolean(pv._includeContent) &&
+      state.projectIndex === pv._projectIndex &&
+      Boolean(state.includeSubfolders) === Boolean(pv._includeSubfolders);
+    if (!previewMatches) {
+      invalidateAiClassifyPreview(state);
+      state.aiClassifyError = "待复判清单或选项已变化，请重新生成预览后再发送";
+      renderOrganizeWizard();
+      return;
+    }
     state.aiClassifyBusy = true;
     state.aiClassifyError = "";
     state.aiClassifyStatus = "正在串行调用模型复判未命中条目…";
@@ -1910,7 +2018,7 @@
         payloadDigest: pv.payloadDigest,
       });
       if (!isAliveState(state) || !state.plan) return;
-      state.aiClassifyPreview = null;
+      invalidateAiClassifyPreview(state);
       state.aiClassifyWarnings = Array.isArray(res.warnings) ? res.warnings : [];
       const mergedById = new Map((res.items || []).map((x) => [x.id, x]));
       state.plan.items = state.plan.items.map((existing) => {
@@ -1932,7 +2040,7 @@
         (res.failedBatches ? `（${res.failedBatches} 批已降级回离线结果）` : "");
     } catch (e) {
       if (!isAliveState(state)) return;
-      state.aiClassifyPreview = null;
+      invalidateAiClassifyPreview(state);
       state.aiClassifyError =
         (e.message || "AI 复判失败") + "，已保留当前离线规则结果与手工修改。";
       state.aiClassifyStatus = "";
@@ -2127,6 +2235,8 @@
       case "orgMode":
         if (!orgState) return true;
         orgState.mode = x;
+        invalidateAiTreePreview(orgState);
+        invalidateAiClassifyPreview(orgState);
         if (x === "custom" && orgState.templates?.custom?.length) {
           if (!orgState.templates.custom.some((t) => t.id === orgState.selectedTemplateId)) {
             orgState.selectedTemplateId = orgState.templates.custom[0].id;
@@ -2142,6 +2252,7 @@
         if (!orgState) return true;
         orgState.selectedTemplateId = x;
         orgState.userPickedTemplate = true;
+        invalidateAiClassifyPreview(orgState);
         renderOrganizeWizard();
         return true;
       case "orgCustomNew":
@@ -2207,6 +2318,8 @@
           await host.modelCall("cancel");
         } catch {}
         if (orgState) {
+          invalidateAiTreePreview(orgState);
+          invalidateAiClassifyPreview(orgState);
           orgState.aiBusy = false;
           orgState.aiClassifyBusy = false;
           orgState.aiStatus = "已取消模型请求";
@@ -2259,6 +2372,7 @@
       case "orgBackStep1":
         if (!orgState) return true;
         orgState.step = 1;
+        invalidateAiClassifyPreview(orgState);
         renderOrganizeWizard();
         return true;
       case "orgFilter":
@@ -2275,6 +2389,7 @@
         if (row) {
           orgState.userEditedIds.add(row.id);
           applyTargetSelection(row, targetVal);
+          invalidateAiClassifyPreview(orgState);
           renderOrganizeWizard();
         }
         return true;
@@ -2284,7 +2399,7 @@
         return true;
       case "orgAiClassifyDismiss":
         if (!orgState) return true;
-        orgState.aiClassifyPreview = null;
+        invalidateAiClassifyPreview(orgState);
         renderOrganizeWizard();
         return true;
       case "orgAiClassifyRun":

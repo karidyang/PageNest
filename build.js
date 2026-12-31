@@ -211,7 +211,7 @@ const originals = new Map(Object.entries({
   "organize-ai.js": "ce0f65a7464afcf46371547a64e1a9aaa5d85aa0c63a549d4104dfec1bb444a8",
   "organize-engine.js": "f7c4192c1e661d412f211fb71c63a528f331749b77388282d4a69a51564ddd63",
   "organize-templates.js": "4d8ec568f92d1d484ceec2f7c1e9bd4b092269bd40147ccd4801d8f8bdf2564a",
-  "organize-ui.js": "969543e30ca3645899e5e69820fa28adc46ac5319716220fd870b8fbcb03a548",
+  "organize-ui.js": "a5fdd6a07e7fecb83ab03a5583ce00c56ef45ed3b9cd4a90c6cc2477527027a1",
   "package.json": "edb0c26801db3b7392d1186b109fd96c9aa4bbfa11574016bd7c5cefe1eae51b",
   "preload.js": "964d3431f02b175657e09c5b30f9670189b00dda856c07262d3042e13e46707a",
   "private.cjs": "da24ef4bd64fc87d9602c30b634c59aa7cf426b57220275a019bbdedcb05b6b2",
