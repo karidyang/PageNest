@@ -1981,3 +1981,397 @@ test("B1-18（P2-2）：OCR/提取暂时超时或报错绝不缓存为空，下�
   assert.equal(r3.transientError, undefined);
   assert.equal(engine.getSessionCacheSize(), 1, "成功识别后应写入会话缓存");
 });
+
+test("B1-19（索引恢复 1）：refreshSettingsStatus 首载瞬态 2x450ms 重试、轮询态 3x600ms 连续退避防停刷与 clear 零泄漏", async () => {
+  const rendererSrc = fssync.readFileSync(join(__dirname, "..", "renderer.js"), "utf8");
+  const sliceBetween = (src, a, b) => {
+    const i = src.indexOf(a);
+    const j = src.indexOf(b, i);
+    assert(i >= 0 && j > i, `slice missing ${a}..${b}`);
+    return src.slice(i, j);
+  };
+  const makeEnv = (responses) => {
+    let idx = 0;
+    const calls = [];
+    const timers = new Map();
+    let tid = 0;
+    const scheduledDelays = [];
+    const mkEl = (extra = {}) => ({
+      textContent: "",
+      innerHTML: "",
+      className: "",
+      hidden: false,
+      isConnected: true,
+      hasAttribute: () => false,
+      querySelector: () => null,
+      ...extra,
+    });
+    const els = {
+      privacyStatus: mkEl(),
+      privacyBadge: mkEl(),
+      privacyActions: mkEl(),
+      privacyDetailsBody: mkEl(),
+      rollbackButton: mkEl({ hidden: true }),
+      snapshotTime: mkEl({ hidden: true }),
+    };
+    const ctx = {
+      $: (id) => els[id] || null,
+      esc: (s) => String(s ?? ""),
+      btn: (a, t) => `<button data-a="${a}">${t}</button>`,
+      indexIssues: () => ({ summary: "" }),
+      validProgress: (r) => Number.isSafeInteger(r.done) && r.done >= 0 && Number.isSafeInteger(r.total) && r.total >= r.done && Array.isArray(r.errors),
+      updatingIndex: (r) => r?.reason === "index-updating",
+      bindRebuildControl() {},
+      revealRebuild() {},
+      focusSettingsStatus() {},
+      settingsForeground: () => true,
+      document: { activeElement: null },
+      checkingRollback: "正在核对",
+      settingsView: null,
+      accessToken: "tok-1",
+      indexGeneration: 1,
+      settings: { id: "lib-1", rev: 1, migration: null },
+      device: { lib: { path: "/lib" } },
+      page: "settings",
+      switching: false,
+      modal: "",
+      stoppingHere: new Set(),
+      retryingHere: new Set(),
+      setTimeout: (fn, delay) => {
+        const id = ++tid;
+        scheduledDelays.push(delay);
+        timers.set(id, { fn, delay });
+        return id;
+      },
+      clearTimeout: (id) => { timers.delete(id); },
+      call: async (cmd, arg) => {
+        calls.push({ cmd, arg });
+        const next = responses[Math.min(idx++, responses.length - 1)];
+        return typeof next === "function" ? next() : next;
+      },
+    };
+    vm.runInNewContext(
+      sliceBetween(rendererSrc, "function fmtCacheSize(", "function settingsPage(") +
+        "\n" +
+        sliceBetween(rendererSrc, "function buildPrivacyState(", "function go(") +
+        "\nthis.refreshSettingsStatus = refreshSettingsStatus;\nthis.getView = () => settingsView;\nthis.isTransientUnavailable = typeof isTransientUnavailable === 'function' ? isTransientUnavailable : null;",
+      ctx,
+    );
+    const flushNextTimer = async () => {
+      const first = timers.entries().next();
+      assert(!first.done, "expected pending timer");
+      const [id, entry] = first.value;
+      timers.delete(id);
+      await entry.fn();
+    };
+    return { ctx, els, calls, timers, scheduledDelays, flushNextTimer };
+  };
+
+  const transient = { awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: false, cache: "/tmp/c.sqlite", size: 790528 };
+  const working1 = { awaiting: false, failed: false, working: true, done: 1, total: 5, errors: [], paused: false, cache: "/tmp/c.sqlite", size: 790528 };
+  const working2 = { awaiting: false, failed: false, working: true, done: 2, total: 5, errors: [], paused: false, cache: "/tmp/c.sqlite", size: 790528 };
+
+  // 1) 首载 2 次瞬态失败后第 3 次恢复 -> 450ms 短退避，直接进入建立中不闪「暂不可用」
+  const e1 = makeEnv([transient, transient, working1]);
+  assert.equal(typeof e1.ctx.isTransientUnavailable, "function", "必须定义 isTransientUnavailable");
+  assert.equal(e1.ctx.isTransientUnavailable(transient), true);
+  assert.equal(e1.ctx.isTransientUnavailable({ ...transient, paused: true }), false);
+  assert.equal(e1.ctx.isTransientUnavailable({ ...transient, residual: "err" }), false);
+  const p1 = e1.ctx.refreshSettingsStatus();
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(e1.scheduledDelays[0], 450);
+  await e1.flushNextTimer();
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(e1.scheduledDelays[1], 450);
+  await e1.flushNextTimer();
+  await p1;
+  assert.equal(e1.els.privacyBadge.textContent, "建立中");
+  assert.match(e1.els.privacyStatus.textContent, /1\/5/);
+  e1.ctx.getView().clear();
+  assert.equal(e1.timers.size, 0, "view.clear 必须彻底清理定时器");
+
+  // 2) 轮询态（working=true）偶发 2 次瞬态 600ms 退避不掉回暂不可用，恢复即归零；随后连续 3 次瞬态才落回暂不可用并停轮询
+  const e2 = makeEnv([working1, transient, transient, working2, transient, transient, transient]);
+  await e2.ctx.refreshSettingsStatus();
+  assert.equal(e2.els.privacyBadge.textContent, "建立中");
+  assert.equal(e2.scheduledDelays.at(-1), 500);
+
+  // 连续 2 次瞬态 -> 均保留「建立中」，间隔 600ms
+  await e2.flushNextTimer();
+  assert.equal(e2.els.privacyBadge.textContent, "建立中", "第 1 次瞬态绝不误切暂不可用");
+  assert.equal(e2.scheduledDelays.at(-1), 600);
+  await e2.flushNextTimer();
+  assert.equal(e2.els.privacyBadge.textContent, "建立中", "第 2 次瞬态绝不误切暂不可用");
+  assert.equal(e2.scheduledDelays.at(-1), 600);
+
+  // 恢复 working2 -> 归零计数，进度推进至 2/5
+  await e2.flushNextTimer();
+  assert.equal(e2.els.privacyBadge.textContent, "建立中");
+  assert.match(e2.els.privacyStatus.textContent, /2\/5/);
+
+  // 随后连续 3 次瞬态 -> 前 2 次保持建立中(600ms)，第 3 次落回暂不可用且停止轮询
+  await e2.flushNextTimer();
+  assert.equal(e2.els.privacyBadge.textContent, "建立中");
+  await e2.flushNextTimer();
+  assert.equal(e2.els.privacyBadge.textContent, "建立中");
+  await e2.flushNextTimer();
+  assert.equal(e2.els.privacyBadge.textContent, "暂不可用");
+  assert.match(e2.els.privacyDetailsBody.innerHTML, /772 KB/);
+  assert.equal(e2.timers.size, 0, "连续 3 次瞬态失败后应停止轮询");
+});
+
+test("B1-20（索引恢复 2）：main.js 分离只读 organizePreviewOffline 与写锁 busy，并发 indexStatus 绝不误降级为 offline", async () => {
+  const mainSrc = fssync.readFileSync(join(__dirname, "..", "main.js"), "utf8");
+  const startIdx = mainSrc.indexOf("let queryPage = Symbol();");
+  const endIdx = mainSrc.indexOf("/* BOOT_ERROR_HELPERS_START */");
+  assert(startIdx > 0 && endIdx > startIdx);
+
+  let releasePreview;
+  const updatingReply = { reason: "index-updating", working: true, requestGeneration: 1, currentGeneration: 2, hits: [], errors: [] };
+  const offlineFallback = { awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: false, cache: "/tmp/c.sqlite", size: 790528 };
+  const frame = { detached: false, frameToken: "ft-1", processId: 1, url: "file:///index.html" };
+  const sender = { mainFrame: frame, isDestroyed: () => false, isCrashed: () => false };
+  const fakeEvent = { type: "frame", processId: 1, sender, senderFrame: frame };
+  const owner = { root: "/lib", secret: "s", db: { id: "lib-1", rev: 1, items: [] } };
+
+  const ctx = {
+    win: { webContents: sender, isDestroyed: () => false },
+    queryPage: Symbol("qp"),
+    shellURL: "file:///index.html",
+    inShell: () => true,
+    currentSession: (s) => s === "sess-1",
+    currentSender: () => true,
+    ensure: (ok, m) => { if (!ok) throw Error(m || "err"); },
+    message: (e) => e.message,
+    sessionError: "session-err",
+    config: "/cfg",
+    lib: owner,
+    dirty: false,
+    busy: false,
+    cancelled: false,
+    closing: false,
+    switchingLibrary: false,
+    accessToken: "sess-1",
+    handoffs: new Map(),
+    randomUUID: () => "uuid-1",
+    hash: () => "h",
+    guard: { orderTurn: async () => {}, requireOrder() {}, registration: () => ({ rev: 1, digest: "h" }) },
+    protection: { update: () => async () => {} },
+    models: { cancel() {} },
+    content: {
+      lib: owner,
+      publishing: true,
+      publicationSession: () => true,
+      starting: null,
+      worker: { alive: true },
+      live: null,
+      closing: false,
+      interruptedRetry: null,
+      paths: () => ({ id: "p1", stop: "/cfg/paused-p1", cache: "/tmp/c.sqlite" }),
+      blocked: () => false,
+      queryScope: () => ({ id: "scope-1" }),
+      sameQuery: () => true,
+      query: async () => updatingReply,
+      consumeQuery: (d) => d,
+      queryStatus: () => offlineFallback,
+      coldReady: () => true,
+      localMode: () => "managed",
+      sync: async () => true,
+      close: async () => {},
+    },
+    snapshotBinding: async () => null,
+    snapshotInfo: () => null,
+    snapshotWarning: "",
+    dispatch: async (cmd) => {
+      if (cmd === "organizePreviewOffline") {
+        await new Promise((r) => { releasePreview = r; });
+        return { items: [] };
+      }
+      return { ok: true };
+    },
+    ipcMain: { handle() {} },
+    require: (id) => require(id.startsWith("./") ? join("..", id) : id),
+    process,
+    console,
+    Symbol,
+    Map,
+    Set,
+    Promise,
+    Error,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    BigInt,
+  };
+  vm.runInNewContext(
+    mainSrc.slice(mainSrc.indexOf("let organizePlanBusy") >= 0 ? mainSrc.indexOf("let organizePlanBusy") : mainSrc.indexOf("async function libraryRequest("), endIdx) +
+      "\nthis.libraryRequest = libraryRequest;\nthis.getBusy = () => busy;",
+    ctx,
+  );
+
+  // 1) 启动挂起的只读 organizePreviewOffline
+  const pPreview = ctx.libraryRequest(fakeEvent, "organizePreviewOffline", { projectIndex: 0 }, "sess-1");
+  await Promise.resolve(); await Promise.resolve();
+  assert.equal(ctx.getBusy(), false, "只读 organizePreviewOffline 不应占用库写锁 busy");
+
+  // 2) 并发只读 indexStatus 遇 index-updating 不得因 organizePreviewOffline 误降级成 offlineFallback
+  const idxRes = await ctx.libraryRequest(fakeEvent, "indexStatus", undefined, "sess-1");
+  assert.equal(idxRes.data?.reason, "index-updating", "并发 indexStatus 应保留 index-updating 而非降级成 offline");
+
+  // 3) 并发写命令与重叠 organizePreviewOffline 仍保持互斥
+  const writeRes = await ctx.libraryRequest(fakeEvent, "fav", { id: 1 }, "sess-1");
+  assert.match(writeRes.error || "", /请等待当前任务结束/);
+  const dupPlan = await ctx.libraryRequest(fakeEvent, "organizePreviewOffline", { projectIndex: 0 }, "sess-1");
+  assert.match(dupPlan.error || "", /请等待当前任务结束/);
+
+  releasePreview();
+  const prevRes = await pPreview;
+  assert.deepEqual(prevRes.data, { items: [] });
+});
+
+test("B1-21（索引恢复 3）：显式「重新核对」传 {recover:true} 按需安全自愈（全门禁放行/任一门禁阻断均不绕过）与非静默同步诊断", async () => {
+  const rendererSrc = fssync.readFileSync(join(__dirname, "..", "renderer.js"), "utf8");
+  assert.match(rendererSrc, /case "refreshIndexStatus":[\s\S]{0,120}refreshSettingsStatus\(\{\s*recover:\s*true\s*\}\)/, "refreshIndexStatus 必须向 refreshSettingsStatus 传递 { recover: true }");
+
+  const mainSrc = fssync.readFileSync(join(__dirname, "..", "main.js"), "utf8");
+  const endIdx = mainSrc.indexOf("/* BOOT_ERROR_HELPERS_START */");
+  const sliceStart = mainSrc.indexOf("let organizePlanBusy") >= 0 ? mainSrc.indexOf("let organizePlanBusy") : mainSrc.indexOf("async function libraryRequest(");
+
+  const runRecoverCase = async ({ blocked = false, coldReady = true, localMode = "managed", requireOrderFail = false, busyVal = false, workerInit = null }) => {
+    let syncCalls = 0;
+    let worker = workerInit;
+    const frame = { detached: false, frameToken: "ft-1", processId: 1, url: "file:///index.html" };
+    const sender = { mainFrame: frame, isDestroyed: () => false, isCrashed: () => false };
+    const fakeEvent = { type: "frame", processId: 1, sender, senderFrame: frame };
+    const owner = { root: "/lib", secret: "s", db: { id: "lib-1", rev: 1, items: [] } };
+    const ctx = {
+      win: { webContents: sender, isDestroyed: () => false },
+      queryPage: Symbol("qp"),
+      inShell: () => true,
+      currentSession: (s) => s === "sess-1",
+      currentSender: () => true,
+      ensure: (ok, m) => { if (!ok) throw Error(m || "err"); },
+      message: (e) => e.message,
+      sessionError: "session-err",
+      config: "/cfg",
+      lib: owner,
+      dirty: false,
+      busy: busyVal,
+      cancelled: false,
+      closing: false,
+      switchingLibrary: false,
+      accessToken: "sess-1",
+      handoffs: new Map(),
+      guard: {
+        orderTurn: async () => {},
+        requireOrder() { if (requireOrderFail) throw Error("no-order"); },
+      },
+      content: {
+        lib: owner,
+        publishing: true,
+        publicationSession: () => true,
+        starting: null,
+        get worker() { return worker; },
+        live: null,
+        closing: false,
+        interruptedRetry: null,
+        paths: () => ({ id: "p1", stop: "/cfg/paused-p1", cache: "/tmp/c.sqlite" }),
+        blocked: () => blocked,
+        coldReady: () => coldReady,
+        localMode: () => localMode,
+        sync: async () => { syncCalls++; worker = { alive: true }; return true; },
+        close: async () => { worker = null; },
+        queryScope: () => ({ w: worker }),
+        sameQuery: (sc) => sc.w === worker,
+        query: async () => worker
+          ? { awaiting: false, failed: false, working: false, done: 5, total: 5, errors: [], paused: false, cache: "/tmp/c.sqlite", size: 790528 }
+          : { awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: false, cache: "/tmp/c.sqlite", size: 790528 },
+        consumeQuery: (d) => d,
+        queryStatus: () => ({ awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: blocked, cache: "/tmp/c.sqlite", size: 790528 }),
+      },
+      snapshotBinding: async () => null,
+      snapshotInfo: () => null,
+      snapshotWarning: "",
+      sanitizeBootReason: (e) => String(e?.message || ""),
+      process,
+      Symbol, Map, Set, Promise, Error, Object, Array, Number, String, Boolean, JSON, BigInt,
+    };
+    vm.runInNewContext(mainSrc.slice(sliceStart, endIdx) + "\nthis.libraryRequest = libraryRequest;", ctx);
+    const res = await ctx.libraryRequest(fakeEvent, "indexStatus", { recover: true }, "sess-1");
+    return { syncCalls, res };
+  };
+
+  // 全门禁满足 + 无 worker -> 按需安全补拉一次 content.sync 并返回已就绪状态
+  const ok = await runRecoverCase({});
+  assert.equal(ok.syncCalls, 1, "满足全部冻结门禁时显式 recover 应补拉 1 次 content.sync");
+  assert.equal(ok.res.data.failed, false);
+  assert.equal(ok.res.data.done, 5);
+
+  // 任一安全门禁不满足（paused/blocked、coldReady=false、ordinary、untracked、requireOrder 失败、busy=true）均严禁调用 sync
+  for (const [label, opts] of [
+    ["blocked/paused", { blocked: true }],
+    ["coldReady=false", { coldReady: false }],
+    ["ordinary", { localMode: "ordinary" }],
+    ["untracked", { localMode: "untracked" }],
+    ["requireOrderFail", { requireOrderFail: true }],
+    ["busy", { busyVal: true }],
+  ]) {
+    const r = await runRecoverCase(opts);
+    assert.equal(r.syncCalls, 0, `门禁 ${label} 不满足时严禁触发 content.sync`);
+  }
+});
+
+test("B1-22（索引恢复 4）：closeWithIntent 收尾失败弹窗提供双按钮（默认保留窗口，显式选择次按钮保留隔离现场后退出）", async () => {
+  const mainSrc = fssync.readFileSync(join(__dirname, "..", "main.js"), "utf8");
+  const startIdx = mainSrc.indexOf("let closing = false,");
+  const endIdx = mainSrc.indexOf("const userRebuild =");
+  assert(startIdx > 0 && endIdx > startIdx);
+
+  const runCloseCase = async (responseVal) => {
+    let exits = 0;
+    let shownOpts = null;
+    const done = Promise.withResolvers();
+    const ctx = {
+      content: { closeFailure: false, live: { active: true }, closing: false, temporaryJobs: new Set() },
+      handoffs: new Map([["k", {}]]),
+      busy: false,
+      models: { cancel() {} },
+      abortOrganizePlan() {},
+      organizeEngine: { clearSessionCache() {} },
+      finishClears: async () => { throw Error("卷已断开"); },
+      win: { isDestroyed: () => false, close: () => { exits++; done.resolve(); } },
+      app: { quit: () => { exits++; done.resolve(); } },
+      dialog: {
+        showMessageBox: async (opts) => {
+          shownOpts = opts;
+          queueMicrotask(() => { if (responseVal !== 1) done.resolve(); });
+          return { response: responseVal };
+        },
+      },
+      Promise, Error,
+    };
+    vm.runInNewContext(mainSrc.slice(startIdx, endIdx) + "\nthis.closeWithIntent = closeWithIntent;\nthis.getAllowClose = () => allowClose;", ctx);
+    ctx.closeWithIntent({ preventDefault() {} });
+    await done.promise;
+    await new Promise((r) => setTimeout(r, 10));
+    return { exits, shownOpts, allowClose: ctx.getAllowClose(), handoffsSize: ctx.handoffs.size };
+  };
+
+  // 默认按钮 0（保留窗口）：不关闭窗口
+  const c0 = await runCloseCase(0);
+  assert.deepEqual(Array.from(c0.shownOpts.buttons), ["保留窗口", "仍要退出（保留隔离现场）"]);
+  assert.equal(c0.shownOpts.defaultId, 0);
+  assert.equal(c0.shownOpts.cancelId, 0);
+  assert.equal(c0.exits, 0);
+  assert.equal(c0.allowClose, false);
+  assert.equal(c0.handoffsSize, 1);
+
+  // 次按钮 1（仍要退出，保留隔离现场）：允许关窗且不清空隔离现场
+  const c1 = await runCloseCase(1);
+  assert.equal(c1.exits, 1);
+  assert.equal(c1.allowClose, true);
+  assert.equal(c1.handoffsSize, 1);
+});

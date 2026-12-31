@@ -1565,10 +1565,25 @@ function closeWithIntent(e) {
   if (typeof organizeEngine !== "undefined") organizeEngine.clearSessionCache();
   finishClears()
     .catch((error) => {
-      // 原租约仍在时不伪造成功退出。异步告警不能封死窗口事件循环。
+      // 原租约仍在时不伪造成功退出。异步告警不能封死窗口事件循环；默认保留窗口，显式次按钮保留隔离现场后退出。
       closing = busy = false;
-      void dialog.showMessageBox({type:"error",message:"索引收尾未完成，已隔离",
-        detail:"请保留现场，核对原库和残留状态。" + error.message,buttons:["知道了"]}).catch(()=>{});
+      void dialog
+        .showMessageBox({
+          type: "error",
+          message: "索引收尾未完成，已隔离",
+          detail: "请保留现场，核对原库和残留状态。" + error.message,
+          buttons: ["保留窗口", "仍要退出（保留隔离现场）"],
+          defaultId: 0,
+          cancelId: 0,
+        })
+        .then((res) => {
+          if (res?.response === 1) {
+            allowClose = true;
+            if (win.isDestroyed()) app.quit();
+            else win.close();
+          }
+        })
+        .catch(() => {});
     })
     .finally(() => {
       if (!closing || content.closeFailure || content.live || content.closing || content.temporaryJobs.size) return;
@@ -1902,6 +1917,7 @@ ipcMain.handle("library", (e, cmd, arg, session) =>
   cmd === "revokeIndex" ? {error:"无此用户操作"} :
   cmd === "rebuildIndex" || cmd === "clearAndRebuild" ? { error:"请从当前重建入口操作" } :
   cmd === "preview" && arg?.search ? searchPreview(e, arg, session) : libraryRequest(e,cmd,arg,session));
+let organizePlanBusy = false;
 async function libraryRequest(e, cmd, arg, session, action) {
   // 设置快照也含本库位置和进度，等待期间换文档后不能交给后继页面。
   const querying = cmd === "contentQuery" || cmd === "indexStatus";
@@ -1980,6 +1996,43 @@ async function libraryRequest(e, cmd, arg, session, action) {
       if (!ready || !content.ready(round))
         return deliver(content.queryStatus());
     }
+    if (
+      cmd === "indexStatus" &&
+      arg?.recover === true &&
+      !busy &&
+      !organizePlanBusy &&
+      !content.worker &&
+      !content.starting &&
+      !content.closing &&
+      !content.blocked(owner) &&
+      content.coldReady(owner) === true
+    ) {
+      let localMode = "";
+      try {
+        guard.requireOrder(config);
+        localMode = content.localMode(owner);
+      } catch {}
+      if (localMode === "managed") {
+        try {
+          await content.sync(owner, undefined, true);
+        } catch (syncErr) {
+          const brief =
+            typeof sanitizeBootReason === "function"
+              ? sanitizeBootReason(syncErr)
+              : "";
+          try {
+            process.stderr.write(
+              `[拾页索引] 核对续建未完成${brief ? "（" + brief + "）" : ""}\n`,
+            );
+          } catch {}
+          try {
+            content.close();
+          } catch {}
+        }
+        await guard.orderTurn(queryUntil);
+        if (!sameLibrary()) return { error: sessionError };
+      }
+    }
     const scope = content.queryScope();
     const index = content, retry = index.interruptedRetry;
     if (cmd === "contentQuery" && retry) {
@@ -2049,13 +2102,16 @@ async function libraryRequest(e, cmd, arg, session, action) {
     return { error: sessionError };
   }
   const readOnly = ["preview", "describe", "release", "organizeTemplatesList"].includes(cmd);
+  const isOrganizePlan = cmd === "organizePreviewOffline";
   const nonLibraryWrite = [
     "organizeTemplatesSave",
     "organizeTemplatesDelete",
     "organizePreviewOffline",
   ].includes(cmd);
-  if (busy && !readOnly) return { error: "请等待当前任务结束" };
-  if (!readOnly) {
+  if ((busy || organizePlanBusy) && !readOnly) return { error: "请等待当前任务结束" };
+  if (isOrganizePlan) {
+    organizePlanBusy = true;
+  } else if (!readOnly) {
     busy = true;
     cancelled = false;
   }
@@ -2589,7 +2645,9 @@ async function libraryRequest(e, cmd, arg, session, action) {
       reply.attachmentReason = error.attachmentReason;
     return { ...reply, error: message(error) };
   } finally {
-    if (!readOnly) {
+    if (isOrganizePlan) {
+      organizePlanBusy = false;
+    } else if (!readOnly) {
       if (transition) switchingLibrary = false;
       // 索引是派生数据，失败不能改变已提交的资料操作结果。
       try {
@@ -2638,7 +2696,16 @@ async function libraryRequest(e, cmd, arg, session, action) {
             }
           }
         }
-      } catch {
+      } catch (syncErr) {
+        const brief =
+          typeof sanitizeBootReason === "function"
+            ? sanitizeBootReason(syncErr)
+            : "";
+        try {
+          process.stderr.write(
+            `[拾页索引] 后台同步未完成${brief ? "（" + brief + "）" : ""}\n`,
+          );
+        } catch {}
         content.close();
       } finally {
         busy = false;

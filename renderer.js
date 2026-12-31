@@ -2146,7 +2146,20 @@ function buildPrivacyState(r, migration) {
   return { badge, badgeClass, summary, actionsHtml, hasRebuild, detailLines, snapshot };
 }
 
-function refreshSettingsStatus() {
+function isTransientUnavailable(r) {
+  return Boolean(
+    r &&
+      r.reason === undefined &&
+      r.failed === true &&
+      !r.paused &&
+      !r.residual &&
+      !r.awaiting &&
+      !r.firstIndex &&
+      !r.untracked,
+  );
+}
+
+function refreshSettingsStatus(opts) {
   settingsView?.clear();
   const status = $("privacyStatus");
   const badgeEl = $("privacyBadge");
@@ -2180,7 +2193,10 @@ function refreshSettingsStatus() {
   // 打开库时的登记可能已失效。时间、统计和回退入口须来自同一份当前应答。
   const view = {
     timer: null,
+    waitTimer: null,
+    waitResolve: null,
     pollCount: 0,
+    transientCount: 0,
     working: false,
     lastActionsHtml: null,
     resumePoll: null,
@@ -2212,11 +2228,21 @@ function refreshSettingsStatus() {
         if (typeof clearTimeout === "function") clearTimeout(view.timer);
         view.timer = null;
       }
+      if (view.waitTimer !== null) {
+        if (typeof clearTimeout === "function") clearTimeout(view.waitTimer);
+        view.waitTimer = null;
+      }
+      if (view.waitResolve) {
+        const done = view.waitResolve;
+        view.waitResolve = null;
+        done();
+      }
       // 停发已经推进代次，旧答失效仍可能是原设置页。只接住前景即将消失的回退焦点。
       const follow = view.available && view.attached() && settingsForeground() &&
         document.activeElement === slot.querySelector('button[data-a="rollbackCopy"]');
       view.invalid = true;
       view.working = false;
+      view.transientCount = 0;
       view.available = false;
       view.lastActionsHtml = null;
       status.textContent = "";
@@ -2229,12 +2255,24 @@ function refreshSettingsStatus() {
       if (follow) focusSettingsStatus(status);
     },
   };
+  const waitMs = (ms) =>
+    new Promise((resolve) => {
+      if (!view.current() || typeof setTimeout !== "function") return resolve();
+      view.waitResolve = resolve;
+      const tid = setTimeout(() => {
+        if (view.waitTimer === tid) view.waitTimer = null;
+        if (view.waitResolve === resolve) view.waitResolve = null;
+        resolve();
+      }, ms);
+      view.waitTimer = tid;
+    });
   settingsView = view;
   setBadge("核对中", "badge-muted");
   if (actionsEl) actionsEl.innerHTML = "";
   status.textContent = status.hasAttribute("aria-live") ? checkingRollback : "正在核对本库索引状态…";
 
   const applyStatus = (r, silent) => {
+    if (!isTransientUnavailable(r)) view.transientCount = 0;
     const ui = buildPrivacyState(r, settings.migration);
     setBadge(ui.badge, ui.badgeClass);
     status.textContent = ui.summary;
@@ -2311,13 +2349,20 @@ function refreshSettingsStatus() {
       for (let count = 0; updatingIndex(r); count++) {
         if (count >= 2 || stoppingHere.has(session) || retryingHere.has(session))
           throw Error("状态不可用");
-        await new Promise((resolve) => setTimeout(resolve, 450));
+        await waitMs(450);
         if (!view.current()) return;
         if (stoppingHere.has(session) || retryingHere.has(session)) throw Error("状态不可用");
         r = await call("indexStatus", undefined, session);
         if (!view.current()) return;
       }
       if (r?.reason !== undefined) throw Error("状态不可用");
+      if (isTransientUnavailable(r) && view.working) {
+        view.transientCount++;
+        if (view.transientCount < 3 && view.current() && typeof setTimeout === "function") {
+          view.timer = setTimeout(poll, 600);
+          return;
+        }
+      }
       applyStatus(r, true);
     } catch {
       view.working = false;
@@ -2353,15 +2398,19 @@ function refreshSettingsStatus() {
     poll();
   };
 
-  return call("indexStatus")
+  const initialArg = opts?.recover === true ? { recover: true } : undefined;
+  return call("indexStatus", initialArg)
     .then(async (r) => {
       if (!view.current()) return;
-      for (let count = 0; updatingIndex(r); count++) {
-        if (count >= 2 || stoppingHere.has(session) || retryingHere.has(session))
-          throw Error("状态不可用");
+      for (let count = 0; updatingIndex(r) || isTransientUnavailable(r); count++) {
+        const updating = updatingIndex(r);
+        if (count >= 2 || stoppingHere.has(session) || retryingHere.has(session)) {
+          if (updating) throw Error("状态不可用");
+          break;
+        }
         setBadge("核对中", "badge-info");
-        status.textContent = "索引正在切换，请稍候…";
-        await new Promise(resolve => setTimeout(resolve, 450));
+        status.textContent = updating ? "索引正在切换，请稍候…" : "正在核对本库索引状态…";
+        await waitMs(450);
         if (!view.current()) return;
         if (stoppingHere.has(session) || retryingHere.has(session)) throw Error("状态不可用");
         r = await call("indexStatus", undefined, session);
@@ -2952,7 +3001,7 @@ async function act(a, submit, pointer) {
     case "adopt":
       return modelAction(cmd, x);
     case "refreshIndexStatus":
-      if (page === "settings") refreshSettingsStatus();
+      if (page === "settings") refreshSettingsStatus({ recover: true });
       break;
     case "retrySearch":
       clearRebuildMessage();
