@@ -1054,33 +1054,37 @@
     return html;
   }
 
+  // P1-1 唯一共享筛选器：仅纳入离线未命中（level !== "good"）且未被用户手动排除的条目
+  function getAiRecheckTargets(rows) {
+    return (rows || []).filter((r) => r.level !== "good" && !r.manualUnchecked);
+  }
+
   function renderStep2Html(state) {
     const plan = state.plan;
     const rows = plan?.items || [];
     const validation = validateReviewPlan(rows, host.items(), state.projectIndex);
     const modelEnabled = host.modelSettings()?.mode && host.modelSettings().mode !== "off";
 
+    // P2-3 严格互斥统计：已归类 + 候选接近 + 待确认 + 已手动取消 === 全部
     const counts = {
       all: rows.length,
-      good: rows.filter((r) => r.level === "good").length,
-      close: rows.filter((r) => r.level === "close").length,
-      none: rows.filter((r) => r.level === "none").length,
-      manualUnchecked: rows.filter((r) => !r.selected && r.manualUnchecked).length,
+      good: rows.filter((r) => !r.manualUnchecked && r.level === "good").length,
+      close: rows.filter((r) => !r.manualUnchecked && r.level === "close").length,
+      none: rows.filter((r) => !r.manualUnchecked && r.level === "none").length,
+      manualUnchecked: rows.filter((r) => !!r.manualUnchecked).length,
     };
-    const missIds = rows
-      .filter((r) => !r.selected || r.level !== "good")
-      .map((r) => r.id);
-    const unmatchedCount = rows.filter((r) => r.level === "none" || r.level === "close").length;
+    const missRows = getAiRecheckTargets(rows);
+    const missIds = missRows.map((r) => r.id);
     const showLowHitBanner =
       rows.length > 0 &&
       missIds.length > 0 &&
-      (unmatchedCount / rows.length > 0.3 || unmatchedCount >= 5);
+      (missIds.length / rows.length > 0.3 || missIds.length >= 5);
 
     const visibleRows = rows.filter((r) => {
-      if (state.filterTab === "good") return r.level === "good";
-      if (state.filterTab === "close") return r.level === "close";
-      if (state.filterTab === "none") return r.level === "none";
-      if (state.filterTab === "manualUnchecked") return !r.selected && !!r.manualUnchecked;
+      if (state.filterTab === "good") return !r.manualUnchecked && r.level === "good";
+      if (state.filterTab === "close") return !r.manualUnchecked && r.level === "close";
+      if (state.filterTab === "none") return !r.manualUnchecked && r.level === "none";
+      if (state.filterTab === "manualUnchecked") return !!r.manualUnchecked;
       return true;
     });
 
@@ -1556,9 +1560,11 @@
           } else if (row.selected) {
             row.manualUnchecked = false;
           }
+          orgState.aiClassifyPreview = null;
           renderOrganizeWizard();
         } else if (kind === "target") {
           applyTargetSelection(row, el.value);
+          orgState.aiClassifyPreview = null;
           renderOrganizeWizard();
         }
       }
@@ -1849,9 +1855,7 @@
   async function triggerAiClassifyPreview() {
     const state = orgState;
     if (!isAliveState(state) || !state.plan || state.aiClassifyBusy) return;
-    const missIds = state.plan.items
-      .filter((r) => !r.selected || r.level !== "good")
-      .map((r) => r.id);
+    const missIds = getAiRecheckTargets(state.plan.items).map((r) => r.id);
     if (!missIds.length) {
       host.msg("当前没有需要 AI 复判的未命中条目");
       return;
@@ -2320,6 +2324,7 @@
       estimateTemplateMatches,
       pickDefaultProjectIndex,
       applyTargetSelectionToRow,
+      getAiRecheckTargets,
     });
   }
 })(typeof window !== "undefined" ? window : globalThis);

@@ -1152,3 +1152,105 @@ test("B3-10：全局入口自动预选散放最多项目、Step 1 项目下拉�
   assert.equal(emptyEnv.dialogs.length, 0);
   assert.match(emptyEnv.toasts[0]?.text || "", /暂无项目.*新建项目/);
 });
+
+test("B3-11（P1-1 + P2-3）：手动取消已归类项绝不进入 AI 复判计数/外发预览，且筛选胶囊计数严格互斥求和等于全部", async () => {
+  // 场景 A：全 5 条已归类，取消勾选 1 条 -> 全部(5)=已归类(4)+候选接近(0)+待确认(0)+已手动取消(1)，且 AI 复判计数为 0 不可发起预览
+  const mkAllGoodPlan = () => ({
+    projectIndex: 1,
+    slots: [{ slotId: "tpl:0", name: "01_项目管理", shortLabel: "项目管理", existingFolderId: null, willCreate: true }],
+    foldersToCreate: [],
+    items: [1, 2, 3, 4, 5].map((id) => ({
+      id, moveRev: 0, kind: "文件", isComposite: false, selected: true, level: "good", confidence: 0.85,
+      why: "离线规则命中", candidates: [], beforeP: 1, beforeDir: 0, targetP: 1, targetDir: 0,
+      targetSlotId: "tpl:0", targetFolderName: "01_项目管理", willCreateFolder: true,
+      beforeTitle: `文件${id}.pdf`, afterTitle: `20261231_项目管理_文件${id}`,
+      files: [{ key: `k${id}`, beforeName: `文件${id}.pdf`, afterName: `20261231_项目管理_文件${id}.pdf`, willRename: true }],
+    })),
+  });
+
+  const envA = loadBrowserWizard({
+    call: async (cmd) => {
+      if (cmd === "organizeTemplatesList") return { builtin: organizeTemplates.BUILTIN_TEMPLATES, custom: [], warning: "" };
+      if (cmd === "organizePreviewOffline") return mkAllGoodPlan();
+      return {};
+    },
+  });
+  await envA.sandbox.organizeAction("openAutoOrganize");
+  await envA.sandbox.organizeAction("orgToStep2");
+  // 手动取消勾选第 1 条已归类项
+  envA.nodes.overlay.onchange({ target: { dataset: { orgRow: "select:1" }, checked: false } });
+  const htmlA = envA.dialogs.at(-1).html;
+  assert.match(htmlA, /全部 \(5\)/);
+  assert.match(htmlA, /已归类 \(4\)/);
+  assert.match(htmlA, /候选接近 \(0\)/);
+  assert.match(htmlA, /待确认 \(0\)/);
+  assert.match(htmlA, /已手动取消 \(1\)/);
+  assert.match(htmlA, /仅对未命中项用 AI 复判 \(0\)/);
+  assert.match(htmlA, /id="orgAiClassifyPreviewBtn"[^>]*disabled/);
+  // 显式尝试触发预览必须拦截且 0 modelCall
+  await envA.sandbox.organizeAction("orgAiClassifyPreview");
+  assert.equal(envA.modelCalls.length, 0, "手动取消已归类项后不得发起 AI 外发预览");
+
+  // 场景 B：混合批次（1 条 good 取消 + 1 条 none 手选再取消 + 1 条 none 未命中）-> 胶囊严格互斥且仅未排除的 none 进入 AI 预览
+  const mkMixedPlan = () => ({
+    projectIndex: 1,
+    slots: [{ slotId: "tpl:0", name: "01_项目管理", shortLabel: "项目管理", existingFolderId: null, willCreate: true }],
+    foldersToCreate: [],
+    items: [
+      {
+        id: 11, moveRev: 0, kind: "文件", isComposite: false, selected: true, level: "good", confidence: 0.9,
+        why: "命中", candidates: [], beforeP: 1, beforeDir: 0, targetP: 1, targetDir: 0,
+        targetSlotId: "tpl:0", targetFolderName: "01_项目管理", willCreateFolder: true,
+        beforeTitle: "中标通知书.pdf", afterTitle: "20261231_项目管理_中标通知书",
+        files: [{ key: "k11", beforeName: "中标通知书.pdf", afterName: "20261231_项目管理_中标通知书.pdf", willRename: true }],
+      },
+      {
+        id: 12, moveRev: 0, kind: "文件", isComposite: false, selected: false, level: "none", confidence: 0,
+        why: "未命中", candidates: [], beforeP: 1, beforeDir: 0, targetP: 1, targetDir: 0,
+        targetSlotId: null, targetFolderName: "", willCreateFolder: false,
+        beforeTitle: "xqyzwv.pdf", afterTitle: "xqyzwv.pdf",
+        files: [{ key: "k12", beforeName: "xqyzwv.pdf", afterName: "xqyzwv.pdf", willRename: false }],
+      },
+      {
+        id: 13, moveRev: 0, kind: "文件", isComposite: false, selected: false, level: "none", confidence: 0,
+        why: "未命中", candidates: [], beforeP: 1, beforeDir: 0, targetP: 1, targetDir: 0,
+        targetSlotId: null, targetFolderName: "", willCreateFolder: false,
+        beforeTitle: "未命中B.pdf", afterTitle: "未命中B.pdf",
+        files: [{ key: "k13", beforeName: "未命中B.pdf", afterName: "未命中B.pdf", willRename: false }],
+      },
+    ],
+  });
+
+  const envB = loadBrowserWizard({
+    call: async (cmd) => {
+      if (cmd === "organizeTemplatesList") return { builtin: organizeTemplates.BUILTIN_TEMPLATES, custom: [], warning: "" };
+      if (cmd === "organizePreviewOffline") return mkMixedPlan();
+      return {};
+    },
+    modelCall: async (cmd, arg) => {
+      envB.modelCalls.push({ cmd, arg });
+      return { itemCount: arg.targetItemIds.length, batchCount: 1, excerptCount: 0, batches: [{ payloadJson: "{}" }], confirmToken: "t-mix", payloadDigest: "a".repeat(64) };
+    },
+  });
+  await envB.sandbox.organizeAction("openAutoOrganize");
+  await envB.sandbox.organizeAction("orgToStep2");
+  // 取消已归类的 #11；对 #12 手选目录后再取消勾选
+  envB.nodes.overlay.onchange({ target: { dataset: { orgRow: "select:11" }, checked: false } });
+  envB.nodes.overlay.onchange({ target: { dataset: { orgRow: "target:12" }, value: "slot:tpl:0" } });
+  envB.nodes.overlay.onchange({ target: { dataset: { orgRow: "select:12" }, checked: false } });
+
+  const htmlB = envB.dialogs.at(-1).html;
+  // 严格互斥：全部(3) = 已归类(0) + 候选接近(0) + 待确认(1) + 已手动取消(2)
+  assert.match(htmlB, /全部 \(3\)/);
+  assert.match(htmlB, /已归类 \(0\)/);
+  assert.match(htmlB, /候选接近 \(0\)/);
+  assert.match(htmlB, /待确认 \(1\)/);
+  assert.match(htmlB, /已手动取消 \(2\)/);
+  assert.match(htmlB, /仅对未命中项用 AI 复判 \(1\)/);
+
+  // 触发 AI 预览：targetItemIds 只能包含未命中且未排除的 #13，绝不含 #11 或 #12
+  await envB.sandbox.organizeAction("orgAiClassifyPreview");
+  const pvReq = envB.modelCalls.find((c) => c.cmd === "organizeAiClassifyPreview");
+  assert.ok(pvReq);
+  assert.deepEqual(pvReq.arg.targetItemIds, [13]);
+});

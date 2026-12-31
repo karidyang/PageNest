@@ -1205,3 +1205,21 @@ test("B2-6：main.js 接入 4 个 AI 整理 IPC 路由、全生命周期清令�
   // 确认 preload.js 仍直接透传 models 通道且未被侵入修改
   assert.match(preloadSrc, /models:\s*\(cmd,\s*arg,\s*session\)\s*=>\s*\n?\s*ipcRenderer\.invoke\("models",\s*cmd,\s*arg,\s*session\)/);
 });
+
+// ============================================================================
+// B2-7（P1-1）：显式传入空 targetItemIds=[] 必须拒绝，绝不回落外发全项目资料
+// ============================================================================
+test("B2-7（P1-1）：buildOrganizeClassifyPreview 显式传入空数组 targetItemIds=[] 时必须拒绝而非回落全项目", () => {
+  const db = {
+    projects: [{ n: "棉籽交易系统" }],
+    folders: [],
+    items: [
+      { id: 1, p: 0, dir: 0, deleted: false, kind: "文件", title: "中标通知书.pdf", files: [{ key: "k1", name: "中标通知书.pdf", size: 100 }] },
+    ],
+  };
+  const candidates = [{ id: "tpl:0", name: "01_项目管理", shortLabel: "项目管理" }];
+  assert.throws(
+    () => organizeAi.buildOrganizeClassifyPreview(db, 0, candidates, [], { includeSubfolders: false }),
+    /没有符合条件的可分类资料/,
+  );
+});

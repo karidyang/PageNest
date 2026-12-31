@@ -38,6 +38,13 @@ const organizeTemplates = require("./organize-templates");
 const organizeEngine = require("./organize-engine");
 const organizeAi = require("./organize-ai");
 const organizeAiTokens = new organizeAi.OrganizeAiTokenStore();
+let activeOrganizePlanCtl = null;
+function abortOrganizePlan() {
+  if (activeOrganizePlanCtl) {
+    try { activeOrganizePlanCtl.abort(); } catch {}
+    activeOrganizePlanCtl = null;
+  }
+}
 let models,
   selectedCLI,
   content,
@@ -136,6 +143,7 @@ async function activate(next, created, initial, origin) {
   }
   models.cancel();
   tickets.clear();
+  if (typeof abortOrganizePlan === "function") abortOrganizePlan();
   if (typeof organizeEngine !== "undefined") organizeEngine.clearSessionCache();
   if (typeof organizeAiTokens !== "undefined") organizeAiTokens.clearAll();
   await content.close();
@@ -605,17 +613,27 @@ async function dispatch(cmd, a, states) {
         templateId = tpl.id;
         templateName = tpl.name;
       }
-      const plan = await organizeEngine.planOfflineOrganize(lib, {
-        projectIndex: a.projectIndex,
-        templateFolders,
-        includeSubfolders: a.includeSubfolders === true,
-        renameFiles: a.renameFiles !== false,
-        renameCompositeFiles: a.renameCompositeFiles !== false,
-        extractContent: a.extractContent !== false,
-      });
+      if (typeof abortOrganizePlan === "function") abortOrganizePlan();
+      const planCtl = new AbortController();
+      activeOrganizePlanCtl = planCtl;
+      let plan;
+      try {
+        plan = await organizeEngine.planOfflineOrganize(lib, {
+          projectIndex: a.projectIndex,
+          templateFolders,
+          includeSubfolders: a.includeSubfolders === true,
+          renameFiles: a.renameFiles !== false,
+          renameCompositeFiles: a.renameCompositeFiles !== false,
+          extractContent: a.extractContent !== false,
+          signal: planCtl.signal,
+        });
+      } finally {
+        if (activeOrganizePlanCtl === planCtl) activeOrganizePlanCtl = null;
+      }
       return { ...plan, templateId, templateName };
     }
     case "autoOrganizeApply": {
+      if (typeof abortOrganizePlan === "function") abortOrganizePlan();
       organizeEngine.clearSessionCache();
       let last;
       const result = await lib.applyAutoOrganize(a, {
@@ -632,6 +650,7 @@ async function dispatch(cmd, a, states) {
       return result;
     }
     case "autoOrganizeUndo": {
+      if (typeof abortOrganizePlan === "function") abortOrganizePlan();
       organizeEngine.clearSessionCache();
       return lib.undoAutoOrganize(a?.batch);
     }
@@ -1107,6 +1126,7 @@ function currentSender(e, session) {
 ipcMain.on("cancel", (e, session) => {
   if (currentSender(e, session)) {
     cancelled = true;
+    if (typeof abortOrganizePlan === "function") abortOrganizePlan();
     if (typeof organizeAiTokens !== "undefined") organizeAiTokens.clearAll();
   }
 });
@@ -1383,6 +1403,7 @@ async function requestClear(cmd, reply, options = {}) {
   ensure(same(), "清理会话已变化");
   const disable = () => {
     models.cancel();
+    if (typeof abortOrganizePlan === "function") abortOrganizePlan();
     if (typeof organizeEngine !== "undefined") organizeEngine.clearSessionCache();
     if (typeof organizeAiTokens !== "undefined") organizeAiTokens.clearAll();
     content.suspend();
@@ -1540,6 +1561,8 @@ function closeWithIntent(e) {
   if (closing || busy) return;
   closing = busy = true;
   models.cancel();
+  if (typeof abortOrganizePlan === "function") abortOrganizePlan();
+  if (typeof organizeEngine !== "undefined") organizeEngine.clearSessionCache();
   finishClears()
     .catch((error) => {
       // 原租约仍在时不伪造成功退出。异步告警不能封死窗口事件循环。
@@ -2788,6 +2811,7 @@ else
     // 窗口失联后不能让旧 IPC 的 finally 再启动后台任务。
     const disconnect = () => {
       content.publicationSession = null;
+      if (typeof abortOrganizePlan === "function") abortOrganizePlan();
       if (typeof organizeEngine !== "undefined") organizeEngine.clearSessionCache();
       if (typeof organizeAiTokens !== "undefined") organizeAiTokens.clearAll();
       if (content.live || content.temporaryJobs.size) content.close();

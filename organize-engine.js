@@ -41,13 +41,60 @@ function getSessionCacheSize() {
   return sessionExcerptCache.size;
 }
 
-function cacheSet(cacheKey, value, gen) {
-  if (gen !== undefined && gen !== cacheGen) return;
+function isBatchValid(gen, signal) {
+  return (gen === undefined || gen === cacheGen) && !signal?.aborted;
+}
+
+function cacheSet(cacheKey, value, gen, signal) {
+  if (!isBatchValid(gen, signal)) return;
   if (sessionExcerptCache.size >= MAX_SESSION_CACHE_ENTRIES) {
     const oldest = sessionExcerptCache.keys().next().value;
     if (oldest !== undefined) sessionExcerptCache.delete(oldest);
   }
   sessionExcerptCache.set(cacheKey, value);
+}
+
+function isSensitiveOrConfigLine(line) {
+  const s = String(line || "").trim();
+  if (!s) return true;
+  if (/-----BEGIN\b|-----END\b/i.test(s)) return true;
+  // 常见环境变量/配置键值对（如 AES-KEY=xxxx、API_KEY: xxxx）
+  if (/^[A-Za-z0-9_.\-]{1,40}\s*=/.test(s)) return true;
+  if (
+    /\b(?:aes|rsa|sm2|sm4|api|app|access|private|public|secret|token|password|passwd|pwd|auth|key|sk|ak|bearer|client)[A-Za-z0-9_\-.]*\s*[:=]/i.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /\b(?:sk-[A-Za-z0-9_-]{6,}|ghp_[A-Za-z0-9_-]{8,}|github_pat_[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  // 含显式敏感英文键名且几乎无可读中文语义
+  if (
+    /\b(?:PRIVATE[\s_-]*KEY|PUBLIC[\s_-]*KEY|ACCESS[\s_-]*KEY|SECRET[\s_-]*KEY|APPSECRET|APPKEY|PASSWORD|PASSWD|TOKEN)\b/i.test(
+      s,
+    ) &&
+    !/[\u3400-\u9fff]{3,}/.test(s)
+  ) {
+    return true;
+  }
+  // 长随机十六进制或 Base64 凭据串（不含中文语义）
+  if (!/[\u3400-\u9fff]/.test(s)) {
+    if (/(?:^|[\s:=,"'])[A-Fa-f0-9]{16,}(?:$|[\s;,"'])/.test(s)) return true;
+    if (
+      /(?:^|[\s:=,"'])[A-Za-z0-9+/=_-]{24,}(?:$|[\s;,"'])/.test(s) &&
+      /[A-Za-z]/.test(s) &&
+      /\d/.test(s)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function extractFirstHeading(text) {
@@ -60,6 +107,7 @@ function extractFirstHeading(text) {
     if (!cleaned || cleaned.length < 2) continue;
     if (/^[\d\s\-_./:：]+$/.test(cleaned)) continue;
     if (/^(第?\s*\d+\s*页|page\s*\d+|共\s*\d+\s*页)$/i.test(cleaned)) continue;
+    if (isSensitiveOrConfigLine(cleaned)) continue;
     return [...cleaned].slice(0, 24).join("");
   }
   return "";
@@ -67,14 +115,20 @@ function extractFirstHeading(text) {
 
 /**
  * 会话级只读正文/OCR 摘录提取：
- * 先经 lib.verify(f) 验证原件完整性，再只读读取或调用 read-text.js（8s 超时，截断 <=800 字）。
+ * 先经 lib.verify(f) 验证原件完整性，再只读读取或调用 read-text.js（12s 超时，截断 <=1500 字）。
+ * 严格按批次代次 expectedGen 与 AbortSignal 在每一步门控，且绝不缓存暂时超时/报错为空。
  */
 async function extractReadOnlySnippet(lib, f, opts = {}) {
-  const gen = cacheGen;
+  const gen = Number.isInteger(opts.expectedGen) ? opts.expectedGen : cacheGen;
+  const externalSignal = opts.signal;
   const timeoutMs = opts.timeoutMs ?? EXCERPT_TIMEOUT_MS;
   const maxChars = opts.maxChars ?? MAX_EXCERPT_CHARS;
   const readTextImpl = opts.readTextFn || readText;
   const cacheKey = `${f.key}:${f.hash}`;
+
+  if (!isBatchValid(gen, externalSignal)) {
+    return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "stale", transientError: true });
+  }
 
   if (sessionExcerptCache.has(cacheKey)) {
     return sessionExcerptCache.get(cacheKey);
@@ -83,25 +137,33 @@ async function extractReadOnlySnippet(lib, f, opts = {}) {
   const ext = path.extname(f.name || "").toLowerCase();
   if (!SUPPORTED_READ_EXTS.has(ext)) {
     const empty = Object.freeze({ text: "", ocr: false, firstHeading: "", source: "unsupported" });
-    cacheSet(cacheKey, empty, gen);
+    cacheSet(cacheKey, empty, gen, externalSignal);
     return empty;
+  }
+
+  if (!isBatchValid(gen, externalSignal)) {
+    return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "stale", transientError: true });
   }
 
   let verifiedPath;
   try {
     verifiedPath = await lib.verify(f);
   } catch {
-    return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "verify-failed" });
+    return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "verify-failed", transientError: true });
   }
-  if (gen !== cacheGen) {
-    return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "stale" });
+  if (!isBatchValid(gen, externalSignal)) {
+    return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "stale", transientError: true });
   }
 
   if (TEXT_EXTS.has(ext)) {
     let raw = "";
+    let readFailed = false;
     try {
       const h = await fs.open(verifiedPath, "r");
       try {
+        if (!isBatchValid(gen, externalSignal)) {
+          return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "stale", transientError: true });
+        }
         const buf = Buffer.alloc(Math.min(f.size || 0, 8192));
         if (buf.length > 0) {
           const { bytesRead } = await h.read(buf, 0, buf.length, 0);
@@ -111,7 +173,17 @@ async function extractReadOnlySnippet(lib, f, opts = {}) {
         await h.close();
       }
     } catch {
-      raw = typeof f.content === "string" ? f.content : "";
+      if (typeof f.content === "string" && f.content.length > 0) {
+        raw = f.content;
+      } else {
+        readFailed = true;
+      }
+    }
+    if (!isBatchValid(gen, externalSignal)) {
+      return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "stale", transientError: true });
+    }
+    if (readFailed) {
+      return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "error", transientError: true });
     }
     const text = [...raw.trim()].slice(0, maxChars).join("");
     const result = Object.freeze({
@@ -120,34 +192,45 @@ async function extractReadOnlySnippet(lib, f, opts = {}) {
       firstHeading: extractFirstHeading(text),
       source: "text",
     });
-    cacheSet(cacheKey, result, gen);
+    cacheSet(cacheKey, result, gen, externalSignal);
     return result;
   }
 
   const ctl = new AbortController();
-  const externalSignal = opts.signal;
+  let timedOut = false;
   const onExternalAbort = () => ctl.abort();
   if (externalSignal) {
     if (externalSignal.aborted) ctl.abort();
     else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
   }
-  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    ctl.abort();
+  }, timeoutMs);
 
   try {
+    if (!isBatchValid(gen, externalSignal)) {
+      return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "stale", transientError: true });
+    }
     const parsed = await readTextImpl(
       f,
       () => verifiedPath,
       ctl.signal,
       (fn) => {
-        if (ctl.signal.aborted) return false;
+        if (ctl.signal.aborted || !isBatchValid(gen, externalSignal)) return false;
         fn();
-        return !ctl.signal.aborted;
+        return !ctl.signal.aborted && isBatchValid(gen, externalSignal);
       },
     );
+    if (!isBatchValid(gen, externalSignal)) {
+      return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "stale", transientError: true });
+    }
+    if (timedOut) {
+      return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "timeout", transientError: true });
+    }
     if (!parsed || parsed.error || !Array.isArray(parsed.parts)) {
-      const fallback = Object.freeze({ text: "", ocr: false, firstHeading: "", source: "empty" });
-      cacheSet(cacheKey, fallback, gen);
-      return fallback;
+      // 提取报错或结构异常属暂时故障，绝不写入缓存锁死为空
+      return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "error", transientError: true });
     }
     const ocr = parsed.parts.some((p) => p.source === "ocr" || p.sources?.includes("ocr"));
     const joined = parsed.parts
@@ -161,10 +244,16 @@ async function extractReadOnlySnippet(lib, f, opts = {}) {
       firstHeading: extractFirstHeading(joined),
       source: ocr ? "ocr" : "extract",
     });
-    cacheSet(cacheKey, result, gen);
+    cacheSet(cacheKey, result, gen, externalSignal);
     return result;
   } catch {
-    return Object.freeze({ text: "", ocr: false, firstHeading: "", source: "timeout" });
+    return Object.freeze({
+      text: "",
+      ocr: false,
+      firstHeading: "",
+      source: timedOut ? "timeout" : "error",
+      transientError: true,
+    });
   } finally {
     clearTimeout(timer);
     if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
@@ -360,7 +449,8 @@ function stripNoiseWords(raw) {
   s = s.replace(/[(\[（【]\s*[)\]）】]/g, " ");
   // 清理非法文件名字符
   s = s.replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, "-");
-  // 折叠分隔符并去首尾标点/连字符
+  // 去掉紧贴汉字的冗余空白（如「E 签宝应用」→「E签宝应用」），其余分隔符折叠为连字符
+  s = s.replace(/(?<=[\u3400-\u9fff])\s+|\s+(?=[\u3400-\u9fff])/g, "");
   s = s.replace(/[\s_—–]+/g, "-").replace(/-{2,}/g, "-");
   s = s.replace(/^[-.,、，。·_+\s]+|[-.,、，。·_+\s]+$/g, "");
   return s;
@@ -548,33 +638,39 @@ function deriveReadableCoreName({
     core = stripNoiseWords(rest);
   }
 
-  // 当原文件名为乱码/截图，或去噪后变空时，按优先级提炼可读名
+  // 当原文件名为乱码/截图/组合资料无主文件名时，优先采用用户已命名的可读标题，绝不用首附件正文（如密钥）覆盖可读标题
+  if (!core && title && title.trim()) {
+    const titleTrim = title.trim();
+    const titleStem = path.basename(titleTrim, path.extname(titleTrim));
+    if (
+      titleTrim !== origName &&
+      !isMeaninglessName(titleStem)
+    ) {
+      const { rest: tRest } = extractVersionAndClean(titleStem);
+      core = stripNoiseWords(tRest);
+    }
+  }
   if (!core) {
-    const excerptHeading = excerpt?.firstHeading || extractFirstHeading(excerpt?.text || "");
+    const rawHeading = excerpt?.firstHeading || extractFirstHeading(excerpt?.text || "");
+    const excerptHeading = rawHeading && !isSensitiveOrConfigLine(rawHeading) ? rawHeading : "";
     if (excerptHeading) {
       core = stripNoiseWords(excerptHeading);
       if (core) fromContent = true;
     }
   }
   if (!core && text && text.trim()) {
-    core = stripNoiseWords(extractFirstHeading(text));
-    if (core) fromContent = true;
-  }
-  if (!core && title && title.trim()) {
-    const titleStem = path.basename(title.trim(), path.extname(title.trim()));
-    if (
-      title.trim() !== origName &&
-      !isMeaninglessName(titleStem)
-    ) {
-      const { rest: tRest } = extractVersionAndClean(titleStem);
-      core = stripNoiseWords(tRest);
+    const textHeading = extractFirstHeading(text);
+    if (textHeading) {
+      core = stripNoiseWords(textHeading);
       if (core) fromContent = true;
     }
   }
   if (!core && note && note.trim()) {
     const firstClause = note.trim().split(/[。！？\n；;]/)[0];
-    core = stripNoiseWords(firstClause);
-    if (core) fromContent = true;
+    if (firstClause && !isSensitiveOrConfigLine(firstClause)) {
+      core = stripNoiseWords(firstClause);
+      if (core) fromContent = true;
+    }
   }
   if (!core) {
     core = fallbackCoreByExt(origStem, ext, kind);
@@ -921,8 +1017,9 @@ async function planOfflineOrganize(lib, options = {}) {
   const targetIds = new Set(targetItems.map((r) => r.id));
   const tfidfPredict = buildProjectTfIdf(db, projectIndex, targetIds);
 
-  // 受限并发（concurrency = 3）提前完成只读正文/OCR 摘录，仍按 targetItems 确定性顺序生成方案
+  // 受限并发（concurrency = 3）提前完成只读正文/OCR 摘录，固定 batchGen 严防清空/取消后陈旧回填
   const globalExcerptsByKey = new Map();
+  const batchGen = cacheGen;
   if (extractContent && targetItems.length) {
     const tasks = [];
     const seenKeys = new Set();
@@ -940,13 +1037,15 @@ async function planOfflineOrganize(lib, options = {}) {
     let cursor = 0;
     const worker = async () => {
       while (cursor < tasks.length) {
-        if (options.signal?.aborted) break;
+        if (!isBatchValid(batchGen, options.signal)) break;
         const f = tasks[cursor++];
         const snippet = await extractReadOnlySnippet(lib, f, {
           signal: options.signal,
+          expectedGen: batchGen,
           timeoutMs: options.excerptTimeoutMs,
           readTextFn: options.readTextFn,
         });
+        if (!isBatchValid(batchGen, options.signal)) break;
         globalExcerptsByKey.set(f.key, snippet);
       }
     };

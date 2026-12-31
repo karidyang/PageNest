@@ -296,10 +296,11 @@ function buildOrganizeClassifyPreview(
 
   const includeContent = opts.includeContent === true;
   const includeSubfolders = opts.includeSubfolders === true;
-  const idFilter =
-    Array.isArray(targetItemIds) && targetItemIds.length > 0
-      ? new Set(targetItemIds.filter((id) => Number.isInteger(id)))
-      : null;
+  const hasExplicitIds = Array.isArray(targetItemIds);
+  const idFilter = hasExplicitIds
+    ? new Set(targetItemIds.filter((id) => Number.isInteger(id)))
+    : null;
+  if (hasExplicitIds) check(idFilter.size > 0, "没有符合条件的可分类资料");
 
   // 严格只保留属于目标项目且未删除的条目，彻底拦截跨项目或已删除 ID 注入。
   const targetItems = (db.items || []).filter(

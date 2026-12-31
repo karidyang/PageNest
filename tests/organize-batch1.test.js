@@ -1788,3 +1788,196 @@ test("B1-15：只读摘录上限 1500 字/12s 超时、受限并发=3 及乱码�
   assert.equal(hashPlan.files[0].afterName, "20261228_新疆霍尔果斯园区现场实拍.jpg");
   assert.ok(hashPlan.renameParts && hashPlan.renameParts.fromContent === true);
 });
+
+test("B1-16（P1-2）：并发=3 摘录首批 3 个 verify 挂起期间 clearSessionCache/Abort 后，后 3 件零 verify 且缓存严格为 0", async (t) => {
+  const root = await makeTempDir("org-p12-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const lib = await Library.create(join(root, "lib"), "sec-p12");
+  await lib.commit((db) => {
+    db.projects.push({ n: "并发失效测试", k: 0 });
+  });
+  for (let i = 0; i < 6; i++) {
+    await addFileItem(lib, root, { name: `doc_${i}.txt`, content: `内容_${i}` });
+  }
+  const tpl = templates.BUILTIN_TEMPLATES.find((x) => x.id === "general-5");
+
+  // 场景 A：挂起首批 3 个 verify，调用 clearSessionCache() 后放行 -> 后 3 件零 verify、缓存严格为 0
+  engine.clearSessionCache();
+  const origVerify = lib.verify.bind(lib);
+  let verifyCallsA = 0;
+  const gatesA = [];
+  lib.verify = async (f) => {
+    verifyCallsA++;
+    if (verifyCallsA <= 3) {
+      await new Promise((r) => gatesA.push(r));
+    }
+    return origVerify(f);
+  };
+  const planPromiseA = engine.planOfflineOrganize(lib, {
+    projectIndex: 0,
+    templateFolders: tpl.folders,
+    extractContent: true,
+    extractConcurrency: 3,
+  });
+  for (let i = 0; i < 50 && gatesA.length < 3; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(gatesA.length, 3, "首批应正好启动 3 个并发 verify");
+  engine.clearSessionCache();
+  while (gatesA.length) gatesA.shift()();
+  await planPromiseA;
+  assert.equal(verifyCallsA, 3, "clearSessionCache 后剩余 3 件绝不得继续 verify");
+  assert.equal(engine.getSessionCacheSize(), 0, "clearSessionCache 后绝不得有任何陈旧回填写入缓存");
+
+  // 场景 B：同挂起点触发 AbortController.abort() 后放行 -> 后 3 件零 verify、缓存严格为 0
+  engine.clearSessionCache();
+  let verifyCallsB = 0;
+  const gatesB = [];
+  lib.verify = async (f) => {
+    verifyCallsB++;
+    if (verifyCallsB <= 3) {
+      await new Promise((r) => gatesB.push(r));
+    }
+    return origVerify(f);
+  };
+  const ctl = new AbortController();
+  const planPromiseB = engine.planOfflineOrganize(lib, {
+    projectIndex: 0,
+    templateFolders: tpl.folders,
+    extractContent: true,
+    extractConcurrency: 3,
+    signal: ctl.signal,
+  });
+  for (let i = 0; i < 50 && gatesB.length < 3; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(gatesB.length, 3);
+  ctl.abort();
+  while (gatesB.length) gatesB.shift()();
+  await planPromiseB;
+  assert.equal(verifyCallsB, 3, "abort 后剩余 3 件绝不得继续 verify");
+  assert.equal(engine.getSessionCacheSize(), 0, "abort 后绝不得写入缓存");
+  lib.verify = origVerify;
+
+  // 静态核验 main.js organizePreviewOffline 传入可取消 signal 且生命周期清理调用 abort
+  const mainSrc = fssync.readFileSync(join(__dirname, "..", "main.js"), "utf8");
+  assert.match(mainSrc, /signal:\s*planCtl\.signal/);
+  assert.match(mainSrc, /abortOrganizePlan\(\)/);
+});
+
+test("B1-17（P2-1）：可读组合标题优先保留不被首附件密钥正文覆盖，且乱码首行提炼跳过敏感配置行", async (t) => {
+  const root = await makeTempDir("org-p21-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const lib = await Library.create(join(root, "lib"), "sec-p21");
+  await lib.commit((db) => {
+    db.projects.push({ n: "棉籽交易系统", k: 0 });
+  });
+  const createdTs = new Date(2026, 11, 30).getTime();
+
+  // 1) 组合资料「E 签宝应用」含 aes.txt (AES-KEY=xxxx) 与 rsa.txt (-----BEGIN PUBLIC KEY-----)
+  const comp = await addCompositeItem(lib, root, {
+    title: "E 签宝应用",
+    files: [
+      { name: "aes.txt", content: "AES-KEY=super-secret-xxxx-9999\nAPP_SECRET=abcd1234" },
+      { name: "rsa.txt", content: "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A" },
+    ],
+    created: createdTs,
+  });
+
+  // 2) 乱码哈希图，OCR 首行为敏感配置行、次行为可读公司名 -> 必须跳过密钥行取可读公司名
+  const hashSecret = await addFileItem(lib, root, {
+    name: "a1b2c3d4e5f6a7b8c9d0.jpg",
+    content: "fake-jpg",
+    created: createdTs,
+  });
+
+  const tpl = templates.BUILTIN_TEMPLATES.find((x) => x.id === "software-lifecycle");
+  engine.clearSessionCache();
+  const plan = await engine.planOfflineOrganize(lib, {
+    projectIndex: 0,
+    templateFolders: tpl.folders,
+    extractContent: true,
+    nowYear: 2026,
+    readTextFn: async (f) => {
+      if (f.name.endsWith(".jpg")) {
+        return {
+          parts: [
+            {
+              source: "ocr",
+              text: "API_KEY=sk-1234567890abcdef\n-----BEGIN PRIVATE KEY-----\n霍尔果斯华信大唐国际资本管理有限公司\n营业执照",
+            },
+          ],
+        };
+      }
+      return { parts: [] };
+    },
+  });
+
+  const compPlan = plan.items.find((x) => x.id === comp.id);
+  assert.equal(compPlan.selected, true);
+  assert.match(compPlan.afterTitle, /E签宝应用/);
+  assert.doesNotMatch(compPlan.afterTitle, /AES|KEY|xxxx|SECRET/i, "组合标题绝不得泄露首附件密钥正文");
+
+  const hashPlan = plan.items.find((x) => x.id === hashSecret.id);
+  assert.match(hashPlan.afterTitle, /霍尔果斯华信大唐国际资本管理有限公司/);
+  assert.doesNotMatch(hashPlan.afterTitle, /API_KEY|sk-|PRIVATE/i, "乱码提炼绝不得采用密钥/配置行");
+
+  // 直接校验 extractFirstHeading 跳过各类配置/密钥/PEM/随机串行
+  assert.equal(
+    engine.extractFirstHeading("TOKEN=abcdef1234567890\nPASSWORD: mysecret\n9f8e7d6c5b4a321098765432\n项目交付验收清单"),
+    "项目交付验收清单",
+  );
+});
+
+test("B1-18（P2-2）：OCR/提取暂时超时或报错绝不缓存为空，下次重试可立即成功识别并写入缓存", async (t) => {
+  const root = await makeTempDir("org-p22-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const lib = await Library.create(join(root, "lib"), "sec-p22");
+  await lib.commit((db) => {
+    db.projects.push({ n: "超时重试", k: 0 });
+  });
+  const pdfItem = await addFileItem(lib, root, { name: "scan_01.pdf", content: "%PDF-1.4\n" });
+  const f = pdfItem.files[0];
+
+  // 1) 第一次模拟 15ms 超时（readText 返回 error）-> 不得缓存为空，缓存计数仍为 0
+  engine.clearSessionCache();
+  let calls = 0;
+  const r1 = await engine.extractReadOnlySnippet(lib, f, {
+    timeoutMs: 15,
+    readTextFn: async (_f, _res, signal) => {
+      calls++;
+      await new Promise((resolve) => {
+        const tm = setTimeout(resolve, 200);
+        signal.addEventListener("abort", () => { clearTimeout(tm); resolve(); }, { once: true });
+      });
+      return { error: "识别已取消或超时" };
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(r1.text, "");
+  assert.equal(r1.transientError, true);
+  assert.equal(engine.getSessionCacheSize(), 0, "超时失败绝不得缓存为空");
+
+  // 2) 再测一次直接返回 error 对象 -> 依然不得写缓存
+  const r2 = await engine.extractReadOnlySnippet(lib, f, {
+    readTextFn: async () => {
+      calls++;
+      return { error: "系统文字识别失败" };
+    },
+  });
+  assert.equal(calls, 2);
+  assert.equal(r2.transientError, true);
+  assert.equal(engine.getSessionCacheSize(), 0, "报错失败绝不得缓存为空");
+
+  // 3) 第三次换正常读取器 -> 必须实际调用第 3 次，返回正文并写入缓存（size === 1）
+  const r3 = await engine.extractReadOnlySnippet(lib, f, {
+    readTextFn: async () => {
+      calls++;
+      return { parts: [{ source: "ocr", text: "中标通知书\n正式签署版" }] };
+    },
+  });
+  assert.equal(calls, 3);
+  assert.match(r3.text, /中标通知书/);
+  assert.equal(r3.transientError, undefined);
+  assert.equal(engine.getSessionCacheSize(), 1, "成功识别后应写入会话缓存");
+});
