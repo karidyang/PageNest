@@ -104,15 +104,48 @@ button {
     background-color 0.083s linear,
     color 0.083s linear,
     border-color 0.083s linear,
-    box-shadow 0.167s var(--ease);
+    box-shadow 0.167s var(--ease),
+    transform 0.1s ease-out;
+}
+button:not(:disabled):active {
+  transform: translateY(0.5px) scale(0.985);
 }
 button:disabled {
   cursor: default;
   opacity: 0.45;
 }
+button.is-busy,
+.is-busy {
+  pointer-events: none;
+  opacity: 0.78;
+}
+.is-busy::before {
+  content: "";
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  flex: none;
+  border-radius: 50%;
+  border: 1.75px solid currentColor;
+  border-right-color: transparent;
+  animation: shiye-spin 0.65s linear infinite;
+}
+.is-done {
+  color: var(--success, #137333);
+  border-color: rgba(19, 115, 51, 0.35);
+}
+.primary.is-done,
+.btn.accent.is-done {
+  color: #fff;
+}
+@keyframes shiye-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 :focus-visible {
-  outline: 2px solid rgba(0, 0, 0, 0.9);
-  outline-offset: 1px;
+  outline: 2px solid rgba(0, 95, 184, 0.72);
+  outline-offset: 2px;
 }
 input,
 select,
@@ -228,13 +261,15 @@ p {
 }
 .btn:hover,
 .outline:hover {
-  background: #f6f6f6;
+  background: #f3f5f8;
+  border-color: rgba(0, 0, 0, 0.2);
 }
 .btn:active,
 .outline:active {
-  background: #f3f3f3;
-  color: var(--text-2);
-  border-bottom-color: var(--stroke-ctrl);
+  background: #e7ebf0;
+  color: var(--text-1);
+  border-color: rgba(0, 0, 0, 0.28);
+  border-bottom-color: rgba(0, 0, 0, 0.28);
 }
 .btn.accent,
 .primary,
@@ -2400,6 +2435,12 @@ summary::-webkit-details-marker {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
   }
+  button:not(:disabled):active {
+    transform: none !important;
+  }
+  .is-busy::before {
+    animation: none !important;
+  }
 }
 #demo {
   height: 100vh;
@@ -2916,6 +2957,121 @@ summary::-webkit-details-marker {
 .privacy-summary {
   margin: 8px 0 0;
   line-height: 1.5;
+}
+.privacy-issues-wrap {
+  margin-top: 8px;
+}
+.privacy-issues-details {
+  border: 1px solid #e6ebf1;
+  border-radius: 8px;
+  background: #fafbfd;
+  padding: 6px 10px;
+}
+.privacy-issues-details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  color: #324154;
+  line-height: 1.5;
+  user-select: none;
+}
+.privacy-issues-details > summary:hover {
+  color: #005fb8;
+}
+.privacy-issues-list {
+  margin-top: 8px;
+  max-height: 240px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.issue-row {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #fff;
+  border: 1px solid #eaeef4;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.issue-row-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.issue-file {
+  font-weight: 600;
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+.issue-title {
+  color: #526071;
+  overflow-wrap: anywhere;
+}
+.issue-proj {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #eef2f6;
+  color: #425266;
+  font-size: 11px;
+}
+.issue-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.issue-tag.tag-anomaly {
+  background: #fdeceb;
+  color: #b42318;
+}
+.issue-tag.tag-partial {
+  background: #fef3e2;
+  color: #9a5404;
+}
+.issue-tag.tag-limit {
+  background: #fff4e5;
+  color: #8a4b08;
+}
+.issue-tag.tag-filename {
+  background: #eef2f6;
+  color: #526071;
+}
+.issue-reason {
+  font-size: 12px;
+  color: #526071;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.issue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.issue-actions > button {
+  min-height: 26px;
+  padding: 2px 9px;
+  font-size: 12px;
+}
+.undo-proj-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(0, 95, 184, 0.1);
+  color: #005fb8;
+  font-size: 12px;
+  font-weight: 600;
 }
 .privacy-actions {
   margin-top: 10px;

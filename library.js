@@ -602,6 +602,7 @@ function validate(db) {
         org &&
           typeof org === "object" &&
           Number.isInteger(org.projectIndex) &&
+          (org.projectName === undefined || typeof org.projectName === "string") &&
           Array.isArray(org.createdFolders) &&
           Array.isArray(org.items),
         "智能整理撤销记录错误",
@@ -2161,6 +2162,10 @@ class Library {
           moves: [],
           organize: {
             projectIndex,
+            projectName:
+              typeof this.db.projects[projectIndex]?.n === "string"
+                ? this.db.projects[projectIndex].n
+                : "",
             templateId: typeof plan.templateId === "string" ? plan.templateId : "",
             templateName: typeof plan.templateName === "string" ? plan.templateName : "",
             createdFolders,

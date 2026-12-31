@@ -500,7 +500,8 @@ async function purge() {
   render();
   msg(s.warnings.join("、") || "已永久删除");
 }
-async function extra(cmd, x, fullAction) {
+async function extra(cmd, x, fullAction, pointer) {
+  const btnEl = pointer?.target?.closest?.("[data-a]");
   switch (cmd) {
     case "more":
       limit += 60;
@@ -525,7 +526,16 @@ async function extra(cmd, x, fullAction) {
     case "start":
     case "open":
     case "recover":
-      await switchLibrary(cmd);
+      if (typeof withButtonBusy === "function" && btnEl && (cmd === "open" || cmd === "recover")) {
+        await withButtonBusy(
+          btnEl,
+          cmd === "recover" ? "正在恢复…" : "正在打开…",
+          () => switchLibrary(cmd),
+          { minMs: 220 },
+        );
+      } else {
+        await switchLibrary(cmd);
+      }
       break;
     case "createLib":
       await switchLibrary("create", !!pick);
@@ -533,6 +543,7 @@ async function extra(cmd, x, fullAction) {
     case "togglePrefill":
       await change("prefill");
       render();
+      msg(settings.prefill ? "已开启入库预填" : "已关闭入库预填");
       break;
     case "rollbackCopy": {
       // 展示凭据只对当前设置页有效，回退本身仍由主进程核验原件和完整快照。
@@ -547,12 +558,29 @@ async function extra(cmd, x, fullAction) {
     }
     case "backup": {
       libraryActionError = "";
-      if (page === "settings") render();
-      try {
-        const s = await call(cmd);
-        if (s) msg(s);
-      } catch (e) {
-        showLibraryError(e.message);
+      const runBackup = async () => {
+        try {
+          const s = await call(cmd);
+          if (s) {
+            msg(s);
+            return true;
+          }
+          return false;
+        } catch (e) {
+          showLibraryError(e.message);
+          return false;
+        }
+      };
+      if (typeof withButtonBusy === "function" && btnEl) {
+        await withButtonBusy(btnEl, "正在备份…", runBackup, {
+          minMs: 220,
+          doneText: "✓ 已备份",
+          shouldShowDone: (ok) => ok === true,
+          scheduleTimer: (fn, ms) => (typeof settingsView !== "undefined" ? settingsView?.trackTimer?.(fn, ms) ?? null : null),
+        });
+      } else {
+        if (page === "settings") render();
+        await runBackup();
       }
       break;
     }
@@ -632,7 +660,21 @@ async function extra(cmd, x, fullAction) {
     }
     case "reveal":
       if (x === "lib") {
-        await call("revealLib");
+        const runRevealLib = async () => {
+          await call("revealLib");
+          msg("已在" + (typeof fm === "function" ? fm() : "访达") + "中打开资料库目录");
+          return true;
+        };
+        if (typeof withButtonBusy === "function" && btnEl) {
+          await withButtonBusy(btnEl, "正在打开…", runRevealLib, {
+            minMs: 220,
+            doneText: "✓ 已打开",
+            shouldShowDone: (ok) => ok === true,
+            scheduleTimer: (fn, ms) => (typeof settingsView !== "undefined" ? settingsView?.trackTimer?.(fn, ms) ?? null : null),
+          });
+        } else {
+          await runRevealLib();
+        }
         break;
       }
       return openAttachment(x, cmd);
@@ -1972,8 +2014,9 @@ function clearFailedSearch() {
 }
 function indexIssues(errors) {
   // 旧缓存只有固定的缺区提示。当前词没有命中，不能据此判定整件没有有效块。
+  const list = Array.isArray(errors) ? errors : [];
   const partial = new Set();
-  for (const e of errors)
+  for (const e of list)
     if (
       e.partial === true ||
       (e.partial === undefined &&
@@ -1983,41 +2026,122 @@ function indexIssues(errors) {
   // 只有当前未删除资料中的附件登记能说明类别。搜索与设置共用同一口径，
   // 不靠键前缀或错误文字判断，混合列表也保留已知附件的计数。
   const files = new Map();
-  if (errors.length)
+  const fileMeta = new Map();
+  if (list.length && Array.isArray(items))
     for (const row of items)
-      if (!row.deleted)
-        for (const file of row.files)
-          if (typeof file.key === "string" && file.key)
+      if (!row.deleted && Array.isArray(row.files))
+        row.files.forEach((file, fileIndex) => {
+          if (typeof file.key === "string" && file.key) {
             files.set(file.key, file.name);
-  let filePartial = 0, fileCheck = 0, otherPartial = 0, otherCheck = 0, interrupted = 0;
-  let unchecked = 0, timedOut = 0, unfinished = 0;
-  for (const e of errors) {
+            fileMeta.set(file.key, {
+              itemId: row.id,
+              title: row.title || "",
+              fileName: file.name,
+              projectIndex: row.p,
+              dir: row.dir || 0,
+              fileIndex,
+            });
+          }
+        });
+  const groups = {
+    anomalies: [],
+    partial: [],
+    limitExceeded: [],
+    filenameOnly: [],
+  };
+  let filePartial = 0,
+    fileCheck = 0,
+    fileLimit = 0,
+    fileNameOnly = 0,
+    otherPartial = 0,
+    otherCheck = 0,
+    otherLimit = 0,
+    otherNameOnly = 0,
+    interrupted = 0,
+    unchecked = 0,
+    timedOut = 0,
+    unfinished = 0;
+  for (const e of list) {
+    const isPart = partial.has(e.key);
+    const cat = classifyIndexError(e, isPart);
+    groups[cat].push(e);
     // 中断仅说明更新未完成。不能反推旧代可读，也不能因为旧错误或待核就判断没有索引。
     if (e.refreshInterrupted === true) interrupted++;
     // 设置只展示汇总。仅按本轮固定回包保留未更新原因，避免再算进普通待核项。
-    else if (e.error === "本次刷新未通过原件核验，索引未更新。请核对原件和读取权限。" ||
-      e.error === "这个文件未能读取或已被改动，搜索索引未更新，请检查原文件和访问权限。") unchecked++;
+    else if (
+      e.error === "本次刷新未通过原件核验，索引未更新。请核对原件和读取权限。" ||
+      e.error === "这个文件未能读取或已被改动，搜索索引未更新，请检查原文件和访问权限。"
+    )
+      unchecked++;
     else if (e.error === "本次刷新解析超时，索引未更新。") timedOut++;
     else if (e.error === "本次刷新未完成，索引未更新。") unfinished++;
     else if (files.has(e.key)) {
-      if (partial.has(e.key)) filePartial++;
+      if (cat === "partial") filePartial++;
+      else if (cat === "filenameOnly") fileNameOnly++;
+      else if (cat === "limitExceeded") fileLimit++;
       else fileCheck++;
-    } else if (partial.has(e.key)) otherPartial++;
+    } else if (cat === "partial") otherPartial++;
+    else if (cat === "filenameOnly") otherNameOnly++;
+    else if (cat === "limitExceeded") otherLimit++;
     else otherCheck++;
   }
+  const hasPrevFileCount = fileCheck > 0 || filePartial > 0;
   const summary = [
     interrupted && "本次刷新中断，" + interrupted + " 项未更新",
     unchecked && "有 " + unchecked + " 个文件未能读取或已被改动，搜索索引未更新",
     timedOut && "本次刷新 " + timedOut + " 项解析超时，索引未更新",
     unfinished && "本次刷新 " + unfinished + " 项未完成，索引未更新",
-    filePartial && filePartial + " 个附件部分完成",
     fileCheck && fileCheck + " 个附件需核对",
-    otherPartial && otherPartial + " 项部分完成",
+    filePartial && filePartial + " 个附件部分完成",
+    fileLimit && (hasPrevFileCount ? fileLimit + " 个超出解析上限" : fileLimit + " 个附件超出解析上限"),
+    fileNameOnly &&
+      (hasPrevFileCount || fileLimit > 0
+        ? fileNameOnly + " 个仅按文件名索引"
+        : fileNameOnly + " 个附件仅按文件名索引"),
     otherCheck && otherCheck + " 项需核对",
+    otherPartial && otherPartial + " 项部分完成",
+    otherLimit && otherLimit + " 项超出解析上限",
+    otherNameOnly && otherNameOnly + " 项仅按文件名索引",
   ]
     .filter(Boolean)
     .join(" · ");
-  return { partial, summary, files };
+  const counts = {
+    anomalies: groups.anomalies.length,
+    partial: groups.partial.length,
+    limitExceeded: groups.limitExceeded.length,
+    filenameOnly: groups.filenameOnly.length,
+  };
+  const hasRealAnomaly =
+    counts.anomalies > 0 || counts.partial > 0 || counts.limitExceeded > 0;
+  return { partial, summary, files, fileMeta, groups, counts, hasRealAnomaly };
+}
+function classifyIndexError(e, isPartial) {
+  if (isPartial) return "partial";
+  if (e?.refreshInterrupted === true) return "anomalies";
+  const err = String(e?.error || "").trim();
+  if (
+    /^仅可按文件名搜索，请用可信软件另存为 (?:DOCX|XLSX)$/.test(err) ||
+    err === "暂不支持该格式" ||
+    err === "未识别到文字"
+  ) {
+    return "filenameOnly";
+  }
+  if (
+    err === "文件超过 64 MB，请拆分" ||
+    err === "文本超过 6 MB，请拆分" ||
+    err === "超过 100 页，请拆分 PDF" ||
+    err === "超过 6000 万像素，请缩小图片" ||
+    err === "系统不支持该图片长边，请拆分图片" ||
+    err === "正文超过上限" ||
+    /^超过.+上限/.test(err) ||
+    err === "重复 XML 或超过解压单项上限 16000000 字节" ||
+    /^扩展名与.*格式不符$/.test(err) ||
+    err === "请转换为 UTF-8 文本" ||
+    err === "不支持的文本编码"
+  ) {
+    return "limitExceeded";
+  }
+  return "anomalies";
 }
 const validPdfPage = (n) => Number.isInteger(n) && n >= 1 && n <= 100;
 // 仅在展示时补办法。精确匹配可避免重复追加，也不把重名误判成单项过大。
@@ -2063,6 +2187,133 @@ function issueReason(e, partial, name) {
         "）";
   }
   return reason;
+}
+function issueAdvice(e, cat, reason) {
+  const err = String(e?.error || "").trim();
+  if (cat === "filenameOnly") {
+    if (/^仅可按文件名搜索，请用可信软件另存为 (DOCX|XLSX)$/.test(err)) {
+      const target = RegExp.$1;
+      return "旧版 Office 格式仅按标题与文件名索引，不影响检索；如需全文内容搜索，请用可信软件另存为 " + target + "。";
+    }
+    if (err === "暂不支持该格式") {
+      return "当前文件类型仅保留原件并按标题与文件名索引，不影响资料保存与按名搜索。";
+    }
+    if (err === "未识别到文字") {
+      return "未在图片中检测到可读文字，仍可通过资料标题与文件名搜索。";
+    }
+  }
+  if (cat === "limitExceeded") {
+    return reason;
+  }
+  if (cat === "partial") {
+    return reason + "（已识别部分仍可检索，可点击重新核对或更新索引重试）。";
+  }
+  return reason;
+}
+function renderIndexIssuesHtml(errors, opts = {}) {
+  const safeEsc =
+    typeof esc === "function"
+      ? esc
+      : (v) =>
+          String(v ?? "").replace(
+            /[&<>"']/g,
+            (c) =>
+              ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
+          );
+  const parsed = indexIssues(errors);
+  const projectList =
+    typeof projects !== "undefined" && Array.isArray(projects)
+      ? projects
+      : typeof settings !== "undefined" && Array.isArray(settings?.projects)
+        ? settings.projects
+        : [];
+  const metaMap = parsed.fileMeta;
+  const tagMap = {
+    anomalies: { label: "需核对", cls: "tag-anomaly" },
+    partial: { label: "部分完成", cls: "tag-partial" },
+    limitExceeded: { label: "超出上限", cls: "tag-limit" },
+    filenameOnly: { label: "仅按文件名", cls: "tag-filename" },
+  };
+  const ordered = [
+    ["anomalies", parsed.groups.anomalies],
+    ["partial", parsed.groups.partial],
+    ["limitExceeded", parsed.groups.limitExceeded],
+    ["filenameOnly", parsed.groups.filenameOnly],
+  ];
+  const rows = [];
+  for (const [cat, list] of ordered) {
+    const tag = tagMap[cat];
+    for (const e of list) {
+      const meta = metaMap.get(e.key);
+      const name = parsed.files.get(e.key) || (parsed.files.has(e.key) ? "附件" : "索引项");
+      const reason = issueReason(e, parsed.partial.has(e.key), name);
+      const advice = issueAdvice(e, cat, reason);
+      if (opts.interactive) {
+        const projName =
+          meta && Number.isInteger(meta.projectIndex) && meta.projectIndex >= 0
+            ? projectList[meta.projectIndex]?.n || "项目"
+            : "收集箱";
+        const titleHtml =
+          meta && meta.title && meta.title !== name
+            ? '<span class="issue-title">资料：' + safeEsc(meta.title) + "</span>"
+            : "";
+        const projHtml = meta ? '<span class="issue-proj">' + safeEsc(projName) + "</span>" : "";
+        const actionBtns = [];
+        if (meta) {
+          actionBtns.push(
+            '<button type="button" class="outline" data-a="locateIssue:' +
+              meta.itemId +
+              ":" +
+              meta.fileIndex +
+              '">定位资料</button>',
+          );
+          actionBtns.push(
+            '<button type="button" class="outline" data-a="revealIssue:' +
+              safeEsc(e.key) +
+              '">显示原件</button>',
+          );
+        }
+        if (cat === "anomalies" || cat === "partial") {
+          actionBtns.push(
+            '<button type="button" class="outline" data-a="refreshIndexStatus">重新核对</button>',
+          );
+        }
+        rows.push(
+          '<div class="issue-row" data-issue-cat="' +
+            cat +
+            '"><div class="issue-row-head"><span class="issue-tag ' +
+            tag.cls +
+            '">' +
+            tag.label +
+            '</span><span class="issue-file">' +
+            safeEsc(name) +
+            "</span>" +
+            titleHtml +
+            projHtml +
+            '</div><div class="issue-reason">' +
+            safeEsc(advice) +
+            "</div>" +
+            (actionBtns.length
+              ? '<div class="issue-actions">' + actionBtns.join("") + "</div>"
+              : "") +
+            "</div>",
+        );
+      } else {
+        rows.push(
+          '<div><span class="issue-tag ' +
+            tag.cls +
+            '">' +
+            tag.label +
+            "</span> " +
+            safeEsc(name) +
+            " · " +
+            safeEsc(advice) +
+            "</div>",
+        );
+      }
+    }
+  }
+  return rows.join("");
 }
 const retryingHere = new Map();
 function unavailableSearch(result) {
@@ -2286,16 +2537,7 @@ function renderLookup(q, result, retryNotice = "") {
         "><summary>" +
         summary +
         '</summary><div class="issues" tabindex="0" role="region" aria-label="索引异常详情">' +
-        errors
-          .map(
-            (e) =>
-              "<div>" +
-              esc(files.get(e.key) || (files.has(e.key) ? "附件" : "索引项")) +
-              " · " +
-              esc(issueReason(e, partial.has(e.key), files.get(e.key))) +
-              "</div>",
-          )
-          .join("") +
+        renderIndexIssuesHtml(errors, { interactive: false }) +
         "</div>" +
         // 查询未返回资格。是否入队由本次请求的授权和逐件检查决定，不能靠错误文字筛选。
         '<div class="row"><small id="retryHint" class="grow" style="line-height:1.55">系统会核对条件，可能没有可重试项。</small>' +

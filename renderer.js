@@ -577,11 +577,37 @@ function fmtTime(t) {
     pad(d.getMinutes())
   );
 }
+function isAutoOrganizeUndoForProject(u, pid) {
+  return Boolean(
+    u &&
+      u.kind === "auto-organize" &&
+      Number.isInteger(pid) &&
+      pid >= 0 &&
+      Number.isInteger(u.organize?.projectIndex) &&
+      u.organize.projectIndex === pid,
+  );
+}
+function undoOrganizeProjectName(u) {
+  const org = u?.organize || {};
+  const list =
+    typeof projects !== "undefined" && Array.isArray(projects)
+      ? projects
+      : settings?.projects;
+  const liveName =
+    Number.isInteger(org.projectIndex) &&
+    typeof list?.[org.projectIndex]?.n === "string"
+      ? list[org.projectIndex].n
+      : "";
+  const persisted =
+    typeof org.projectName === "string" ? org.projectName.trim() : "";
+  return liveName || persisted || "原项目";
+}
 function undoBar() {
   const u = machine().undo;
   if (!u) return "";
   if (u.kind === "auto-organize") {
     const org = u.organize || {};
+    const projName = undoOrganizeProjectName(u);
     const extra = [
       org.templateName ? esc(org.templateName) : "",
       org.createdFolders?.length ? "新建 " + org.createdFolders.length + " 个目录" : "",
@@ -591,7 +617,9 @@ function undoBar() {
     return (
       '<div class="undobar org-undobar" id="undoBar">' +
       i("undo") +
-      '<div class="grow"><b>最近一次智能整理</b><span class="small">' +
+      '<div class="grow"><b>最近一次智能整理<span class="undo-proj-tag">项目「' +
+      esc(projName) +
+      '」</span></b><span class="small">' +
       fmtTime(u.at) +
       " · " +
       u.count +
@@ -1588,7 +1616,7 @@ function projectTop(p, rs) {
       "在这里新建子文件夹</button>";
   return (
     ph +
-    (machine().undo?.kind === "auto-organize" ? undoBar() : "") +
+    (isAutoOrganizeUndoForProject(machine().undo, projectId()) ? undoBar() : "") +
     hero +
     fh +
     "</div>"
@@ -1642,7 +1670,7 @@ function sourceBar() {
     "</button></div>" +
     "</div>" +
     "</section>" +
-    (projectId() >= 0 && machine().undo?.kind === "auto-organize" ? "" : undoBar())
+    (machine().undo?.kind === "auto-organize" ? "" : undoBar())
   );
 }
 
@@ -1753,13 +1781,18 @@ function bindRebuildControl(entry) {
   const buttons = fromSearch
     ? (anchor?.nextElementSibling ? [anchor.nextElementSibling] : [])
     : Array.from(anchor?.previousElementSibling?.querySelectorAll?.('button[data-a="rebuildIndex"]') || []);
-  let followUp = false;
+  let followUp = false,
+    lastPressedBtn = null;
   for (const button of buttons) {
     button.onmousedown = e => {
+      lastPressedBtn = button;
       followUp = e.button === 0 && e.detail > 1;
       if (followUp) e.preventDefault();
     };
-    button.onkeydown = () => { followUp = false; };
+    button.onkeydown = () => {
+      lastPressedBtn = button;
+      followUp = false;
+    };
   }
   desktop.bindRebuild(entry, session, (submit, retryPrepare) => {
     if (followUp) return;
@@ -1772,7 +1805,7 @@ function bindRebuildControl(entry) {
       clearRebuildMessage();
       return showRebuildMessage(rebuildRound,"请确认完整说明可见并核对本库状态，操作未发出");
     }
-    act("rebuildIndex", submit);
+    act("rebuildIndex", submit, lastPressedBtn ? { target: lastPressedBtn } : undefined);
   });
 }
 
@@ -1803,6 +1836,7 @@ function settingsPage() {
     '<section class="setcard privacy-card" id="privacyCard">' +
     '<div class="privacy-head"><h3>隐私与索引缓存</h3><span class="privacy-badge badge-muted" id="privacyBadge">核对中</span></div>' +
     '<p class="small privacy-summary" id="privacyStatus">正在核对本库索引状态…</p>' +
+    '<div class="privacy-issues-wrap" id="privacyIssuesWrap" hidden></div>' +
     '<div class="row privacy-actions" id="privacyActions"></div>' +
     '<small class="privacy-auth" id="settingsRebuild">' + indexAuthNotice + '</small>' +
     '<details class="privacy-details" id="privacyDetails"><summary>查看索引位置与格式说明</summary><div class="privacy-details-body" id="privacyDetailsBody"></div></details>' +
@@ -1831,11 +1865,18 @@ function settingsPage() {
     '<section class="setcard"><div class="row"><span class="symbol">' +
     i("undo") +
     '</span><div class="grow"><h3>' +
-    (u?.kind === "auto-organize" ? "最近一次智能整理" : "最近一次 AI 归档") +
+    (u?.kind === "auto-organize"
+      ? '最近一次智能整理<span class="undo-proj-tag">项目「' +
+        esc(undoOrganizeProjectName(u)) +
+        "」</span>"
+      : "最近一次 AI 归档") +
     "</h3><small>" +
     (u
       ? u.kind === "auto-organize"
-        ? fmtTime(u.at) +
+        ? "项目「" +
+          esc(undoOrganizeProjectName(u)) +
+          "」 · " +
+          fmtTime(u.at) +
           " · " +
           u.count +
           " 条资料" +
@@ -2064,7 +2105,9 @@ function buildPrivacyState(r, migration) {
     badgeClass = "badge-danger",
     summary = "暂时无法读取索引状态，请稍后重试或重新打开资料库。",
     actionsHtml = '<button class="outline" data-a="refreshIndexStatus">重新核对</button>',
-    hasRebuild = false;
+    hasRebuild = false,
+    issuesHtml = "",
+    issuesCount = 0;
 
   if (r && r.reason === undefined) {
     if (r.awaiting === true) {
@@ -2101,6 +2144,12 @@ function buildPrivacyState(r, migration) {
       actionsHtml = '<button class="primary" data-a="rebuildIndex" aria-describedby="settingsRebuild">重新建立索引</button>';
       hasRebuild = true;
     } else if (!r.failed && validProgress(r)) {
+      const parsedIssues =
+        Array.isArray(r.errors) && r.errors.length > 0 ? indexIssues(r.errors) : null;
+      if (parsedIssues && typeof renderIndexIssuesHtml === "function") {
+        issuesCount = r.errors.length;
+        issuesHtml = renderIndexIssuesHtml(r.errors, { interactive: true });
+      }
       if (r.working === true) {
         badge = "建立中";
         badgeClass = "badge-info";
@@ -2109,9 +2158,17 @@ function buildPrivacyState(r, migration) {
           '<button class="outline" data-a="refreshIndexStatus">刷新进度</button>' +
           '<button class="outline danger" data-a="pauseIndex">停止并清空缓存</button>';
       } else if (r.errors.length > 0 || r.done < r.total) {
-        badge = "部分异常";
-        badgeClass = "badge-warn";
-        const issue = indexIssues(r.errors).summary;
+        const onlyFilenameOnly = Boolean(
+          parsedIssues?.counts &&
+            parsedIssues.counts.anomalies === 0 &&
+            parsedIssues.counts.partial === 0 &&
+            parsedIssues.counts.limitExceeded === 0 &&
+            parsedIssues.counts.filenameOnly > 0 &&
+            r.done + parsedIssues.counts.filenameOnly >= r.total,
+        );
+        badge = onlyFilenameOnly ? "已开启" : "部分异常";
+        badgeClass = onlyFilenameOnly ? "badge-ok" : "badge-warn";
+        const issue = parsedIssues?.summary || "";
         summary =
           "已索引 " + r.done + "/" + r.total + " 份，" +
           (issue || "仍有内容未计入") +
@@ -2119,6 +2176,7 @@ function buildPrivacyState(r, migration) {
         actionsHtml =
           '<button class="primary" data-a="rebuildIndex" aria-describedby="settingsRebuild">更新索引</button>' +
           '<button class="outline" data-a="rebuildIndex" aria-describedby="settingsRebuild">清空并重建</button>' +
+          '<button class="outline" data-a="refreshIndexStatus">重新核对</button>' +
           '<button class="outline danger" data-a="clearIndex">清空缓存并停建</button>';
         hasRebuild = true;
       } else {
@@ -2127,6 +2185,7 @@ function buildPrivacyState(r, migration) {
         summary = "已就绪，新增或修改资料会自动更新 · 已索引 " + r.done + "/" + r.total + " 份 · 缓存 " + sizeLabel;
         actionsHtml =
           '<button class="outline" data-a="rebuildIndex" aria-describedby="settingsRebuild">清空并重建</button>' +
+          '<button class="outline" data-a="refreshIndexStatus">重新核对</button>' +
           '<button class="outline danger" data-a="clearIndex">清空缓存并停建</button>';
         hasRebuild = true;
       }
@@ -2143,7 +2202,7 @@ function buildPrivacyState(r, migration) {
     snapshotDetail ? '<p class="small" id="privacySnapshotDetail"><b>升级快照：</b>' + esc(snapshotDetail) + "</p>" : "",
   ].filter(Boolean).join("");
 
-  return { badge, badgeClass, summary, actionsHtml, hasRebuild, detailLines, snapshot };
+  return { badge, badgeClass, summary, actionsHtml, hasRebuild, detailLines, snapshot, issuesHtml, issuesCount };
 }
 
 function isTransientUnavailable(r) {
@@ -2160,10 +2219,16 @@ function isTransientUnavailable(r) {
 }
 
 function refreshSettingsStatus(opts) {
-  settingsView?.clear();
+  const prevView = settingsView;
+  const preserveDom = opts?.recover === true && prevView?.attached?.();
+  const prevActionsHtml = preserveDom ? prevView.lastActionsHtml : null;
+  const prevIssuesOpen = preserveDom ? !!prevView.issuesOpen : false;
+  const prevIssuesHtml = preserveDom ? prevView.lastIssuesHtml : null;
+  prevView?.clear?.(preserveDom ? { keepDom: true } : undefined);
   const status = $("privacyStatus");
   const badgeEl = $("privacyBadge");
   const actionsEl = $("privacyActions");
+  const issuesWrap = $("privacyIssuesWrap");
   const detailsBody = $("privacyDetailsBody");
   const setBadge = (text, cls) => {
     if (!badgeEl) return;
@@ -2202,8 +2267,11 @@ function refreshSettingsStatus(opts) {
     initialPending: false,
     initialRetryCount: 0,
     pendingResume: false,
-    lastActionsHtml: null,
+    lastActionsHtml: prevActionsHtml,
+    issuesOpen: prevIssuesOpen,
+    lastIssuesHtml: prevIssuesHtml,
     resumePoll: null,
+    trackTimer: null,
     current: () =>
       !view.invalid &&
       generation === indexGeneration &&
@@ -2227,9 +2295,10 @@ function refreshSettingsStatus(opts) {
       await Promise.resolve();
       if (view.attached()) refreshSettingsStatus();
     },
-    clear() {
+    clear(clearOpts) {
       // 停发已经推进代次，旧答失效仍可能是原设置页。只接住前景即将消失的回退焦点。
-      const follow = view.available && view.attached() && settingsForeground() &&
+      const keepDom = clearOpts?.keepDom === true;
+      const follow = !keepDom && view.available && view.attached() && settingsForeground() &&
         document.activeElement === slot.querySelector('button[data-a="rollbackCopy"]');
       view.invalid = true;
       view.inFlight = false;
@@ -2239,6 +2308,8 @@ function refreshSettingsStatus(opts) {
       view.transientCount = 0;
       view.available = false;
       view.lastActionsHtml = null;
+      view.lastIssuesHtml = null;
+      view.issuesOpen = false;
       view.timer = null;
       for (const waiter of Array.from(pendingWaiters)) waiter.cancel();
       pendingWaiters.clear();
@@ -2247,14 +2318,20 @@ function refreshSettingsStatus(opts) {
         if (typeof clearTimeout === "function") clearTimeout(entry.tid);
       }
       pendingTimers.clear();
-      status.textContent = "";
-      setBadge("核对中", "badge-muted");
-      if (actionsEl) actionsEl.innerHTML = "";
-      if (detailsBody) detailsBody.innerHTML = "";
-      slot.innerHTML = "";
-      note.textContent = "";
-      slot.hidden = note.hidden = true;
-      if (follow) focusSettingsStatus(status);
+      if (!keepDom) {
+        status.textContent = "";
+        setBadge("核对中", "badge-muted");
+        if (actionsEl) actionsEl.innerHTML = "";
+        if (issuesWrap) {
+          issuesWrap.innerHTML = "";
+          issuesWrap.hidden = true;
+        }
+        if (detailsBody) detailsBody.innerHTML = "";
+        slot.innerHTML = "";
+        note.textContent = "";
+        slot.hidden = note.hidden = true;
+        if (follow) focusSettingsStatus(status);
+      }
     },
   };
   const scheduleTimer = (fn, ms) => {
@@ -2307,17 +2384,55 @@ function refreshSettingsStatus(opts) {
         resolve();
       }, ms);
     });
+  view.trackTimer = scheduleTimer;
   settingsView = view;
-  setBadge("核对中", "badge-muted");
-  if (actionsEl) actionsEl.innerHTML = "";
-  status.textContent = status.hasAttribute("aria-live") ? checkingRollback : "正在核对本库索引状态…";
+  if (!preserveDom) {
+    setBadge("核对中", "badge-muted");
+    if (actionsEl) actionsEl.innerHTML = "";
+    status.textContent = status.hasAttribute("aria-live") ? checkingRollback : "正在核对本库索引状态…";
+  }
+
+  const syncIssuesWrap = (ui, silent) => {
+    if (!issuesWrap) return;
+    const existingDetails = issuesWrap.querySelector?.(".privacy-issues-details");
+    if (existingDetails) view.issuesOpen = !!existingDetails.open;
+    if (!ui.issuesHtml || !ui.issuesCount) {
+      if (!issuesWrap.hidden || issuesWrap.innerHTML) {
+        issuesWrap.innerHTML = "";
+        issuesWrap.hidden = true;
+      }
+      view.lastIssuesHtml = "";
+      return;
+    }
+    if (silent && view.lastIssuesHtml === ui.issuesHtml && issuesWrap.hidden === false) {
+      return;
+    }
+    const prevScroll = issuesWrap.querySelector?.(".privacy-issues-list")?.scrollTop || 0;
+    issuesWrap.innerHTML =
+      '<details class="privacy-issues-details"' +
+      (view.issuesOpen ? " open" : "") +
+      '><summary>查看这 ' +
+      ui.issuesCount +
+      ' 个附件明细</summary><div class="privacy-issues-list">' +
+      ui.issuesHtml +
+      "</div></details>";
+    issuesWrap.hidden = false;
+    view.lastIssuesHtml = ui.issuesHtml;
+    const nextDetails = issuesWrap.querySelector?.(".privacy-issues-details");
+    nextDetails?.addEventListener?.("toggle", () => {
+      view.issuesOpen = !!nextDetails.open;
+    });
+    const nextList = issuesWrap.querySelector?.(".privacy-issues-list");
+    if (nextList && prevScroll > 0) nextList.scrollTop = prevScroll;
+  };
 
   const applyStatus = (r, silent) => {
     if (!isTransientUnavailable(r)) view.transientCount = 0;
     const ui = buildPrivacyState(r, settings.migration);
     setBadge(ui.badge, ui.badgeClass);
     status.textContent = ui.summary;
-    const actionsChanged = !silent || view.lastActionsHtml !== ui.actionsHtml;
+    syncIssuesWrap(ui, silent || preserveDom);
+    const actionsChanged = (!silent && !preserveDom) || view.lastActionsHtml !== ui.actionsHtml;
     if (actionsEl && actionsChanged) {
       actionsEl.innerHTML = ui.actionsHtml;
       view.lastActionsHtml = ui.actionsHtml;
@@ -2369,6 +2484,7 @@ function refreshSettingsStatus(opts) {
     const fallback = buildPrivacyState(null, settings.migration);
     setBadge(fallback.badge, fallback.badgeClass);
     status.textContent = fallback.summary;
+    syncIssuesWrap(fallback, false);
     const actionsChanged = initial || view.lastActionsHtml !== fallback.actionsHtml;
     if (actionsEl && actionsChanged) {
       actionsEl.innerHTML = fallback.actionsHtml;
@@ -3056,6 +3172,91 @@ function search() {
   $("q").focus();
 }
 
+const busyButtons = new WeakSet();
+async function withButtonBusy(btn, busyText, fn, opts = {}) {
+  const minMs = Number.isFinite(opts.minMs) ? opts.minMs : 220;
+  const doneMs = Number.isFinite(opts.doneMs) ? opts.doneMs : 1400;
+  const doneText = typeof opts.doneText === "string" ? opts.doneText : "";
+  const trackTimer = typeof opts.scheduleTimer === "function" ? opts.scheduleTimer : null;
+  const el = btn && btn.nodeType === 1 ? btn : null;
+  if (el && (busyButtons.has(el) || el.disabled)) return undefined;
+  const prevText = el ? el.textContent : "";
+  const prevHtml = el ? el.innerHTML : "";
+  const hadHtml = !!(el && el.children?.length);
+  const start = Date.now();
+  if (el) {
+    busyButtons.add(el);
+    el.disabled = true;
+    el.classList?.add?.("is-busy");
+    el.setAttribute?.("aria-busy", "true");
+    if (busyText) el.textContent = busyText;
+  }
+  const wait = (ms) =>
+    ms <= 0
+      ? Promise.resolve()
+      : new Promise((resolve) => {
+          if (trackTimer) {
+            const tid = trackTimer(resolve, ms);
+            if (tid === null || tid === undefined) resolve();
+          } else {
+            setTimeout(resolve, ms);
+          }
+        });
+  let ok = false;
+  let result;
+  try {
+    result = await fn();
+    ok = true;
+    return result;
+  } finally {
+    const remain = el && minMs > 0 ? Math.max(0, minMs - (Date.now() - start)) : 0;
+    if (remain > 0 && el?.isConnected !== false) {
+      await wait(remain);
+    }
+    if (el) {
+      busyButtons.delete(el);
+      if (el.isConnected !== false) {
+        el.classList?.remove?.("is-busy");
+        el.removeAttribute?.("aria-busy");
+        el.disabled = false;
+        const showDone =
+          ok &&
+          doneText &&
+          (typeof opts.shouldShowDone === "function" ? opts.shouldShowDone(result) : true);
+        if (showDone) {
+          el.classList?.add?.("is-done");
+          el.textContent = doneText;
+          const restore = () => {
+            if (el.isConnected === false) return;
+            el.classList?.remove?.("is-done");
+            if (hadHtml) el.innerHTML = prevHtml;
+            else el.textContent = prevText;
+          };
+          if (trackTimer) trackTimer(restore, doneMs);
+          else setTimeout(restore, doneMs);
+        } else {
+          if (hadHtml) el.innerHTML = prevHtml;
+          else el.textContent = prevText;
+        }
+      }
+    }
+    if (ok && typeof opts.onDone === "function") opts.onDone(result);
+  }
+}
+function runRefreshIndexStatus(pointer, run) {
+  const btnEl = pointer?.target?.closest?.("[data-a]");
+  return withButtonBusy(btnEl, "正在核对…", run, {
+    minMs: 220,
+    doneText: "✓ 已核对",
+    scheduleTimer: (fn, ms) => settingsView?.trackTimer?.(fn, ms) ?? null,
+    onDone: () => {
+      if (page !== "settings") return;
+      const text = $("privacyStatus")?.textContent?.trim();
+      if (text) msg("索引状态已核对：" + text.split(" · 缓存")[0]);
+    },
+  });
+}
+
 async function act(a, submit, pointer) {
   if (switching) return;
   const [cmd, x] = a.split(":"),
@@ -3071,10 +3272,44 @@ async function act(a, submit, pointer) {
     case "cancelModel":
     case "analyze":
     case "adopt":
-      return modelAction(cmd, x);
+      return modelAction(cmd, x, pointer);
     case "refreshIndexStatus":
-      if (page === "settings") refreshSettingsStatus({ recover: true });
+      if (page === "settings") return runRefreshIndexStatus(pointer, () => refreshSettingsStatus({ recover: true }));
       break;
+    case "locateIssue": {
+      const parts = rest.split(":");
+      const item = get(parts[0]);
+      const attachIdx = Number(parts[1]);
+      if (!item || item.deleted) {
+        msg("该资料已删除或不存在");
+        break;
+      }
+      go(item.p < 0 ? "inbox" : "p" + item.p, item.dir || 0);
+      await showDetail(item.id, Number.isInteger(attachIdx) ? attachIdx : -1, 0, pointer, false, true);
+      break;
+    }
+    case "revealIssue": {
+      const btnEl = pointer?.target?.closest?.("[data-a]");
+      const runReveal = async () => {
+        try {
+          await call("reveal", rest, accessToken);
+          msg("已在" + fm() + "中显示原件");
+          return true;
+        } catch (e) {
+          msg(e?.message || "无法在文件管理器中显示该原件");
+          return false;
+        }
+      };
+      if (btnEl) {
+        return withButtonBusy(btnEl, "正在打开…", runReveal, {
+          minMs: 220,
+          doneText: "✓ 已显示",
+          shouldShowDone: (ok) => ok === true,
+          scheduleTimer: (fn, ms) => settingsView?.trackTimer?.(fn, ms) ?? null,
+        });
+      }
+      return runReveal();
+    }
     case "retrySearch":
       clearRebuildMessage();
       if (modal === "search") lookup();
@@ -3145,6 +3380,22 @@ async function act(a, submit, pointer) {
         };
         state.replaceChildren(pending);
       } else if (state) state.textContent = "正在准备索引…";
+      const settingsBtn =
+        !state && page === "settings"
+          ? pointer?.target?.closest?.("[data-a]") || null
+          : null;
+      const prevSettingsBtnText = settingsBtn ? settingsBtn.textContent : "";
+      if (settingsBtn && settingsBtn.isConnected !== false) {
+        settingsBtn.disabled = true;
+        settingsBtn.classList?.add?.("is-busy");
+        settingsBtn.setAttribute?.("aria-busy", "true");
+        settingsBtn.textContent =
+          cmd === "clearIndex" || cmd === "pauseIndex"
+            ? "正在处理…"
+            : cmd === "cancelPending"
+              ? "正在取消…"
+              : "正在准备…";
+      }
       // 本窗先作废检索和在途点击。预置可能失败，已有详情和分析等主侧确认禁读再撤。
       const stopping = cmd === "pauseIndex" || cmd === "clearIndex";
       if (stopping) {
@@ -3194,6 +3445,12 @@ async function act(a, submit, pointer) {
         unwrap(reply);
         break;
       } finally {
+        if (settingsBtn && settingsBtn.isConnected !== false) {
+          settingsBtn.classList?.remove?.("is-busy");
+          settingsBtn.removeAttribute?.("aria-busy");
+          settingsBtn.disabled = false;
+          if (prevSettingsBtnText) settingsBtn.textContent = prevSettingsBtnText;
+        }
         if (stopping) {
           const resume = stoppingHere.get(session);
           stoppingHere.delete(session);
@@ -3293,7 +3550,7 @@ async function act(a, submit, pointer) {
     case "purgeOk":
       return purge();
     default:
-      return extra(cmd, x, a);
+      return extra(cmd, x, a, pointer);
     case "mkdir":
       mkdir();
       break;

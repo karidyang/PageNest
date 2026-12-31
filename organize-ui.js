@@ -942,8 +942,10 @@
           (state.aiIncludeContent ? " checked" : "") +
           ">本次包含正文与 OCR 摘录（默认关闭；单条限 300 字、整批限 6000 字，自动脱敏）</label>";
         html +=
-          '<div class="row org-ai-btns"><button type="button" class="outline" id="orgAiTreePreviewBtn" data-a="orgAiTreePreview"' +
-          (state.aiBusy ? " disabled" : "") +
+          '<div class="row org-ai-btns"><button type="button" class="outline' +
+          (state.aiBusy ? " is-busy" : "") +
+          '" id="orgAiTreePreviewBtn" data-a="orgAiTreePreview"' +
+          (state.aiBusy ? ' disabled aria-busy="true"' : "") +
           ">生成脱敏外发预览（零网络）</button>" +
           (state.aiBusy
             ? '<button type="button" class="outline danger" data-a="orgAiCancel">取消请求</button>'
@@ -971,8 +973,10 @@
             htmlEsc(pv.payloadJson) +
             "</pre></details>";
           html +=
-            '<div class="row org-ai-confirm-row"><button type="button" class="primary" id="orgAiTreeConfirmBtn" data-a="orgAiTreeRun"' +
-            (state.aiBusy ? " disabled" : "") +
+            '<div class="row org-ai-confirm-row"><button type="button" class="primary' +
+            (state.aiBusy ? " is-busy" : "") +
+            '" id="orgAiTreeConfirmBtn" data-a="orgAiTreeRun"' +
+            (state.aiBusy ? ' disabled aria-busy="true"' : "") +
             ">确认外发并生成建议目录树</button></div>";
           html += "</div>";
         }
@@ -1081,8 +1085,11 @@
     html += '<button type="button" class="outline" data-a="close">取消</button>';
     html += '<span class="grow"></span>';
     html +=
-      '<button type="button" class="primary" id="orgNextStepBtn" data-a="orgToStep2"' +
+      '<button type="button" class="primary' +
+      (state.loadingPreview ? " is-busy" : "") +
+      '" id="orgNextStepBtn" data-a="orgToStep2"' +
       (canProceed ? "" : " disabled") +
+      (state.loadingPreview ? ' aria-busy="true"' : "") +
       ">" +
       (state.loadingPreview ? "正在分析…" : "下一步：生成整理预览") +
       "</button>";
@@ -1161,8 +1168,11 @@
     html += '<div class="org-ai-recheck-bar">';
     if (modelEnabled) {
       html +=
-        '<button type="button" class="outline" id="orgAiClassifyPreviewBtn" data-a="orgAiClassifyPreview"' +
+        '<button type="button" class="outline' +
+        (state.aiClassifyBusy ? " is-busy" : "") +
+        '" id="orgAiClassifyPreviewBtn" data-a="orgAiClassifyPreview"' +
         (state.aiClassifyBusy || !missIds.length ? " disabled" : "") +
+        (state.aiClassifyBusy ? ' aria-busy="true"' : "") +
         ">仅对未命中项用 AI 复判 (" +
         missIds.length +
         ")</button>";
@@ -1201,8 +1211,10 @@
           "/" +
           rows.length +
           ' 份资料待确认</b><span class="small">可用 AI 复判未命中项（外发前会先展示脱敏预览并经你确认），或返回切换更匹配的模板。</span></div>' +
-          '<div class="row org-lowhit-actions"><button type="button" class="primary sm" id="orgLowHitAiBtn" data-a="orgAiClassifyPreview"' +
-          (state.aiClassifyBusy ? " disabled" : "") +
+          '<div class="row org-lowhit-actions"><button type="button" class="primary sm' +
+          (state.aiClassifyBusy ? " is-busy" : "") +
+          '" id="orgLowHitAiBtn" data-a="orgAiClassifyPreview"' +
+          (state.aiClassifyBusy ? ' disabled aria-busy="true"' : "") +
           ">用 AI 复判未命中项 (" +
           missIds.length +
           ')</button><button type="button" class="outline sm" data-a="orgBackStep1">切换模板</button></div>';
@@ -1238,8 +1250,10 @@
         htmlEsc(pv.batches?.[0]?.payloadJson || "{}") +
         "</pre></details>";
       html +=
-        '<div class="row org-ai-confirm-row"><button type="button" class="outline sm" data-a="orgAiClassifyDismiss">收起</button><button type="button" class="primary sm" id="orgAiClassifyConfirmBtn" data-a="orgAiClassifyRun"' +
-        (state.aiClassifyBusy ? " disabled" : "") +
+        '<div class="row org-ai-confirm-row"><button type="button" class="outline sm" data-a="orgAiClassifyDismiss">收起</button><button type="button" class="primary sm' +
+        (state.aiClassifyBusy ? " is-busy" : "") +
+        '" id="orgAiClassifyConfirmBtn" data-a="orgAiClassifyRun"' +
+        (state.aiClassifyBusy ? ' disabled aria-busy="true"' : "") +
         ">确认外发并复判</button></div>";
       html += "</div>";
     }
@@ -1462,10 +1476,13 @@
     html += '<div class="row org-footer-btns">';
     html += '<button type="button" class="outline" data-a="orgBackStep1">上一步</button>';
     html +=
-      '<button type="button" class="primary" id="orgApplyBtn" data-a="orgApply"' +
+      '<button type="button" class="primary' +
+      (state.applying ? " is-busy" : "") +
+      '" id="orgApplyBtn" data-a="orgApply"' +
       (!selectedRows.length || !validation.valid || state.applying || state.aiClassifyBusy
         ? " disabled"
         : "") +
+      (state.applying ? ' aria-busy="true"' : "") +
       ">确认执行整理</button>";
     html += "</div></div>";
 
@@ -2135,10 +2152,18 @@
       host.msg("暂无可撤销的智能整理批次");
       return;
     }
+    const undoRec = host.settings()?.undo;
+    const orgInfo = undoRec?.organize || {};
+    const projName =
+      (Number.isInteger(orgInfo.projectIndex) && host.projects?.()[orgInfo.projectIndex]?.n) ||
+      orgInfo.projectName ||
+      "";
     const guardEl = host.$("guard");
     if (guardEl) {
       guardEl.innerHTML =
-        '<div class="cover"><section class="dialog" role="status">正在安全撤销本次智能整理…</section></div>';
+        '<div class="cover"><section class="dialog" role="status">正在安全撤销' +
+        (projName ? "项目「" + htmlEsc(projName) + "」的" : "") +
+        "本次智能整理…</section></div>";
     }
     try {
       const res = await host.call("autoOrganizeUndo", { batch }, session);

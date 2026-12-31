@@ -179,7 +179,7 @@ if (process.argv.length > 4) throw Error("不接受额外构建参数");
 if (new Set(include).size !== 47 || include.length !== 47) throw Error("运行文件清单不完整");
 // 待签清单由同一冻结底本产生，不能在运行打包器时自行接受陌生输入。
 const originals = new Map(Object.entries({
-  "actions.js": "533cb36b4618a7fc63e606539a0f300a3145bb429e5eb515cf8fd55710d2cd7e",
+  "actions.js": "1bf80a01fb0dd0ca1b85a29f542084f79f5124463b163de5beafb9e6d3fbd485",
   "adapter.cjs": "be40b73192f3f7b938e02611cf3613368f7590e37ea3200c88e7599290b54ed7",
   "ai-content.js": "4c810e179a8fd75a3deec4126deaa1ccfe689fa5a69235364141658c509a6781",
   "assets/png/pagenest-favicon-32.png": "7a63fa4cd8b8fbb101393f6ad1bba54c609f1c65612f9c85213c3d016beb3750",
@@ -199,19 +199,19 @@ const originals = new Map(Object.entries({
   "index.html": "080af586f537fd5416ee1cb372d8e30f41872866b859434aa561372e631017b5",
   "install-anchor.cjs": "64f1ef1effa31794ab899cbd9151b8ebfc295c79e23d63627640a7ba7bb6b4c7",
   "ledger.cjs": "be3fffc6a94e19fad435fe095a7e0d4917ca5a78642793c9d755768cc7cdb38a",
-  "library.js": "e26ae9bd9a4dc396ac3f55133712160fb9a980752377706609260188000534f2",
+  "library.js": "8d59ef7ce765343f8eca2286cabba4dbfa124f448550c4d332e91c60e8c3368f",
   "local-files.cjs": "aa46c2c728d91ce28e583414c915226d1675233c8b96f7ee9e6344f47f224fd0",
   "main.js": "4df2dccf273a4d0a17948824e8fc53f251bc37fa79b4c60c1da59978bbf7e73b",
   "migration.js": "24a187a46d42ffbbcb43d47308493e298f65eaf83eedb1522009e16d648ee1ac",
   "model-cli.js": "7c2a8728e937018e8a9459c908a43322bcd975fb7a2ff7020f2c4682ec9c52cf",
-  "model-ui.js": "7ecc0c75067c8ca11059270ba72a341e03d6ee3eeeb42a0d0d99b8c7654c0ae0",
+  "model-ui.js": "6e931f57aa099a294573e979c079e04253b07cb263418703fc0b722502d7d802",
   "order-host.cjs": "0fbba7375d9e90ac92a5cb3a0e3b1998d2f339a77d5b1a4ebd11e4eb2ef051e0",
   "order-install.cjs": "a4fbba4b4c80b57a5967d9fc635b5ed8f47d67c28124b285d1634965746d9a60",
   "order-wiring.cjs": "d50992411a61cc10461352aa3ecebb9e207fdf0cfb56b0343f316302e0fac7f0",
   "organize-ai.js": "ce0f65a7464afcf46371547a64e1a9aaa5d85aa0c63a549d4104dfec1bb444a8",
   "organize-engine.js": "f7c4192c1e661d412f211fb71c63a528f331749b77388282d4a69a51564ddd63",
   "organize-templates.js": "4d8ec568f92d1d484ceec2f7c1e9bd4b092269bd40147ccd4801d8f8bdf2564a",
-  "organize-ui.js": "a5fdd6a07e7fecb83ab03a5583ce00c56ef45ed3b9cd4a90c6cc2477527027a1",
+  "organize-ui.js": "d655b0f0060368cfce6fb01b8eff01a196242da47fdf2b7097691225823469b6",
   "package.json": "edb0c26801db3b7392d1186b109fd96c9aa4bbfa11574016bd7c5cefe1eae51b",
   "preload.js": "964d3431f02b175657e09c5b30f9670189b00dda856c07262d3042e13e46707a",
   "private.cjs": "da24ef4bd64fc87d9602c30b634c59aa7cf426b57220275a019bbdedcb05b6b2",
@@ -221,11 +221,11 @@ const originals = new Map(Object.entries({
   "read-text.js": "d052f444bbcc025aab006e3b56bc4f01a165bcb78d6eb249bf0e84cad9b561fc",
   "rebuild-action.cjs": "4cdd8a57343eaf4afccaa351ad45c431b9c6d0aa5f421374c210ff0b61d9a0ab",
   "records.cjs": "7391a7f72296a01bef00df8c5a3d0bdab3c9ea0590b0b0616ea7c7e6a6e80c2e",
-  "renderer.js": "64cfa22d71afd31323047950c0fb484c572789f5a56a820b68ffbe3fcb3807bb",
+  "renderer.js": "85831ebace7a93d9e76a9eb0e5460928a8bd9da0c4a8f1862b42902b25d959dd",
   "reopen.cjs": "87136939beaff714140d915abe39d43768183e246ecb328baa9594c5f6f05c04",
   "schema.sql": "c6645397283bd7af486cc6de86db6ed516aff12365f84fe45b8af59faed24b44",
   "store.cjs": "878767eea1262d1a5587eec7cd9cdfae2abc98a8c8c07c881c4db84d008bccf3",
-  "style.css": "ec0845a79f874fc40b57b78be16c6544028b726c1d621de1d85e6baf02c33162"
+  "style.css": "69cf6da164dec2098b3e8f729e9296792ee1f9f0df41c9d391980912b8af54e7"
 }));
 const relocated = new Map(Object.entries({
   "install-anchor.cjs": "08e385ebea86c1b3b3fe431acc29e0e34457e4e97895f9ff18d5b677a5270518",

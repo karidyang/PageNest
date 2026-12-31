@@ -191,7 +191,7 @@ function modelDialog(state = "") {
     $("modelState").textContent = "保存并启用后可测试连接";
   };
 }
-async function modelAction(cmd, x) {
+async function modelAction(cmd, x, pointer) {
   if (cmd === "models") {
     detected = await modelCall("detect");
     if (!modal && page === "settings") modelDialog();
@@ -226,39 +226,61 @@ async function modelAction(cmd, x) {
     if (cmd === "modelTest" || cmd === "modelList") {
       if (savingModelJob) return;
       const list = cmd === "modelList";
-      status.innerHTML =
-        (list ? "正在查询本机服务…" : "正在用合成示例测试，不读取资料库…") +
-        btn("cancelModel", "取消");
-      const job = (probe = {});
-      let data;
-      try {
-        data = await modelCall(
-          list ? "list" : "test",
-          list ? { url: $("endpoint").value } : undefined,
-        );
-      } catch (e) {
-        if (probe !== job) return;
+      const probeBtn =
+        pointer?.target?.closest?.("[data-a]") ||
+        (list
+          ? $("modelFields")?.querySelector?.('[data-a="modelList"]')
+          : $("testModel"));
+      const runProbe = async () => {
+        status.innerHTML =
+          (list ? "正在查询本机服务…" : "正在用合成示例测试，不读取资料库…") +
+          btn("cancelModel", "取消");
+        const job = (probe = {});
+        let data;
+        try {
+          data = await modelCall(
+            list ? "list" : "test",
+            list ? { url: $("endpoint").value } : undefined,
+          );
+        } catch (e) {
+          if (probe !== job) return false;
+          probe = null;
+          throw e;
+        }
+        if (probe !== job || status !== $("modelState")) return false;
         probe = null;
-        throw e;
+        if (list) {
+          $("foundModels").innerHTML = data.length
+            ? '<select id="localModels"><option value="">选择已安装模型</option>' +
+              data.map((n) => "<option>" + esc(n) + "</option>").join("") +
+              "</select>"
+            : "";
+          if (data.length)
+            $("localModels").onchange = () => {
+              $("modelName").value = $("localModels").value;
+            };
+        }
+        status.textContent = list
+          ? "找到 " + data.length + " 个模型"
+          : "连接成功 · " +
+            (data?.network ? data.network + " · " : "") +
+            "合成示例返回有效建议";
+        return true;
+      };
+      if (typeof withButtonBusy === "function" && probeBtn) {
+        await withButtonBusy(
+          probeBtn,
+          list ? "正在拉取…" : "正在测试…",
+          runProbe,
+          {
+            minMs: 220,
+            doneText: list ? "✓ 已更新列表" : "✓ 连接正常",
+            shouldShowDone: (ok) => ok === true,
+          },
+        );
+      } else {
+        await runProbe();
       }
-      if (probe !== job || status !== $("modelState")) return;
-      probe = null;
-      if (list) {
-        $("foundModels").innerHTML = data.length
-          ? '<select id="localModels"><option value="">选择已安装模型</option>' +
-            data.map((n) => "<option>" + esc(n) + "</option>").join("") +
-            "</select>"
-          : "";
-        if (data.length)
-          $("localModels").onchange = () => {
-            $("modelName").value = $("localModels").value;
-          };
-      }
-      status.textContent = list
-        ? "找到 " + data.length + " 个模型"
-        : "连接成功 · " +
-          (data?.network ? data.network + " · " : "") +
-          "合成示例返回有效建议";
       return;
     }
     stopProbe();
