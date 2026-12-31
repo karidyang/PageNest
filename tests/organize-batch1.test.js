@@ -2836,3 +2836,139 @@ test("B1-25（R2 P2-1）：设置页单飞轮询、全量计时器清理与每�
     assert.equal(e.timers.size, 0);
   }
 });
+
+test("B1-26（R3 P1-1 收口）：formatIndexSyncDiagnostic 仅放行固定已知错误码精确集合，严禁放行 EXAMPLE/ERR_DEMO_ONLY/SQLITE_DEMO_ONLY/带空格 EIO", async () => {
+  const mainSrc = fssync.readFileSync(join(__dirname, "..", "main.js"), "utf8");
+  const endIdx = mainSrc.indexOf("/* BOOT_ERROR_HELPERS_START */");
+  const sliceStart = mainSrc.indexOf("let organizePlanBusy");
+  assert(sliceStart > 0 && endIdx > sliceStart);
+  const reqSlice = mainSrc.slice(sliceStart, endIdx);
+
+  const runSite = async (site, errFactory) => {
+    const stderrChunks = [];
+    const frame = { detached: false, frameToken: "ft-r3", processId: 1, url: "file:///index.html" };
+    const sender = { mainFrame: frame, isDestroyed: () => false, isCrashed: () => false };
+    const fakeEvent = { type: "frame", processId: 1, sender, senderFrame: frame };
+    const owner = { root: "/lib", secret: "s", db: { id: "lib-1", rev: 1, items: [] } };
+    let closeCalls = 0;
+    const ctx = {
+      win: { webContents: sender, isDestroyed: () => false },
+      queryPage: Symbol("qp"),
+      inShell: () => true,
+      currentSession: (s) => s === "sess-r3",
+      currentSender: () => true,
+      ensure: (ok, m) => { if (!ok) throw Error(m || "err"); },
+      message: (e) => e.message,
+      sessionError: "session-err",
+      config: "/cfg",
+      lib: owner,
+      dirty: false,
+      busy: false,
+      cancelled: false,
+      closing: false,
+      switchingLibrary: false,
+      accessToken: "sess-r3",
+      handoffs: new Map(),
+      randomUUID: () => "uuid-r3",
+      hash: () => "h",
+      guard: {
+        orderTurn: async () => {},
+        requireOrder() {},
+        registration: () => ({ rev: 1, digest: "h" }),
+      },
+      protection: {
+        update: () => () => {},
+      },
+      models: { cancel() {} },
+      content: {
+        lib: owner,
+        publishing: true,
+        publicationSession: () => true,
+        starting: null,
+        worker: null,
+        live: null,
+        closing: false,
+        interruptedRetry: null,
+        paths: () => ({ id: "p1", stop: "/cfg/paused-p1", cache: "/tmp/c.sqlite" }),
+        blocked: () => false,
+        coldReady: () => true,
+        localMode: () => "managed",
+        sync: async () => { throw errFactory(); },
+        close: async () => { closeCalls++; },
+        queryScope: () => ({ s: 1 }),
+        sameQuery: () => true,
+        query: async () => ({ awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: false, cache: "/tmp/c.sqlite", size: 0 }),
+        consumeQuery: (d) => d,
+        queryStatus: () => ({ awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: false, cache: "/tmp/c.sqlite", size: 0 }),
+      },
+      dispatch: async () => ({ ok: true, id: 1, rev: 2, items: [] }),
+      snapshotBinding: async () => null,
+      snapshotInfo: () => null,
+      snapshotWarning: "",
+      process: {
+        hrtime: process.hrtime,
+        stderr: { write: (s) => { stderrChunks.push(String(s)); return true; } },
+      },
+      Symbol, Map, Set, Promise, Error, Object, Array, Number, String, Boolean, JSON, BigInt, RegExp,
+    };
+    vm.runInNewContext(reqSlice + "\nthis.libraryRequest = libraryRequest;", ctx);
+    if (site === "recover") {
+      await ctx.libraryRequest(fakeEvent, "indexStatus", { recover: true }, "sess-r3");
+    } else {
+      await ctx.libraryRequest(fakeEvent, "fav", { id: 1 }, "sess-r3");
+    }
+    return { stderr: stderrChunks.join(""), closeCalls };
+  };
+
+  const unknownCodes = ["EXAMPLE", "ERR_DEMO_ONLY", "SQLITE_DEMO_ONLY", " EIO ", "TOKEN_DEMO_ONLY", 123];
+  for (const site of ["recover", "finally"]) {
+    const prefix = site === "recover" ? "[拾页索引] 核对续建未完成：" : "[拾页索引] 后台同步未完成：";
+    for (const badCode of unknownCodes) {
+      const r = await runSite(site, () => {
+        const e = new Error("synthetic failure");
+        e.code = badCode;
+        return e;
+      });
+      assert.equal(r.closeCalls, 1);
+      assert.equal(r.stderr, `${prefix}索引同步失败\n`, `${site} 对未知码 ${JSON.stringify(badCode)} 必须仅输出固定分类，实际: ${r.stderr}`);
+      for (const forbidden of ["EXAMPLE", "ERR_DEMO_ONLY", "SQLITE_DEMO_ONLY", "TOKEN_DEMO_ONLY", "EIO", "（", "）", "文件系统读写异常"]) {
+        assert.equal(r.stderr.includes(forbidden), false, `${site} 对未知码 ${JSON.stringify(badCode)} 绝不可输出 ${forbidden}: ${r.stderr}`);
+      }
+    }
+
+    // 未知码叠加内部守卫分类时仅输出内部守卫分类，绝不带括号未知码
+    const guardCase = await runSite(site, () => {
+      const e = new Error("清理登记未确认");
+      e.code = "EXAMPLE";
+      return e;
+    });
+    assert.equal(guardCase.stderr, `${prefix}索引交接待核对\n`);
+    assert.equal(guardCase.stderr.includes("EXAMPLE"), false);
+
+    // 合法 POSIX 错误码 EIO
+    const validPosix = await runSite(site, () => {
+      const e = new Error("open /Users/Secret Folder/doc.txt");
+      e.code = "EIO";
+      return e;
+    });
+    assert.equal(validPosix.stderr, `${prefix}文件系统读写异常（EIO）\n`);
+
+    // 合法 SQLite 错误码 SQLITE_BUSY
+    const validSqlite = await runSite(site, () => {
+      const e = new Error("database is locked /Users/Secret Folder/content.sqlite");
+      e.code = "SQLITE_BUSY";
+      return e;
+    });
+    assert.ok(validSqlite.stderr.includes("SQLITE_BUSY"), `${site} 合法 SQLITE_BUSY 必须输出`);
+    assert.equal(validSqlite.stderr.includes("Secret"), false);
+    assert.equal(validSqlite.stderr.includes("/"), false);
+
+    // 合法 Node 错误码 ERR_OPERATION_ABORTED
+    const validNode = await runSite(site, () => {
+      const e = new Error("aborted");
+      e.code = "ERR_OPERATION_ABORTED";
+      return e;
+    });
+    assert.ok(validNode.stderr.includes("ERR_OPERATION_ABORTED"));
+  }
+});

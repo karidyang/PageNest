@@ -201,7 +201,7 @@ const originals = new Map(Object.entries({
   "ledger.cjs": "be3fffc6a94e19fad435fe095a7e0d4917ca5a78642793c9d755768cc7cdb38a",
   "library.js": "e26ae9bd9a4dc396ac3f55133712160fb9a980752377706609260188000534f2",
   "local-files.cjs": "aa46c2c728d91ce28e583414c915226d1675233c8b96f7ee9e6344f47f224fd0",
-  "main.js": "d82af1ef50e9b8a683563ce8c18305ba5c501534529c2230cbb5600d3ee4861c",
+  "main.js": "4df2dccf273a4d0a17948824e8fc53f251bc37fa79b4c60c1da59978bbf7e73b",
   "migration.js": "24a187a46d42ffbbcb43d47308493e298f65eaf83eedb1522009e16d648ee1ac",
   "model-cli.js": "7c2a8728e937018e8a9459c908a43322bcd975fb7a2ff7020f2c4682ec9c52cf",
   "model-ui.js": "7ecc0c75067c8ca11059270ba72a341e03d6ee3eeeb42a0d0d99b8c7654c0ae0",

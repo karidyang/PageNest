@@ -1989,20 +1989,86 @@ ipcMain.handle("library", (e, cmd, arg, session) =>
   cmd === "rebuildIndex" || cmd === "clearAndRebuild" ? { error:"请从当前重建入口操作" } :
   cmd === "preview" && arg?.search ? searchPreview(e, arg, session) : libraryRequest(e,cmd,arg,session));
 let organizePlanBusy = false;
-const SAFE_INDEX_SYNC_CODE_RE = /^[A-Z][A-Z0-9_]{1,24}$/;
-const SAFE_INDEX_SYNC_KNOWN_CODE_RE =
-  /^(?:E[A-Z0-9_]{1,23}|SQLITE_[A-Z0-9_]{1,18}|ERR_[A-Z0-9_]{1,21})$/;
+const INDEX_SYNC_POSIX_CODES = Object.freeze(
+  new Set(
+    Object.freeze([
+      "EACCES",
+      "EAGAIN",
+      "EBADF",
+      "EBUSY",
+      "ECANCELED",
+      "EEXIST",
+      "EFBIG",
+      "EINTR",
+      "EINVAL",
+      "EIO",
+      "EISDIR",
+      "ELOOP",
+      "EMFILE",
+      "ENAMETOOLONG",
+      "ENFILE",
+      "ENODEV",
+      "ENOENT",
+      "ENOMEM",
+      "ENOSPC",
+      "ENOTDIR",
+      "ENOTEMPTY",
+      "ENOTSUP",
+      "ENXIO",
+      "EOPNOTSUPP",
+      "EPERM",
+      "EPIPE",
+      "EROFS",
+      "ESPIPE",
+      "ESTALE",
+      "ETIMEDOUT",
+      "EXDEV",
+    ]),
+  ),
+);
+const INDEX_SYNC_SQLITE_CODES = Object.freeze(
+  new Set(
+    Object.freeze([
+      "SQLITE_BUSY",
+      "SQLITE_LOCKED",
+      "SQLITE_READONLY",
+      "SQLITE_IOERR",
+      "SQLITE_CORRUPT",
+      "SQLITE_FULL",
+      "SQLITE_CANTOPEN",
+      "SQLITE_PROTOCOL",
+      "SQLITE_NOMEM",
+      "SQLITE_PERM",
+      "SQLITE_ABORT",
+      "SQLITE_NOTADB",
+      "SQLITE_AUTH",
+      "SQLITE_ERROR",
+      "SQLITE_CONSTRAINT",
+    ]),
+  ),
+);
+const INDEX_SYNC_NODE_CODES = Object.freeze(
+  new Set(
+    Object.freeze([
+      "ERR_INVALID_STATE",
+      "ERR_OPERATION_ABORTED",
+      "ABORT_ERR",
+    ]),
+  ),
+);
 function formatIndexSyncDiagnostic(error) {
-  const rawCode = error && typeof error.code === "string" ? error.code.trim() : "";
-  const safeCode =
-    SAFE_INDEX_SYNC_CODE_RE.test(rawCode) && SAFE_INDEX_SYNC_KNOWN_CODE_RE.test(rawCode)
-      ? rawCode
-      : "";
+  const code = error && typeof error.code === "string" ? error.code : "";
+  const isPosix = INDEX_SYNC_POSIX_CODES.has(code);
+  const isSqlite = !isPosix && INDEX_SYNC_SQLITE_CODES.has(code);
+  const isNode = !isPosix && !isSqlite && INDEX_SYNC_NODE_CODES.has(code);
+  const safeCode = isPosix || isSqlite || isNode ? code : "";
   const rawMsg = error && typeof error.message === "string" ? error.message : "";
   let category = "索引同步失败";
   if (
     safeCode === "EACCES" ||
     safeCode === "EPERM" ||
+    safeCode === "SQLITE_PERM" ||
+    safeCode === "SQLITE_AUTH" ||
     /权限|属主|归属|校验|核验|签名|清单/.test(rawMsg)
   ) {
     category = "权限或归属校验未通过";
@@ -2010,7 +2076,9 @@ function formatIndexSyncDiagnostic(error) {
     category = "索引交接待核对";
   } else if (/会话|未就绪|撤权|失配|停用|停建|受管/.test(rawMsg)) {
     category = "管理会话未就绪";
-  } else if (safeCode) {
+  } else if (isSqlite) {
+    category = "索引数据库异常";
+  } else if (isPosix) {
     category = "文件系统读写异常";
   }
   return safeCode ? `${category}（${safeCode}）` : category;
