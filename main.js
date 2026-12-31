@@ -163,6 +163,7 @@ async function activate(next, created, initial, origin) {
   accessToken = randomUUID();
   dirty = false;
   lib = next;
+  if (typeof bumpQuitDecision === "function") bumpQuitDecision();
   // 绑定激活时的会话；后继切库不能接管本轮索引许可。
   const token = accessToken, index = content, credential = next.secret;
   const session = (owner) =>
@@ -1131,7 +1132,10 @@ ipcMain.on("cancel", (e, session) => {
   }
 });
 ipcMain.on("dirty", (e, v, session) => {
-  if (currentSender(e, session)) dirty = v;
+  if (currentSender(e, session)) {
+    dirty = v;
+    if (typeof bumpQuitDecision === "function") bumpQuitDecision();
+  }
 });
 // 只有本进程明确确认过的分区才进补交表。切库、普通 close 和弹窗中断都不产生清理授权。
 const handoffs = new Map();
@@ -1552,21 +1556,48 @@ async function finishClears() {
   if (errors.length) throw Error(errors.join("\n"));
 }
 let closing = false,
-  allowClose = false;
+  allowClose = false,
+  quitDecisionGen = 0,
+  quitDecisionPending = false;
+function bumpQuitDecision() {
+  quitDecisionGen++;
+}
 function closeWithIntent(e) {
   // 无清理意图也可能仍有后台提交。窗口关闭本身不能证明线程或摘录已退。
   if (allowClose || (!content.closeFailure && !handoffs.size && !content.live && !content.closing &&
       !content.temporaryJobs.size)) return;
   e.preventDefault();
-  if (closing || busy) return;
+  if (closing || busy || quitDecisionPending) return;
+  bumpQuitDecision();
   closing = busy = true;
   models.cancel();
   if (typeof abortOrganizePlan === "function") abortOrganizePlan();
   if (typeof organizeEngine !== "undefined") organizeEngine.clearSessionCache();
+  const currentDirty = () => typeof dirty === "boolean" && dirty;
+  const currentLib = () => (typeof lib === "undefined" ? undefined : lib);
+  const currentSessionToken = () => (typeof accessToken === "undefined" ? undefined : accessToken);
+  const stillIsolated = () =>
+    Boolean(
+      content.closeFailure ||
+        handoffs.size ||
+        content.live ||
+        content.closing ||
+        content.temporaryJobs.size,
+    );
   finishClears()
     .catch((error) => {
-      // 原租约仍在时不伪造成功退出。异步告警不能封死窗口事件循环；默认保留窗口，显式次按钮保留隔离现场后退出。
+      // 原租约仍在时不伪造成功退出。异步告警不能封死窗口事件循环；
+      // 通过单一决策锁与状态代次快照防止并发弹窗及状态漂移后绕过保护强关，显式次按钮仅保留隔离现场后退出。
       closing = busy = false;
+      quitDecisionPending = true;
+      const snap = {
+        gen: quitDecisionGen,
+        win,
+        destroyed: !win || win.isDestroyed(),
+        lib: currentLib(),
+        live: content.live,
+        session: currentSessionToken(),
+      };
       void dialog
         .showMessageBox({
           type: "error",
@@ -1577,13 +1608,52 @@ function closeWithIntent(e) {
           cancelId: 0,
         })
         .then((res) => {
-          if (res?.response === 1) {
+          quitDecisionPending = false;
+          if (res?.response !== 1) return;
+          const sameWindow =
+            !!win &&
+            win === snap.win &&
+            (snap.destroyed ? win.isDestroyed() : !win.isDestroyed());
+          const unchanged =
+            snap.gen === quitDecisionGen &&
+            sameWindow &&
+            currentLib() === snap.lib &&
+            content.live === snap.live &&
+            currentSessionToken() === snap.session &&
+            !busy &&
+            !currentDirty() &&
+            !closing &&
+            stillIsolated();
+          if (unchanged) {
             allowClose = true;
             if (win.isDestroyed()) app.quit();
             else win.close();
+            return;
+          }
+          // 旧确认已过期：严禁绕过保护强关；若当前 busy 则不打断正在进行的工作；
+          // 若 !busy 且状态已变化，则对当前活动状态重新走正常受控退租流程。
+          if (busy || closing) return;
+          if (win && !win.isDestroyed()) {
+            if (
+              currentDirty() &&
+              typeof dialog.showMessageBoxSync === "function" &&
+              dialog.showMessageBoxSync(win, {
+                message: "放弃未保存的更改？",
+                buttons: ["继续编辑", "放弃更改"],
+                defaultId: 0,
+                cancelId: 0,
+              }) === 0
+            ) {
+              return;
+            }
+            closeWithIntent({ preventDefault() {} });
+          } else if (win && win.isDestroyed()) {
+            closeWithIntent({ preventDefault() {} });
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          quitDecisionPending = false;
+        });
     })
     .finally(() => {
       if (!closing || content.closeFailure || content.live || content.closing || content.temporaryJobs.size) return;
@@ -1837,6 +1907,7 @@ async function useOriginal(e, cmd, arg, session) {
     return { error: originalChanged };
   if (busy) return { error: "请等待当前任务结束" };
   busy = true;
+  if (typeof bumpQuitDecision === "function") bumpQuitDecision();
   const { f, identity } = entry;
   const check = () => {
     checkOriginalView(view, e);
@@ -1918,6 +1989,32 @@ ipcMain.handle("library", (e, cmd, arg, session) =>
   cmd === "rebuildIndex" || cmd === "clearAndRebuild" ? { error:"请从当前重建入口操作" } :
   cmd === "preview" && arg?.search ? searchPreview(e, arg, session) : libraryRequest(e,cmd,arg,session));
 let organizePlanBusy = false;
+const SAFE_INDEX_SYNC_CODE_RE = /^[A-Z][A-Z0-9_]{1,24}$/;
+const SAFE_INDEX_SYNC_KNOWN_CODE_RE =
+  /^(?:E[A-Z0-9_]{1,23}|SQLITE_[A-Z0-9_]{1,18}|ERR_[A-Z0-9_]{1,21})$/;
+function formatIndexSyncDiagnostic(error) {
+  const rawCode = error && typeof error.code === "string" ? error.code.trim() : "";
+  const safeCode =
+    SAFE_INDEX_SYNC_CODE_RE.test(rawCode) && SAFE_INDEX_SYNC_KNOWN_CODE_RE.test(rawCode)
+      ? rawCode
+      : "";
+  const rawMsg = error && typeof error.message === "string" ? error.message : "";
+  let category = "索引同步失败";
+  if (
+    safeCode === "EACCES" ||
+    safeCode === "EPERM" ||
+    /权限|属主|归属|校验|核验|签名|清单/.test(rawMsg)
+  ) {
+    category = "权限或归属校验未通过";
+  } else if (/交接|清理登记|停止记录|残留|未核实|隔离/.test(rawMsg)) {
+    category = "索引交接待核对";
+  } else if (/会话|未就绪|撤权|失配|停用|停建|受管/.test(rawMsg)) {
+    category = "管理会话未就绪";
+  } else if (safeCode) {
+    category = "文件系统读写异常";
+  }
+  return safeCode ? `${category}（${safeCode}）` : category;
+}
 async function libraryRequest(e, cmd, arg, session, action) {
   // 设置快照也含本库位置和进度，等待期间换文档后不能交给后继页面。
   const querying = cmd === "contentQuery" || cmd === "indexStatus";
@@ -2016,14 +2113,9 @@ async function libraryRequest(e, cmd, arg, session, action) {
         try {
           await content.sync(owner, undefined, true);
         } catch (syncErr) {
-          const brief =
-            typeof sanitizeBootReason === "function"
-              ? sanitizeBootReason(syncErr)
-              : "";
+          const diag = formatIndexSyncDiagnostic(syncErr);
           try {
-            process.stderr.write(
-              `[拾页索引] 核对续建未完成${brief ? "（" + brief + "）" : ""}\n`,
-            );
+            process.stderr.write(`[拾页索引] 核对续建未完成：${diag}\n`);
           } catch {}
           try {
             content.close();
@@ -2114,6 +2206,7 @@ async function libraryRequest(e, cmd, arg, session, action) {
   } else if (!readOnly) {
     busy = true;
     cancelled = false;
+    if (typeof bumpQuitDecision === "function") bumpQuitDecision();
   }
   const previous = transition && lib && { owner:lib, db:lib.db, secret:lib.secret,
     index:content, session:content.publicationSession, token:accessToken, root:lib.root,
@@ -2121,6 +2214,7 @@ async function libraryRequest(e, cmd, arg, session, action) {
   if (transition) {
     switchingLibrary = true;
     invalidateQueryPage();
+    if (typeof bumpQuitDecision === "function") bumpQuitDecision();
   }
   const reply = {};
   const saveOwner = cmd === "save" ? lib : null;
@@ -2697,14 +2791,9 @@ async function libraryRequest(e, cmd, arg, session, action) {
           }
         }
       } catch (syncErr) {
-        const brief =
-          typeof sanitizeBootReason === "function"
-            ? sanitizeBootReason(syncErr)
-            : "";
+        const diag = formatIndexSyncDiagnostic(syncErr);
         try {
-          process.stderr.write(
-            `[拾页索引] 后台同步未完成${brief ? "（" + brief + "）" : ""}\n`,
-          );
+          process.stderr.write(`[拾页索引] 后台同步未完成：${diag}\n`);
         } catch {}
         content.close();
       } finally {
@@ -2877,6 +2966,7 @@ else
     });
     // 窗口失联后不能让旧 IPC 的 finally 再启动后台任务。
     const disconnect = () => {
+      if (typeof bumpQuitDecision === "function") bumpQuitDecision();
       content.publicationSession = null;
       if (typeof abortOrganizePlan === "function") abortOrganizePlan();
       if (typeof organizeEngine !== "undefined") organizeEngine.clearSessionCache();
@@ -2907,8 +2997,8 @@ else
     });
     win.on("close", (e) => {
       if (allowClose) return;
-      if (busy) {
-        cancelMigration();
+      if (busy || quitDecisionPending) {
+        if (busy) cancelMigration();
         e.preventDefault();
         return;
       }

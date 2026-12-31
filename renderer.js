@@ -2191,13 +2191,17 @@ function refreshSettingsStatus(opts) {
           r.working === true
         );
   // 打开库时的登记可能已失效。时间、统计和回退入口须来自同一份当前应答。
+  const pendingTimers = new Set();
+  const pendingWaiters = new Set();
   const view = {
     timer: null,
-    waitTimer: null,
-    waitResolve: null,
     pollCount: 0,
     transientCount: 0,
     working: false,
+    inFlight: false,
+    initialPending: false,
+    initialRetryCount: 0,
+    pendingResume: false,
     lastActionsHtml: null,
     resumePoll: null,
     current: () =>
@@ -2224,27 +2228,25 @@ function refreshSettingsStatus(opts) {
       if (view.attached()) refreshSettingsStatus();
     },
     clear() {
-      if (view.timer !== null) {
-        if (typeof clearTimeout === "function") clearTimeout(view.timer);
-        view.timer = null;
-      }
-      if (view.waitTimer !== null) {
-        if (typeof clearTimeout === "function") clearTimeout(view.waitTimer);
-        view.waitTimer = null;
-      }
-      if (view.waitResolve) {
-        const done = view.waitResolve;
-        view.waitResolve = null;
-        done();
-      }
       // 停发已经推进代次，旧答失效仍可能是原设置页。只接住前景即将消失的回退焦点。
       const follow = view.available && view.attached() && settingsForeground() &&
         document.activeElement === slot.querySelector('button[data-a="rollbackCopy"]');
       view.invalid = true;
+      view.inFlight = false;
+      view.initialPending = false;
+      view.pendingResume = false;
       view.working = false;
       view.transientCount = 0;
       view.available = false;
       view.lastActionsHtml = null;
+      view.timer = null;
+      for (const waiter of Array.from(pendingWaiters)) waiter.cancel();
+      pendingWaiters.clear();
+      for (const entry of Array.from(pendingTimers)) {
+        pendingTimers.delete(entry);
+        if (typeof clearTimeout === "function") clearTimeout(entry.tid);
+      }
+      pendingTimers.clear();
       status.textContent = "";
       setBadge("核对中", "badge-muted");
       if (actionsEl) actionsEl.innerHTML = "";
@@ -2255,16 +2257,55 @@ function refreshSettingsStatus(opts) {
       if (follow) focusSettingsStatus(status);
     },
   };
+  const scheduleTimer = (fn, ms) => {
+    if (!view.current() || typeof setTimeout !== "function") return null;
+    let entry;
+    const tid = setTimeout(() => {
+      pendingTimers.delete(entry);
+      if (view.timer === tid) view.timer = null;
+      return fn();
+    }, ms);
+    entry = { tid };
+    pendingTimers.add(entry);
+    return tid;
+  };
+  const cancelTimer = (tid) => {
+    if (tid === null || tid === undefined) return;
+    for (const entry of pendingTimers) {
+      if (entry.tid === tid) {
+        pendingTimers.delete(entry);
+        break;
+      }
+    }
+    if (typeof clearTimeout === "function") clearTimeout(tid);
+    if (view.timer === tid) view.timer = null;
+  };
   const waitMs = (ms) =>
     new Promise((resolve) => {
       if (!view.current() || typeof setTimeout !== "function") return resolve();
-      view.waitResolve = resolve;
-      const tid = setTimeout(() => {
-        if (view.waitTimer === tid) view.waitTimer = null;
-        if (view.waitResolve === resolve) view.waitResolve = null;
+      let settled = false;
+      const waiter = {
+        tid: null,
+        cancel() {
+          if (settled) return;
+          settled = true;
+          pendingWaiters.delete(waiter);
+          if (waiter.tid !== null) {
+            const id = waiter.tid;
+            waiter.tid = null;
+            cancelTimer(id);
+          }
+          resolve();
+        },
+      };
+      pendingWaiters.add(waiter);
+      waiter.tid = scheduleTimer(() => {
+        waiter.tid = null;
+        if (settled) return;
+        settled = true;
+        pendingWaiters.delete(waiter);
         resolve();
       }, ms);
-      view.waitTimer = tid;
     });
   settingsView = view;
   setBadge("核对中", "badge-muted");
@@ -2314,21 +2355,32 @@ function refreshSettingsStatus(opts) {
       if (typeof requestAnimationFrame === "function")
         requestAnimationFrame(() => revealSettingsLibError());
     }
-    if (view.timer !== null) {
-      if (typeof clearTimeout === "function") clearTimeout(view.timer);
-      view.timer = null;
-    }
+    cancelTimer(view.timer);
     const stillWorking = isWorking(r);
     view.working = stillWorking;
     if (stillWorking && view.current() && typeof setTimeout === "function") {
       view.pollCount++;
       const delay = view.pollCount > 10 ? 1000 : 500;
-      view.timer = setTimeout(poll, delay);
+      view.timer = scheduleTimer(poll, delay);
     }
   };
 
+  const renderFallback = (initial) => {
+    const fallback = buildPrivacyState(null, settings.migration);
+    setBadge(fallback.badge, fallback.badgeClass);
+    status.textContent = fallback.summary;
+    const actionsChanged = initial || view.lastActionsHtml !== fallback.actionsHtml;
+    if (actionsEl && actionsChanged) {
+      actionsEl.innerHTML = fallback.actionsHtml;
+      view.lastActionsHtml = fallback.actionsHtml;
+    }
+    if (detailsBody) detailsBody.innerHTML = fallback.detailLines;
+    if (actionsChanged) bindRebuildControl("settingsRebuild");
+  };
+
   const poll = async () => {
-    view.timer = null;
+    if (view.inFlight) return;
+    cancelTimer(view.timer);
     if (
       !view.current() ||
       stoppingHere.has(session) ||
@@ -2337,12 +2389,15 @@ function refreshSettingsStatus(opts) {
       return;
     }
     if (modal) {
-      // 弹窗开启期间暂缓查询，改为 1000ms 温和延后重排，避免关闭弹窗后永久停更。
-      if (view.working && typeof setTimeout === "function") {
-        view.timer = setTimeout(poll, 1000);
+      // 弹窗开启期间暂缓查询，标记延迟恢复并温和延后 1000ms 重排，避免关闭弹窗后永久停更。
+      view.pendingResume = true;
+      if (view.working) {
+        view.timer = scheduleTimer(poll, 1000);
       }
       return;
     }
+    view.inFlight = true;
+    view.pendingResume = false;
     try {
       let r = await call("indexStatus", undefined, session);
       if (!view.current()) return;
@@ -2352,95 +2407,112 @@ function refreshSettingsStatus(opts) {
         await waitMs(450);
         if (!view.current()) return;
         if (stoppingHere.has(session) || retryingHere.has(session)) throw Error("状态不可用");
+        if (modal) {
+          view.pendingResume = true;
+          if (view.working) view.timer = scheduleTimer(poll, 1000);
+          return;
+        }
         r = await call("indexStatus", undefined, session);
         if (!view.current()) return;
       }
       if (r?.reason !== undefined) throw Error("状态不可用");
       if (isTransientUnavailable(r) && view.working) {
         view.transientCount++;
-        if (view.transientCount < 3 && view.current() && typeof setTimeout === "function") {
-          view.timer = setTimeout(poll, 600);
+        if (view.transientCount < 3 && view.current()) {
+          cancelTimer(view.timer);
+          view.timer = scheduleTimer(poll, 600);
           return;
         }
       }
       applyStatus(r, true);
     } catch {
       view.working = false;
-      if (view.current()) {
-        const fallback = buildPrivacyState(null, settings.migration);
-        setBadge(fallback.badge, fallback.badgeClass);
-        status.textContent = fallback.summary;
-        const actionsChanged = view.lastActionsHtml !== fallback.actionsHtml;
-        if (actionsEl && actionsChanged) {
-          actionsEl.innerHTML = fallback.actionsHtml;
-          view.lastActionsHtml = fallback.actionsHtml;
-        }
-        if (detailsBody) detailsBody.innerHTML = fallback.detailLines;
-        if (actionsChanged) bindRebuildControl("settingsRebuild");
-      }
+      if (view.current()) renderFallback(false);
+    } finally {
+      view.inFlight = false;
     }
+  };
+
+  const runInitial = (reqArg) => {
+    if (view.inFlight) return Promise.resolve();
+    view.inFlight = true;
+    view.initialPending = true;
+    view.pendingResume = false;
+    return call("indexStatus", reqArg, reqArg === undefined ? session : undefined)
+      .then(async (r) => {
+        if (!view.current()) return;
+        // 首载最多 2 次 450ms 短退避重试；每次等待后复查视图有效性及弹窗状态。
+        while (updatingIndex(r) || isTransientUnavailable(r)) {
+          const updating = updatingIndex(r);
+          if (
+            view.initialRetryCount >= 2 ||
+            stoppingHere.has(session) ||
+            retryingHere.has(session)
+          ) {
+            if (updating) throw Error("状态不可用");
+            break;
+          }
+          setBadge("核对中", "badge-info");
+          status.textContent = updating ? "索引正在切换，请稍候…" : "正在核对本库索引状态…";
+          view.initialRetryCount++;
+          await waitMs(450);
+          if (!view.current()) return;
+          if (stoppingHere.has(session) || retryingHere.has(session)) throw Error("状态不可用");
+          if (modal) {
+            view.pendingResume = true;
+            return;
+          }
+          r = await call("indexStatus", undefined, session);
+          if (!view.current()) return;
+        }
+        if (r?.reason !== undefined) throw Error("状态不可用");
+        view.initialPending = false;
+        view.pendingResume = false;
+        applyStatus(r, false);
+      })
+      .catch(() => {
+        view.initialPending = false;
+        view.pendingResume = false;
+        if (view.current()) renderFallback(true);
+        if (
+          !modal &&
+          typeof pendingLibErrorScroll === "boolean" &&
+          pendingLibErrorScroll &&
+          typeof revealSettingsLibError === "function"
+        ) {
+          pendingLibErrorScroll = false;
+          revealSettingsLibError();
+        }
+      })
+      .finally(() => {
+        view.inFlight = false;
+      });
   };
 
   view.resumePoll = () => {
     if (
       !view.current() ||
-      !view.working ||
+      view.inFlight ||
       modal ||
       stoppingHere.has(session) ||
       retryingHere.has(session)
     ) {
       return;
     }
-    if (view.timer !== null) {
-      if (typeof clearTimeout === "function") clearTimeout(view.timer);
-      view.timer = null;
+    if (view.initialPending && view.pendingResume) {
+      view.pendingResume = false;
+      cancelTimer(view.timer);
+      void runInitial(undefined);
+      return;
     }
+    if (!view.working) return;
+    view.pendingResume = false;
+    cancelTimer(view.timer);
     poll();
   };
 
   const initialArg = opts?.recover === true ? { recover: true } : undefined;
-  return call("indexStatus", initialArg)
-    .then(async (r) => {
-      if (!view.current()) return;
-      for (let count = 0; updatingIndex(r) || isTransientUnavailable(r); count++) {
-        const updating = updatingIndex(r);
-        if (count >= 2 || stoppingHere.has(session) || retryingHere.has(session)) {
-          if (updating) throw Error("状态不可用");
-          break;
-        }
-        setBadge("核对中", "badge-info");
-        status.textContent = updating ? "索引正在切换，请稍候…" : "正在核对本库索引状态…";
-        await waitMs(450);
-        if (!view.current()) return;
-        if (stoppingHere.has(session) || retryingHere.has(session)) throw Error("状态不可用");
-        r = await call("indexStatus", undefined, session);
-        if (!view.current()) return;
-      }
-      if (r?.reason !== undefined) throw Error("状态不可用");
-      applyStatus(r, false);
-    })
-    .catch(() => {
-      if (view.current()) {
-        const fallback = buildPrivacyState(null, settings.migration);
-        setBadge(fallback.badge, fallback.badgeClass);
-        status.textContent = fallback.summary;
-        if (actionsEl) {
-          actionsEl.innerHTML = fallback.actionsHtml;
-          view.lastActionsHtml = fallback.actionsHtml;
-        }
-        if (detailsBody) detailsBody.innerHTML = fallback.detailLines;
-        bindRebuildControl("settingsRebuild");
-      }
-      if (
-        !modal &&
-        typeof pendingLibErrorScroll === "boolean" &&
-        pendingLibErrorScroll &&
-        typeof revealSettingsLibError === "function"
-      ) {
-        pendingLibErrorScroll = false;
-        revealSettingsLibError();
-      }
-    });
+  return runInitial(initialArg);
 }
 
 function go(v, h = 0) {

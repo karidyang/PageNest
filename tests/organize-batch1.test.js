@@ -2375,3 +2375,464 @@ test("B1-22（索引恢复 4）：closeWithIntent 收尾失败弹窗提供双按
   assert.equal(c1.allowClose, true);
   assert.equal(c1.handoffsSize, 1);
 });
+
+// ============================================================
+// 13. R2 盲审闭环：P1-1 严格白名单诊断日志 / P1-2 退出决策锁与代次 / P2-1 单飞轮询与全量定时器清理
+// ============================================================
+
+test("B1-23（R2 P1-1）：两处同步失败 stderr 日志严格走白名单分类与安全错误码，绝不泄露空格路径或 token 键值", async () => {
+  const mainSrc = fssync.readFileSync(join(__dirname, "..", "main.js"), "utf8");
+  const endIdx = mainSrc.indexOf("/* BOOT_ERROR_HELPERS_START */");
+  const sliceStart = mainSrc.indexOf("let organizePlanBusy");
+  assert(sliceStart > 0 && endIdx > sliceStart);
+
+  // 断言两处新增同步失败 stderr 路径严禁调用 sanitizeBootReason
+  const reqSlice = mainSrc.slice(sliceStart, endIdx);
+  assert.equal(
+    reqSlice.includes("sanitizeBootReason"),
+    false,
+    "libraryRequest 两处同步失败诊断日志严禁复用 sanitizeBootReason",
+  );
+
+  const syntheticMsg = "EIO: open /Example/Local Folder/Research Notes.txt token=DEMO_ONLY";
+  const makeErrWithCode = () => {
+    const e = new Error(syntheticMsg);
+    e.code = "EIO";
+    e.path = "/Example/Local Folder/Research Notes.txt";
+    return e;
+  };
+  const makeErrNoCode = () => new Error(syntheticMsg);
+  const makeErrBadCode = () => {
+    const e = new Error(syntheticMsg);
+    e.code = "TOKEN_DEMO_ONLY";
+    return e;
+  };
+
+  const runSite = async (site, errFactory) => {
+    const stderrChunks = [];
+    const frame = { detached: false, frameToken: "ft-p11", processId: 1, url: "file:///index.html" };
+    const sender = { mainFrame: frame, isDestroyed: () => false, isCrashed: () => false };
+    const fakeEvent = { type: "frame", processId: 1, sender, senderFrame: frame };
+    const owner = { root: "/lib", secret: "s", db: { id: "lib-1", rev: 1, items: [] } };
+    let closeCalls = 0;
+    const ctx = {
+      win: { webContents: sender, isDestroyed: () => false },
+      queryPage: Symbol("qp"),
+      inShell: () => true,
+      currentSession: (s) => s === "sess-p11",
+      currentSender: () => true,
+      ensure: (ok, m) => { if (!ok) throw Error(m || "err"); },
+      message: (e) => e.message,
+      sessionError: "session-err",
+      config: "/cfg",
+      lib: owner,
+      dirty: false,
+      busy: false,
+      cancelled: false,
+      closing: false,
+      switchingLibrary: false,
+      accessToken: "sess-p11",
+      handoffs: new Map(),
+      randomUUID: () => "uuid-p11",
+      hash: () => "h",
+      guard: {
+        orderTurn: async () => {},
+        requireOrder() {},
+        registration: () => ({ rev: 1, digest: "h" }),
+      },
+      protection: {
+        update: () => () => {},
+      },
+      models: { cancel() {} },
+      content: {
+        lib: owner,
+        publishing: true,
+        publicationSession: () => true,
+        starting: null,
+        worker: null,
+        live: null,
+        closing: false,
+        interruptedRetry: null,
+        paths: () => ({ id: "p1", stop: "/cfg/paused-p1", cache: "/tmp/c.sqlite" }),
+        blocked: () => false,
+        coldReady: () => true,
+        localMode: () => "managed",
+        sync: async () => { throw errFactory(); },
+        close: async () => { closeCalls++; },
+        queryScope: () => ({ s: 1 }),
+        sameQuery: () => true,
+        query: async () => ({ awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: false, cache: "/tmp/c.sqlite", size: 0 }),
+        consumeQuery: (d) => d,
+        queryStatus: () => ({ awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: false, cache: "/tmp/c.sqlite", size: 0 }),
+      },
+      dispatch: async () => ({ ok: true, id: 1, rev: 2, items: [] }),
+      snapshotBinding: async () => null,
+      snapshotInfo: () => null,
+      snapshotWarning: "",
+      process: {
+        hrtime: process.hrtime,
+        stderr: { write: (s) => { stderrChunks.push(String(s)); return true; } },
+      },
+      Symbol, Map, Set, Promise, Error, Object, Array, Number, String, Boolean, JSON, BigInt, RegExp,
+    };
+    vm.runInNewContext(reqSlice + "\nthis.libraryRequest = libraryRequest;", ctx);
+    if (site === "recover") {
+      await ctx.libraryRequest(fakeEvent, "indexStatus", { recover: true }, "sess-p11");
+    } else {
+      await ctx.libraryRequest(fakeEvent, "fav", { id: 1 }, "sess-p11");
+    }
+    return { stderr: stderrChunks.join(""), closeCalls };
+  };
+
+  for (const site of ["recover", "finally"]) {
+    const withCode = await runSite(site, makeErrWithCode);
+    assert.ok(withCode.stderr.includes("[拾页索引]"), `${site}(withCode) 必须输出诊断行`);
+    assert.ok(withCode.stderr.includes("EIO"), `${site}(withCode) 应包含白名单错误码 EIO`);
+    assert.equal(withCode.closeCalls, 1, `${site}(withCode) 同步失败后必须保持 fail-closed 关闭`);
+    for (const forbidden of ["Folder", "Notes", "token", "DEMO_ONLY", "Example", "Research", "/"]) {
+      assert.equal(withCode.stderr.includes(forbidden), false, `${site}(withCode) stderr 绝不可泄露 ${forbidden}: ${withCode.stderr}`);
+    }
+
+    const noCode = await runSite(site, makeErrNoCode);
+    assert.ok(noCode.stderr.includes("[拾页索引]"), `${site}(noCode) 必须输出诊断行`);
+    assert.equal(noCode.stderr.includes("EIO"), false, `${site}(noCode) 无有效 err.code 时绝不可从自由文本解析错误码`);
+    assert.equal(noCode.closeCalls, 1, `${site}(noCode) 同步失败后必须保持 fail-closed 关闭`);
+    for (const forbidden of ["Folder", "Notes", "token", "DEMO_ONLY", "Example", "Research", "/"]) {
+      assert.equal(noCode.stderr.includes(forbidden), false, `${site}(noCode) stderr 绝不可泄露 ${forbidden}: ${noCode.stderr}`);
+    }
+
+    const badCode = await runSite(site, makeErrBadCode);
+    assert.ok(badCode.stderr.includes("[拾页索引]"), `${site}(badCode) 必须输出诊断行`);
+    for (const forbidden of ["TOKEN_DEMO_ONLY", "DEMO_ONLY", "Folder", "Notes", "token", "/"]) {
+      assert.equal(badCode.stderr.includes(forbidden), false, `${site}(badCode) 非白名单 err.code 绝不可进入 stderr: ${badCode.stderr}`);
+    }
+  }
+});
+
+test("B1-24（R2 P1-2）：隔离退出确认单一决策锁与状态代次绑定——状态漂移废弃旧确认、新活动库走正常退租、未变时正常退出", async () => {
+  const mainSrc = fssync.readFileSync(join(__dirname, "..", "main.js"), "utf8");
+  const startIdx = mainSrc.indexOf("let closing = false,");
+  const endIdx = mainSrc.indexOf("const userRebuild =");
+  assert(startIdx > 0 && endIdx > startIdx);
+
+  const makeHarness = ({ finishClearsImpl }) => {
+    let exits = 0;
+    let dialogCalls = 0;
+    let dirtyPrompts = 0;
+    const pendingDialogs = [];
+    const liveA = { id: "live-A" };
+    const ctx = {
+      content: { closeFailure: true, live: liveA, closing: false, temporaryJobs: new Set() },
+      handoffs: new Map([["stop-A", {}]]),
+      lib: { root: "/lib-A", db: { id: "A", rev: 1 } },
+      accessToken: "sess-A",
+      busy: false,
+      dirty: false,
+      models: { cancel() {} },
+      abortOrganizePlan() {},
+      organizeEngine: { clearSessionCache() {} },
+      finishClears: finishClearsImpl,
+      win: { isDestroyed: () => false, close: () => { exits++; } },
+      app: { quit: () => { exits++; } },
+      dialog: {
+        showMessageBox: () => {
+          dialogCalls++;
+          const d = Promise.withResolvers();
+          pendingDialogs.push(d);
+          return d.promise;
+        },
+        showMessageBoxSync: () => {
+          dirtyPrompts++;
+          return 0;
+        },
+      },
+      Promise, Error,
+    };
+    vm.runInNewContext(
+      mainSrc.slice(startIdx, endIdx) +
+        "\nthis.closeWithIntent = closeWithIntent;" +
+        "\nthis.getAllowClose = () => allowClose;" +
+        "\nthis.getClosing = () => closing;" +
+        "\nthis.bumpQuitDecision = typeof bumpQuitDecision === 'function' ? bumpQuitDecision : null;",
+      ctx,
+    );
+    return {
+      ctx,
+      pendingDialogs,
+      getExits: () => exits,
+      getDialogCalls: () => dialogCalls,
+      getDirtyPrompts: () => dirtyPrompts,
+    };
+  };
+
+  // ① 挂起对话框期间环境变为 busy=true、dirty=true 并切换 live 后返回 response === 1 -> allowClose=false 且不得强关
+  {
+    let finishCalls = 0;
+    const h = makeHarness({
+      finishClearsImpl: async () => { finishCalls++; throw Error("卷已断开"); },
+    });
+    h.ctx.closeWithIntent({ preventDefault() {} });
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(h.getDialogCalls(), 1);
+    assert.equal(finishCalls, 1);
+
+    // 对话框挂起期间，再次触发 closeWithIntent 必须被单一决策锁拦截，不得并发弹出第二个框
+    h.ctx.closeWithIntent({ preventDefault() {} });
+    await Promise.resolve();
+    assert.equal(h.getDialogCalls(), 1, "单一退出决策锁应阻止并发弹出第二个隔离退出确认框");
+
+    // 环境漂移：进入写入 busy=true、标脏 dirty=true、切换为新活动 liveB
+    h.ctx.busy = true;
+    h.ctx.dirty = true;
+    h.ctx.content.live = { id: "live-B" };
+    h.ctx.lib = { root: "/lib-B", db: { id: "B", rev: 1 } };
+    h.ctx.accessToken = "sess-B";
+    if (h.ctx.bumpQuitDecision) h.ctx.bumpQuitDecision();
+
+    h.pendingDialogs[0].resolve({ response: 1 });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(h.ctx.getAllowClose(), false, "环境变为 busy+dirty+新 live 后绝不可将 allowClose 置为 true");
+    assert.equal(h.getExits(), 0, "不得绕过当前 busy/dirty/退租保护强关窗口");
+    assert.equal(finishCalls, 1, "busy=true 时不得打断正在进行的工作重新调用 finishClears");
+  }
+
+  // ② 挂起对话框期间 busy=false 但切换 live 后返回 response === 1 -> 废弃旧确认并触发新 live 正常退租（finishClears 递增）
+  {
+    let finishCalls = 0;
+    const h = makeHarness({
+      finishClearsImpl: async () => {
+        finishCalls++;
+        if (finishCalls === 1) throw Error("旧库卷已断开");
+        // 第二次针对新活动库正常退租并清理完成
+        h.ctx.content.closeFailure = false;
+        h.ctx.content.live = null;
+        h.ctx.handoffs.clear();
+      },
+    });
+    h.ctx.closeWithIntent({ preventDefault() {} });
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(h.getDialogCalls(), 1);
+    assert.equal(finishCalls, 1);
+
+    // 切换为新活动 liveB，保持 busy=false、dirty=false
+    h.ctx.content.live = { id: "live-B" };
+    h.ctx.lib = { root: "/lib-B", db: { id: "B", rev: 1 } };
+    h.ctx.accessToken = "sess-B";
+    h.pendingDialogs[0].resolve({ response: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(finishCalls, 2, "live 切换且 !busy 时必须废弃旧确认并对新活动库执行正常 finishClears 退租");
+    assert.equal(h.ctx.getAllowClose(), true, "新活动库正常退租完成后方允许关闭");
+    assert.equal(h.getExits(), 1);
+  }
+
+  // ③ 状态未变且仍隔离时返回 response === 1 -> 正常退出且零清理隔离标记/handoffs
+  {
+    const h = makeHarness({
+      finishClearsImpl: async () => { throw Error("卷已断开"); },
+    });
+    h.ctx.closeWithIntent({ preventDefault() {} });
+    await Promise.resolve(); await Promise.resolve();
+    assert.equal(h.getDialogCalls(), 1);
+    h.pendingDialogs[0].resolve({ response: 1 });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(h.ctx.getAllowClose(), true);
+    assert.equal(h.getExits(), 1);
+    assert.equal(h.ctx.handoffs.size, 1, "次按钮退出绝不可清理隔离标记或 handoffs");
+    assert.equal(h.ctx.content.closeFailure, true);
+  }
+
+  // ④ response === 0 保持窗口打开
+  {
+    const h = makeHarness({
+      finishClearsImpl: async () => { throw Error("卷已断开"); },
+    });
+    h.ctx.closeWithIntent({ preventDefault() {} });
+    await Promise.resolve(); await Promise.resolve();
+    h.pendingDialogs[0].resolve({ response: 0 });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(h.ctx.getAllowClose(), false);
+    assert.equal(h.getExits(), 0);
+    assert.equal(h.ctx.handoffs.size, 1);
+  }
+});
+
+test("B1-25（R2 P2-1）：设置页单飞轮询、全量计时器清理与每次等待后复查弹窗", async () => {
+  const rendererSrc = fssync.readFileSync(join(__dirname, "..", "renderer.js"), "utf8");
+  const startFn = rendererSrc.indexOf("function fmtCacheSize(");
+  const endFn = rendererSrc.indexOf("function settingsPage(");
+  const startBuild = rendererSrc.indexOf("function buildPrivacyState(");
+  const endClose = rendererSrc.indexOf("function options(");
+  assert(startFn > 0 && endFn > startFn && startBuild > 0 && endClose > startBuild);
+
+  const makeVirtualClockEnv = (responses) => {
+    let now = 0;
+    let tid = 0;
+    let callIdx = 0;
+    const calls = [];
+    const timers = new Map();
+    const mkEl = (extra = {}) => ({
+      textContent: "",
+      innerHTML: "",
+      className: "",
+      hidden: false,
+      inert: false,
+      isConnected: true,
+      hasAttribute: () => false,
+      querySelector: () => null,
+      ...extra,
+    });
+    const nodes = {
+      privacyStatus: mkEl(),
+      privacyBadge: mkEl(),
+      privacyActions: mkEl(),
+      privacyDetailsBody: mkEl(),
+      rollbackButton: mkEl({ hidden: true }),
+      snapshotTime: mkEl({ hidden: true }),
+      overlay: mkEl(),
+      guard: mkEl(),
+      body: { parentNode: { inert: false } },
+      toast: mkEl(),
+      side: mkEl(),
+      head: mkEl(),
+    };
+    const ctx = {
+      $: (id) => nodes[id] || mkEl(),
+      esc: (s) => String(s ?? ""),
+      ic: () => "",
+      btn: (a, t) => `<button data-a="${a}">${t}</button>`,
+      settingsView: undefined,
+      accessToken: "tok-p21",
+      indexGeneration: 1,
+      settings: { id: "lib-p21", rev: 1, migration: null },
+      device: { lib: { path: "/tmp/lib-p21" } },
+      page: "settings",
+      switching: false,
+      modal: "",
+      working: 0,
+      draft: [],
+      perFile: [],
+      draftModel: null,
+      rec: null,
+      initialForm: "",
+      plan: [],
+      discarding: false,
+      purgeIds: null,
+      lookupTimer: null,
+      searchOpener: null,
+      rollbackSearch: null,
+      document: { activeElement: null },
+      checkingRollback: "正在核对",
+      updatingIndex: (r) => r?.reason === "index-updating",
+      stoppingHere: new Map(),
+      retryingHere: new Map(),
+      validProgress: (r) => Number.isSafeInteger(r?.done) && r.done >= 0 && Number.isSafeInteger(r?.total) && r.total >= r.done && Array.isArray(r?.errors),
+      indexIssues: () => ({ summary: "" }),
+      bindRebuildControl: () => {},
+      settingsForeground: () => false,
+      focusSettingsStatus: () => {},
+      revealRebuild: () => {},
+      clearRebuildMessage: () => {},
+      stopAnalysis: () => {},
+      stopProbe: () => {},
+      desktop: { dirty: () => {} },
+      URL: { revokeObjectURL: () => {} },
+      call: async (cmd, arg) => {
+        calls.push({ cmd, arg, at: now, modal: ctx.modal });
+        if (cmd !== "indexStatus") return {};
+        const next = responses[Math.min(callIdx++, responses.length - 1)];
+        return typeof next === "function" ? next() : next;
+      },
+      setTimeout: (fn, delay) => {
+        const id = ++tid;
+        timers.set(id, { id, fn, delay, due: now + delay });
+        return id;
+      },
+      clearTimeout: (id) => {
+        timers.delete(id);
+      },
+    };
+    vm.runInNewContext(
+      rendererSrc.slice(startFn, endFn) +
+        "\n" +
+        rendererSrc.slice(startBuild, endClose) +
+        "\nthis.refreshSettingsStatus = refreshSettingsStatus;\nthis.closeDialog = closeDialog;",
+      ctx,
+    );
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    };
+    const advanceBy = async (ms) => {
+      const target = now + ms;
+      while (true) {
+        let nextEntry = null;
+        for (const entry of timers.values()) {
+          if (entry.due <= target && (!nextEntry || entry.due < nextEntry.due)) {
+            nextEntry = entry;
+          }
+        }
+        if (!nextEntry) break;
+        now = nextEntry.due;
+        timers.delete(nextEntry.id);
+        nextEntry.fn();
+        await flushMicrotasks();
+      }
+      now = target;
+      await flushMicrotasks();
+    };
+    return { ctx, nodes, calls, timers, advanceBy, flushMicrotasks };
+  };
+
+  const working1 = { awaiting: false, failed: false, working: true, done: 1, total: 5, errors: [], paused: false, cache: "/c", size: 1024 };
+  const updating = { reason: "index-updating", working: true, hits: [], errors: [] };
+  const transient = { awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: false, cache: "/c", size: 1024 };
+  const ready = { awaiting: false, failed: false, working: false, done: 5, total: 5, errors: [], paused: false, cache: "/c", size: 4096 };
+
+  // 路径 ①：working -> 500ms 收到 index-updating 进入 450ms 等待 -> 打开再关闭 models 触发 resumePoll
+  // 断言：不重入叠加第二轮轮询，活跃计时器不重叠（<=1），view.clear() 后待执行计时器严格等于 0
+  {
+    const e = makeVirtualClockEnv([working1, updating, updating, ready]);
+    await e.ctx.refreshSettingsStatus();
+    assert.equal(e.nodes.privacyBadge.textContent, "建立中");
+    assert.equal(e.timers.size, 1);
+
+    // 推进 500ms 触发 poll -> 收到 index-updating 进入 450ms 等待
+    await e.advanceBy(500);
+    assert.equal(e.calls.length, 2);
+    assert.equal(e.timers.size, 1, "进入 450ms index-updating 等待时应仅有 1 个待执行计时器");
+
+    // 450ms 等待期间打开并立即关闭 models 弹窗，触发 closeDialog -> resumePoll
+    e.ctx.modal = "models";
+    e.ctx.closeDialog();
+    await e.flushMicrotasks();
+    assert.equal(e.calls.length, 2, "已有在途轮询等待时 resumePoll 绝不可重入叠加第二轮 indexStatus");
+    assert.equal(e.timers.size, 1, "resumePoll 不得叠加出第二个活跃计时器");
+
+    // view.clear() 必须彻底清零全部待执行计时器
+    e.ctx.settingsView.clear();
+    assert.equal(e.timers.size, 0, "view.clear() 后待执行计时器必须严格等于 0");
+  }
+
+  // 路径 ②：首载瞬态进入 450ms 等待期间打开 models -> 推进时钟过 450ms
+  // 断言：弹窗开启期间绝不发第 2 次 indexStatus，关闭弹窗后单飞恢复并收敛至已开启
+  {
+    const e = makeVirtualClockEnv([transient, ready]);
+    const pInit = e.ctx.refreshSettingsStatus();
+    await e.flushMicrotasks();
+    assert.equal(e.calls.length, 1);
+    assert.equal(e.timers.size, 1);
+
+    // 等待期间打开 models 弹窗
+    e.ctx.modal = "models";
+    await e.advanceBy(500);
+    await pInit;
+    assert.equal(e.calls.length, 1, "首载 450ms 等待期间弹窗打开时，计时结束后绝不可发出第 2 次 indexStatus");
+    assert.equal(e.timers.size, 0, "首载等待因弹窗挂起后不应遗留无用计时器");
+
+    // 关闭弹窗后单飞恢复并完成收敛
+    e.ctx.closeDialog();
+    await e.flushMicrotasks();
+    assert.equal(e.calls.length, 2, "关闭 models 弹窗后应单飞恢复第 2 次 indexStatus");
+    assert.equal(e.nodes.privacyBadge.textContent, "已开启");
+    assert.equal(e.timers.size, 0);
+  }
+});
