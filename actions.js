@@ -2221,6 +2221,32 @@ function issueAdvice(e, cat, reason) {
   }
   return reason;
 }
+function formatIndexElapsed(ms) {
+  const sec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  if (sec < 60) return "已用 " + sec + " 秒";
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return "已用 " + min + " 分 " + (rem < 10 ? "0" : "") + rem + " 秒";
+}
+function formatIndexProgress(r, elapsedMs) {
+  if (!r || r.working !== true || r.failed || r.paused || r.awaiting || r.residual) return "";
+  const done = Number.isSafeInteger(r.done) && r.done >= 0 ? r.done : 0;
+  const total = Number.isSafeInteger(r.total) && r.total >= done ? r.total : 0;
+  const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((done * 100) / total))) : 0;
+  const elapsed = Number.isFinite(elapsedMs) && elapsedMs >= 0 ? formatIndexElapsed(elapsedMs) : "";
+  return (
+    '<div class="privacy-progress" id="privacyProgress">' +
+    '<div class="privacy-progress-meta">' +
+    '<span class="privacy-progress-pct" id="privacyProgressPct">进度 ' + pct + '%（' + done + '/' + total + '）</span>' +
+    (elapsed ? '<span class="privacy-progress-elapsed" id="privacyProgressElapsed">' + elapsed + '</span>' : "") +
+    '</div>' +
+    '<div class="privacy-progress-track" role="progressbar" aria-label="全文索引建立进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '">' +
+    '<div class="privacy-progress-fill" style="width:' + pct + '%"></div>' +
+    '</div>' +
+    '<p class="small privacy-progress-tip">纯文本与文档会快速完成，扫描件与图片识别耗时较长，可继续正常使用应用</p>' +
+    '</div>'
+  );
+}
 function renderIndexIssuesHtml(errors, opts = {}) {
   const safeEsc =
     typeof esc === "function"

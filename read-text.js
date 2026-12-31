@@ -140,6 +140,152 @@ async function native(file, signal, access) {
   }
 }
 
+const IDLE_WORKER_MS = 5000;
+// 常驻单槽 Worker：仅首次加载并预编译 extract.bundle.js / extract.js；每项任务在独立局部作用域运行，
+// 保持原有 workerData/parentPort 契约与 160MB 堆限，任何异常/取消/超时均由宿主立即 terminate 并重建。
+const RUNNER_SOURCE = `"use strict";
+const fs = require("node:fs");
+const vm = require("node:vm");
+const path = require("node:path");
+const Module = require("node:module");
+const wt = require("node:worker_threads");
+const entry = wt.workerData.entry;
+const dir = path.dirname(entry);
+const baseRequire = Module.createRequire(entry);
+const compiled = new vm.Script(Module.wrap(fs.readFileSync(entry, "utf8")), { filename: entry });
+const runner = compiled.runInThisContext();
+wt.parentPort.on("message", (job) => {
+  let sent = false;
+  const reply = (payload) => {
+    if (sent) return;
+    sent = true;
+    wt.parentPort.postMessage({ id: job.id, payload });
+  };
+  const jobMod = { exports: {} };
+  const jobRequire = (id) => {
+    if (id === "node:worker_threads" || id === "worker_threads") {
+      return { ...wt, workerData: job.data, parentPort: { postMessage: reply } };
+    }
+    return baseRequire(id);
+  };
+  try {
+    runner(jobMod.exports, jobRequire, jobMod, entry, dir);
+  } catch (err) {
+    reply({ sourceUnknown: "worker", error: err?.message || "解析失败或内存不足" });
+  }
+});
+`;
+
+const supportsPersistentWorker =
+  typeof Worker === "function" &&
+  typeof Worker.prototype?.postMessage === "function" &&
+  typeof Worker.prototype?.terminate === "function";
+
+let extractSlot = null;
+
+function disposeExtractSlot(slot) {
+  if (!slot) return;
+  if (slot.idleTimer) {
+    clearTimeout(slot.idleTimer);
+    slot.idleTimer = null;
+  }
+  if (extractSlot === slot) extractSlot = null;
+  try {
+    slot.worker.terminate().catch(() => {});
+  } catch {}
+}
+
+function parkExtractSlot(slot) {
+  if (extractSlot !== slot) return;
+  slot.busy = false;
+  if (slot.idleTimer) clearTimeout(slot.idleTimer);
+  slot.idleTimer = setTimeout(() => {
+    if (extractSlot === slot && !slot.busy) disposeExtractSlot(slot);
+  }, IDLE_WORKER_MS);
+  if (typeof slot.idleTimer.unref === "function") slot.idleTimer.unref();
+  if (typeof slot.worker.unref === "function") slot.worker.unref();
+}
+
+function runOneShotDocumentWorker(entry, file, ext, signal, expected, access, deadline, timeout, failed) {
+  return new Promise(resolve => {
+    const worker = new Worker(entry, {
+      workerData: { file, ext, expected },
+      resourceLimits: { maxOldGenerationSizeMb: 160 },
+    });
+    // 首答锁定结果，真正 exit 才允许上层删除临时件。终止请求和错误通知均不能代替等退。
+    let answer, timer, stopping = false, broken = false;
+    function disarm() {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    function stop() {
+      if (stopping) return;
+      stopping = true;
+      disarm();
+      try { worker.terminate().catch(() => { broken = true; }); }
+      catch { broken = true; }
+    }
+    const abort = () => {
+      answer = { sourceUnknown: "cancel", error: "解析已取消" };
+      stop();
+    };
+    function arm(delay) {
+      const pending = setTimeout(() => access.later(() => {
+        // 已撤销或替换的回调不能再停止任务，核权期间也可能同步取消。
+        if (timer !== pending) return;
+        if (answer) return stop();
+        const current = access.current();
+        if (timer !== pending) return;
+        // 定时器可能早醒。只续等原截止前的余量，首答仍按到达时刻判定。
+        const left = deadline - performance.now();
+        if (current && left > 0) return arm(left);
+        answer = current ? timeout : lost;
+        stop();
+      }), Math.max(1, Math.ceil(delay)));
+      timer = pending;
+    }
+    arm(deadline - performance.now());
+    worker.on("message", result => {
+      if (answer) return;
+      const at = performance.now();
+      access.later(() => {
+      if (answer) return;
+      if (!access.current()) {
+        answer = lost;
+        stop();
+      } else if (!result?.sourceFailed && at >= deadline) {
+        answer = timeout;
+        stop();
+      } else {
+        disarm();
+        answer = result || failed;
+      }
+      });
+    });
+    const fail = () => {
+      broken = true;
+      access.later(() => {
+        if (!access.current()) answer = lost;
+        answer ??= failed;
+      });
+    };
+    worker.on("error", fail);
+    worker.on("messageerror", () => { fail(); stop(); });
+    worker.once("exit", code => {
+      disarm();
+      signal?.removeEventListener("abort", abort);
+      access.later(() => {
+      if (!access.current()) answer = lost;
+      if (!answer || ((code !== 0 || broken) && !answer.sourceUnknown && !answer.sourceFailed))
+        answer = failed;
+      resolve(answer);
+      });
+    });
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+  });
+}
+
 function documentText(file, ext, signal, expected, access) {
   const deadline = performance.now() + 20000;
   const entry = join(__dirname, fs.existsSync(join(__dirname, "extract.bundle.js"))
@@ -148,36 +294,79 @@ function documentText(file, ext, signal, expected, access) {
   const failed = { sourceUnknown: "worker", error: "解析失败或内存不足" };
   return access.begin(() => {
     if (performance.now() >= deadline) return timeout;
-    return new Promise(resolve => {
-      const worker = new Worker(entry, {
-        workerData: { file, ext, expected },
+    if (!supportsPersistentWorker || (extractSlot && extractSlot.busy)) {
+      return runOneShotDocumentWorker(entry, file, ext, signal, expected, access, deadline, timeout, failed);
+    }
+    if (extractSlot && extractSlot.entry !== entry) {
+      disposeExtractSlot(extractSlot);
+    }
+    if (!extractSlot) {
+      const worker = new Worker(RUNNER_SOURCE, {
+        eval: true,
+        workerData: { entry },
         resourceLimits: { maxOldGenerationSizeMb: 160 },
       });
-      // 首答锁定结果，真正 exit 才允许上层删除临时件。终止请求和错误通知均不能代替等退。
-      let answer, timer, stopping = false, broken = false;
+      const created = { worker, entry, busy: false, idleTimer: null, nextId: 1 };
+      worker.once("exit", () => {
+        if (extractSlot === created) {
+          if (created.idleTimer) clearTimeout(created.idleTimer);
+          created.idleTimer = null;
+          extractSlot = null;
+        }
+      });
+      extractSlot = created;
+    }
+    const slot = extractSlot;
+    const worker = slot.worker;
+    if (slot.idleTimer) {
+      clearTimeout(slot.idleTimer);
+      slot.idleTimer = null;
+    }
+    slot.busy = true;
+    if (typeof worker.ref === "function") worker.ref();
+    const jobId = slot.nextId++;
+
+    return new Promise(resolve => {
+      let answer, timer, stopping = false, terminatedByHost = false, broken = false, settled = false;
       function disarm() {
         clearTimeout(timer);
         timer = undefined;
       }
-      function stop() {
+      function detach() {
+        disarm();
+        signal?.removeEventListener("abort", abort);
+        worker.off("message", onMessage);
+        worker.off("error", onError);
+        worker.off("messageerror", onMessageError);
+        worker.off("exit", onExit);
+      }
+      function finishReusable(res) {
+        if (settled) return;
+        settled = true;
+        detach();
+        parkExtractSlot(slot);
+        resolve(res);
+      }
+      function stop(hostClean = false) {
         if (stopping) return;
         stopping = true;
+        if (hostClean) terminatedByHost = true;
         disarm();
+        if (extractSlot === slot) extractSlot = null;
         try { worker.terminate().catch(() => { broken = true; }); }
         catch { broken = true; }
       }
       const abort = () => {
+        if (settled) return;
         answer = { sourceUnknown: "cancel", error: "解析已取消" };
         stop();
       };
       function arm(delay) {
         const pending = setTimeout(() => access.later(() => {
-          // 已撤销或替换的回调不能再停止任务，核权期间也可能同步取消。
-          if (timer !== pending) return;
+          if (settled || timer !== pending) return;
           if (answer) return stop();
           const current = access.current();
-          if (timer !== pending) return;
-          // 定时器可能早醒。只续等原截止前的余量，首答仍按到达时刻判定。
+          if (settled || timer !== pending) return;
           const left = deadline - performance.now();
           if (current && left > 0) return arm(left);
           answer = current ? timeout : lost;
@@ -185,45 +374,68 @@ function documentText(file, ext, signal, expected, access) {
         }), Math.max(1, Math.ceil(delay)));
         timer = pending;
       }
-      arm(deadline - performance.now());
-      worker.on("message", result => {
-        if (answer) return;
+      function onMessage(msg) {
+        if (settled || answer || !msg || msg.id !== jobId) return;
+        const result = msg.payload;
         const at = performance.now();
         access.later(() => {
-        if (answer) return;
-        if (!access.current()) {
-          answer = lost;
-          stop();
-        } else if (!result?.sourceFailed && at >= deadline) {
-          answer = timeout;
-          stop();
-        } else {
-          disarm();
-          answer = result || failed;
-        }
+          if (settled || answer) return;
+          if (!access.current()) {
+            answer = lost;
+            stop();
+          } else if (!result?.sourceFailed && at >= deadline) {
+            answer = timeout;
+            stop();
+          } else if (!result || result.error || result.sourceFailed || result.sourceUnknown) {
+            // 任何解析报错、超限或读取失效都立即销毁并等待 Worker 真实退出，保持隔离边界与临时件清理安全。
+            disarm();
+            answer = result || failed;
+            stop(Boolean(result));
+          } else {
+            finishReusable(result);
+          }
         });
-      });
-      const fail = () => {
+      }
+      function onError() {
+        if (settled) return;
         broken = true;
         access.later(() => {
+          if (settled) return;
           if (!access.current()) answer = lost;
           answer ??= failed;
+          stop();
         });
-      };
-      worker.on("error", fail);
-      worker.on("messageerror", () => { fail(); stop(); });
-      worker.once("exit", code => {
-        disarm();
-        signal?.removeEventListener("abort", abort);
+      }
+      function onMessageError() {
+        onError();
+      }
+      function onExit(code) {
+        if (settled) return;
+        settled = true;
+        detach();
+        if (extractSlot === slot) extractSlot = null;
         access.later(() => {
-        if (!access.current()) answer = lost;
-        if (!answer || ((code !== 0 || broken) && !answer.sourceUnknown && !answer.sourceFailed))
-          answer = failed;
-        resolve(answer);
+          if (!access.current()) answer = lost;
+          if (!answer || (((code !== 0 && !terminatedByHost) || broken) && !answer.sourceUnknown && !answer.sourceFailed))
+            answer = failed;
+          resolve(answer);
         });
-      });
+      }
+      arm(deadline - performance.now());
+      worker.on("message", onMessage);
+      worker.on("error", onError);
+      worker.on("messageerror", onMessageError);
+      worker.once("exit", onExit);
       signal?.addEventListener("abort", abort, { once: true });
-      if (signal?.aborted) abort();
+      if (signal?.aborted) {
+        abort();
+        return;
+      }
+      try {
+        worker.postMessage({ id: jobId, data: { file, ext, expected } });
+      } catch {
+        onError();
+      }
     });
   });
 }

@@ -2958,6 +2958,49 @@ summary::-webkit-details-marker {
   margin: 8px 0 0;
   line-height: 1.5;
 }
+.privacy-progress-wrap {
+  margin-top: 8px;
+}
+.privacy-progress {
+  padding: 8px 10px;
+  border: 1px solid #d9e7f8;
+  border-radius: 8px;
+  background: #f5f9ff;
+}
+.privacy-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #1f3b5c;
+  margin-bottom: 6px;
+}
+.privacy-progress-pct {
+  font-weight: 600;
+}
+.privacy-progress-elapsed {
+  color: #526071;
+  font-variant-numeric: tabular-nums;
+}
+.privacy-progress-track {
+  height: 6px;
+  border-radius: 999px;
+  background: #dce8f8;
+  overflow: hidden;
+}
+.privacy-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #005fb8;
+  transition: width 0.25s ease;
+}
+.privacy-progress-tip {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: #526071;
+  line-height: 1.45;
+}
 .privacy-issues-wrap {
   margin-top: 8px;
 }

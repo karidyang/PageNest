@@ -1836,6 +1836,7 @@ function settingsPage() {
     '<section class="setcard privacy-card" id="privacyCard">' +
     '<div class="privacy-head"><h3>隐私与索引缓存</h3><span class="privacy-badge badge-muted" id="privacyBadge">核对中</span></div>' +
     '<p class="small privacy-summary" id="privacyStatus">正在核对本库索引状态…</p>' +
+    '<div class="privacy-progress-wrap" id="privacyProgressWrap" hidden></div>' +
     '<div class="privacy-issues-wrap" id="privacyIssuesWrap" hidden></div>' +
     '<div class="row privacy-actions" id="privacyActions"></div>' +
     '<small class="privacy-auth" id="settingsRebuild">' + indexAuthNotice + '</small>' +
@@ -2071,7 +2072,7 @@ function focusSettingsStatus(status) {
   if (document.activeElement === status) status.scrollIntoView({ block: "start" });
 }
 
-function buildPrivacyState(r, migration) {
+function buildPrivacyState(r, migration, elapsedMs) {
   const sizeNum = Number.isSafeInteger(r?.size) && r.size >= 0 ? r.size : 0;
   const sizeLabel = fmtCacheSize(sizeNum);
   const snapshot =
@@ -2107,7 +2108,8 @@ function buildPrivacyState(r, migration) {
     actionsHtml = '<button class="outline" data-a="refreshIndexStatus">重新核对</button>',
     hasRebuild = false,
     issuesHtml = "",
-    issuesCount = 0;
+    issuesCount = 0,
+    progressHtml = "";
 
   if (r && r.reason === undefined) {
     if (r.awaiting === true) {
@@ -2154,6 +2156,24 @@ function buildPrivacyState(r, migration) {
         badge = "建立中";
         badgeClass = "badge-info";
         summary = "正在为资料建立搜索索引 · 已完成 " + r.done + "/" + r.total + " 份 · 缓存 " + sizeLabel;
+        if (typeof formatIndexProgress === "function") {
+          progressHtml = formatIndexProgress(r, elapsedMs);
+        } else {
+          const pct = r.total > 0 ? Math.min(100, Math.max(0, Math.round((r.done * 100) / r.total))) : 0;
+          const sec = Number.isFinite(elapsedMs) && elapsedMs >= 0 ? Math.max(0, Math.floor(elapsedMs / 1000)) : -1;
+          const elStr = sec < 0 ? "" : (sec < 60 ? "已用 " + sec + " 秒" : "已用 " + Math.floor(sec / 60) + " 分 " + (sec % 60 < 10 ? "0" : "") + (sec % 60) + " 秒");
+          progressHtml =
+            '<div class="privacy-progress" id="privacyProgress">' +
+            '<div class="privacy-progress-meta">' +
+            '<span class="privacy-progress-pct" id="privacyProgressPct">进度 ' + pct + '%（' + r.done + '/' + r.total + '）</span>' +
+            (elStr ? '<span class="privacy-progress-elapsed" id="privacyProgressElapsed">' + elStr + '</span>' : "") +
+            '</div>' +
+            '<div class="privacy-progress-track" role="progressbar" aria-label="全文索引建立进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '">' +
+            '<div class="privacy-progress-fill" style="width:' + pct + '%"></div>' +
+            '</div>' +
+            '<p class="small privacy-progress-tip">纯文本与文档会快速完成，扫描件与图片识别耗时较长，可继续正常使用应用</p>' +
+            '</div>';
+        }
         actionsHtml =
           '<button class="outline" data-a="refreshIndexStatus">刷新进度</button>' +
           '<button class="outline danger" data-a="pauseIndex">停止并清空缓存</button>';
@@ -2202,7 +2222,7 @@ function buildPrivacyState(r, migration) {
     snapshotDetail ? '<p class="small" id="privacySnapshotDetail"><b>升级快照：</b>' + esc(snapshotDetail) + "</p>" : "",
   ].filter(Boolean).join("");
 
-  return { badge, badgeClass, summary, actionsHtml, hasRebuild, detailLines, snapshot, issuesHtml, issuesCount };
+  return { badge, badgeClass, summary, actionsHtml, hasRebuild, detailLines, snapshot, issuesHtml, issuesCount, progressHtml };
 }
 
 function isTransientUnavailable(r) {
@@ -2224,10 +2244,12 @@ function refreshSettingsStatus(opts) {
   const prevActionsHtml = preserveDom ? prevView.lastActionsHtml : null;
   const prevIssuesOpen = preserveDom ? !!prevView.issuesOpen : false;
   const prevIssuesHtml = preserveDom ? prevView.lastIssuesHtml : null;
+  const prevWorkingSince = preserveDom && prevView?.working ? (prevView.workingSince || 0) : 0;
   prevView?.clear?.(preserveDom ? { keepDom: true } : undefined);
   const status = $("privacyStatus");
   const badgeEl = $("privacyBadge");
   const actionsEl = $("privacyActions");
+  const progressWrap = $("privacyProgressWrap");
   const issuesWrap = $("privacyIssuesWrap");
   const detailsBody = $("privacyDetailsBody");
   const setBadge = (text, cls) => {
@@ -2270,6 +2292,8 @@ function refreshSettingsStatus(opts) {
     lastActionsHtml: prevActionsHtml,
     issuesOpen: prevIssuesOpen,
     lastIssuesHtml: prevIssuesHtml,
+    workingSince: prevWorkingSince,
+    lastProgressHtml: null,
     resumePoll: null,
     trackTimer: null,
     cancelTimer: null,
@@ -2311,6 +2335,8 @@ function refreshSettingsStatus(opts) {
       view.lastActionsHtml = null;
       view.lastIssuesHtml = null;
       view.issuesOpen = false;
+      view.workingSince = 0;
+      view.lastProgressHtml = null;
       view.timer = null;
       for (const waiter of Array.from(pendingWaiters)) waiter.cancel();
       pendingWaiters.clear();
@@ -2434,9 +2460,32 @@ function refreshSettingsStatus(opts) {
 
   const applyStatus = (r, silent) => {
     if (!isTransientUnavailable(r)) view.transientCount = 0;
-    const ui = buildPrivacyState(r, settings.migration);
+    const nowWorking = isWorking(r);
+    if (nowWorking) {
+      if (!view.workingSince) view.workingSince = Date.now();
+    } else {
+      view.workingSince = 0;
+    }
+    const elapsedMs = nowWorking && view.workingSince ? Math.max(0, Date.now() - view.workingSince) : 0;
+    const ui = buildPrivacyState(r, settings.migration, elapsedMs);
     setBadge(ui.badge, ui.badgeClass);
     status.textContent = ui.summary;
+    if (progressWrap) {
+      const nextProg = ui.progressHtml || "";
+      if (!nextProg) {
+        if (view.lastProgressHtml !== "") {
+          progressWrap.innerHTML = "";
+          view.lastProgressHtml = "";
+        }
+        progressWrap.hidden = true;
+      } else {
+        if (view.lastProgressHtml !== nextProg) {
+          progressWrap.innerHTML = nextProg;
+          view.lastProgressHtml = nextProg;
+        }
+        progressWrap.hidden = false;
+      }
+    }
     syncIssuesWrap(ui, silent || preserveDom);
     const actionsChanged = (!silent && !preserveDom) || view.lastActionsHtml !== ui.actionsHtml;
     if (actionsEl && actionsChanged) {
@@ -2487,9 +2536,15 @@ function refreshSettingsStatus(opts) {
   };
 
   const renderFallback = (initial) => {
+    view.workingSince = 0;
     const fallback = buildPrivacyState(null, settings.migration);
     setBadge(fallback.badge, fallback.badgeClass);
     status.textContent = fallback.summary;
+    if (progressWrap) {
+      progressWrap.innerHTML = "";
+      progressWrap.hidden = true;
+      view.lastProgressHtml = "";
+    }
     syncIssuesWrap(fallback, false);
     const actionsChanged = initial || view.lastActionsHtml !== fallback.actionsHtml;
     if (actionsEl && actionsChanged) {
