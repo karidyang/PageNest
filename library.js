@@ -602,7 +602,6 @@ function validate(db) {
         org &&
           typeof org === "object" &&
           Number.isInteger(org.projectIndex) &&
-          (org.projectName === undefined || typeof org.projectName === "string") &&
           Array.isArray(org.createdFolders) &&
           Array.isArray(org.items),
         "智能整理撤销记录错误",
@@ -611,6 +610,14 @@ function validate(db) {
   }
 }
 function envelope(db) {
+  if (
+    db?.undo?.kind === "auto-organize" &&
+    db.undo.organize &&
+    db.undo.organize.projectName !== undefined &&
+    typeof db.undo.organize.projectName !== "string"
+  ) {
+    db.undo.organize.projectName = "";
+  }
   validate(db);
   return { db, checksum: hash(JSON.stringify(db)) };
 }

@@ -105,19 +105,45 @@ test("UX1-1：library.js 写入 db.undo.organize.projectName 且校验向后兼�
       "applyAutoOrganize 必须持久化 projectName",
     );
 
-    // 历史兼容：删除 projectName 后重新校验并加载，不得报错
-    await lib.commit((db) => {
-      delete db.undo.organize.projectName;
-    });
-    const reopened = await Library.open(dir, "secret-ux1");
-    assert.equal(reopened.db.undo.organize.projectIndex, 0);
-    assert.equal(reopened.db.undo.organize.projectName, undefined);
+    // 历史兼容（P1-2）：undefined / null / 12345 / {} / [] 均可正常打开且保持清单校验一致，不阻断整库加载
+    const fsRaw = require("node:fs");
+    const { createHash } = require("node:crypto");
+    const sha256 = (s) => createHash("sha256").update(s).digest("hex");
+    for (const badVal of [undefined, null, 12345, {}, []]) {
+      const libJsonPath = path.join(dir, "library.json");
+      const raw = JSON.parse(fsRaw.readFileSync(libJsonPath, "utf8"));
+      if (badVal === undefined) delete raw.db.undo.organize.projectName;
+      else raw.db.undo.organize.projectName = badVal;
+      raw.checksum = sha256(JSON.stringify(raw.db));
+      fsRaw.writeFileSync(libJsonPath, JSON.stringify(raw));
 
-    // 非法非字符串 projectName 必须被 validate 拒绝
+      const reopened = await Library.open(dir, "secret-ux1");
+      assert.equal(reopened.db.undo.organize.projectIndex, 0);
+      assert.equal(
+        sha256(JSON.stringify(reopened.db)),
+        raw.checksum,
+        "读取时不得破坏与磁盘 checksum 的一致性",
+      );
+      // 下一次正常提交时自动归一化为 ""
+      if (badVal !== undefined) {
+        await reopened.commit(() => {});
+        assert.equal(reopened.db.undo.organize.projectName, "");
+      }
+    }
+
+    // 非法 projectIndex 或损坏的撤销实体仍必须被严格拒绝
+    const reopenedStrict = await Library.open(dir, "secret-ux1");
     await assert.rejects(
       () =>
-        reopened.commit((db) => {
-          db.undo.organize.projectName = 12345;
+        reopenedStrict.commit((db) => {
+          db.undo.organize.projectIndex = "bad";
+        }),
+      /智能整理撤销记录错误/,
+    );
+    await assert.rejects(
+      () =>
+        reopenedStrict.commit((db) => {
+          db.undo.organize.items = null;
         }),
       /智能整理撤销记录错误/,
     );
@@ -258,14 +284,19 @@ test("UX1-2：撤销条仅在对应项目页与设置页显示，其他项目/�
   assert.match(srcBarArchive, /id="undoBar"/, "非 auto-organize 撤销条在 sourceBar 应维持既有行为");
   assert.match(srcBarArchive, /撤销本次归档/);
 
-  // 6) 历史兼容：无 live projects 名时回退到 persisted projectName，再回退到 "原项目"
+  // 6) 历史兼容：无 live projects 名时回退到 persisted projectName，异常非字符串（null/12345/{}/[]）回退到 "原项目"
   ctx.projects = [];
   ctx.settings.projects = [];
   assert.equal(ctx.undoOrganizeProjectName(currentUndo), "持久化旧名");
-  assert.equal(
-    ctx.undoOrganizeProjectName({ kind: "auto-organize", organize: { projectIndex: 9 } }),
-    "原项目",
-  );
+  for (const badName of [undefined, null, 12345, {}, []]) {
+    assert.equal(
+      ctx.undoOrganizeProjectName({
+        kind: "auto-organize",
+        organize: { projectIndex: 9, projectName: badName },
+      }),
+      "原项目",
+    );
+  }
 });
 
 // ============================================================
@@ -357,9 +388,79 @@ test("UX2-1：indexIssues 四分组精准分类（仅按文件名/超出上限/�
   const posDoc = html.indexOf("旧合同&lt;1&gt;.doc");
   assert.ok(posEnc >= 0 && posBig > posEnc && posDoc > posBig, "明细必须按 anomalies -> limitExceeded -> filenameOnly 排序");
   assert.doesNotMatch(html, /<script>1<\/script>|<部>/, "标题、文件名、项目名必须纯文本转义防 XSS");
-  assert.match(html, /data-a="locateIssue:101:0"/, "每行必须提供定位资料快捷操作");
-  assert.match(html, /data-a="revealIssue:k-doc"/, "每行必须提供显示原件快捷操作");
+  assert.match(html, /data-a="locateIssue:101:0"/, "每行必须提供定位并查看快捷操作");
+  assert.doesNotMatch(html, /revealIssue/, "不得在设置页/搜索窗明细行暴露失效的 revealIssue 按钮");
   assert.match(html, /data-a="refreshIndexStatus"/, "真实异常项必须提供重新核对快捷按钮");
+});
+
+test("UX2-3（P1-1）：彻底移除失效 revealIssue，定位并查看跳入详情高亮目标附件并受控清理计时器", () => {
+  const actionsSrc = readSrc("actions.js");
+  const rendererSrc = readSrc("renderer.js");
+  const styleSrc = readSrc("style.css");
+
+  assert.doesNotMatch(actionsSrc, /revealIssue/, "actions.js 不得生成 revealIssue 按钮");
+  assert.doesNotMatch(rendererSrc, /case "revealIssue":/, "renderer.js 不得保留失效 revealIssue 分支");
+  assert.match(actionsSrc, /定位并查看/, "明细行按钮应为「定位并查看」");
+  assert.match(rendererSrc, /已定位到对应附件，可在此点击显示原件或打开/, "locateIssue 必须提示用户在详情页点击显示原件或打开");
+  assert.match(rendererSrc, /att-locate-flash/, "locateIssue 必须高亮对应附件");
+  assert.match(rendererSrc, /function closeDialog\(\)[\s\S]{0,400}attachHighlightTimer/, "closeDialog 必须清理附件高亮计时器");
+  assert.match(styleSrc, /\.att-locate-flash\b/, "style.css 必须定义 .att-locate-flash 样式");
+});
+
+test("UX2-4（P2-3）：limitExceeded 仅精确匹配真实生产端超限/编码/扩展名不符文案，宽泛文本一律 fail-safe 归入 anomalies", () => {
+  const actionsSrc = readSrc("actions.js");
+  const box = {
+    items: [
+      {
+        id: 1,
+        deleted: 0,
+        p: 0,
+        dir: 0,
+        title: "核验样本",
+        files: [
+          { key: "k1", name: "a.pdf" },
+          { key: "k2", name: "b.docx" },
+          { key: "k3", name: "c.png" },
+          { key: "k4", name: "d.txt" },
+          { key: "k5", name: "e.pdf" },
+          { key: "k6", name: "f.doc" },
+          { key: "k7", name: "g.xlsx" },
+          { key: "k8", name: "h.txt" },
+        ],
+      },
+    ],
+    projects: [{ n: "项目" }],
+    esc: escHtml,
+  };
+  vm.runInNewContext(
+    sliceBetween(actionsSrc, "function indexIssues(", "const retryingHere ="),
+    box,
+  );
+
+  // 必须 fail-safe 归入 anomalies 的宽泛/未知/运行故障文案
+  const falseLimitCandidates = [
+    { key: "k1", error: "超过权限上限，登记损坏" },
+    { key: "k2", error: "扩展名与未知格式不符" },
+    { key: "k3", error: "识别内存超过上限" },
+  ];
+  const badRes = box.indexIssues(falseLimitCandidates);
+  assert.equal(badRes.counts.anomalies, 3, "宽泛/未知/OOM 文案必须全部归入 anomalies");
+  assert.equal(badRes.counts.limitExceeded, 0, "宽泛/未知/OOM 文案绝不能误归为 limitExceeded");
+
+  // 真实生产端精确超限/编码/扩展名不符文案必须归入 limitExceeded
+  const realLimits = [
+    { key: "k1", error: "文件超过 64 MB，请拆分" },
+    { key: "k2", error: "超过 4000000 字节正文上限" },
+    { key: "k3", error: "超过 100 页，请拆分 PDF" },
+    { key: "k4", error: "超过解压条目上限 3000" },
+    { key: "k5", error: "扩展名与文件格式不符" },
+    { key: "k6", error: "扩展名与旧文件格式不符" },
+    { key: "k7", error: "请转换为 UTF-8 文本" },
+    { key: "k8", error: "不支持的文本编码" },
+  ];
+  const okRes = box.indexIssues(realLimits);
+  assert.equal(okRes.counts.limitExceeded, realLimits.length);
+  assert.equal(okRes.counts.anomalies, 0);
 });
 
 test("UX2-2：设置页展开明细在 500ms 轮询重绘期间保持展开不折叠，view.clear() 彻底清理", async () => {
@@ -706,4 +807,206 @@ test("UX3-3：高频按钮接入检查（refreshIndexStatus、modelTest/modelLis
 
   // 4) organize-ui.js 核心异步按钮对齐 .is-busy
   assert.match(orgSrc, /is-busy/);
+});
+
+test("UX3-4（P2-1）：view.clear({ keepDom: true }) 取消 220ms 最小等待时立即结算 Promise，按钮恢复可点击、计时器严格为 0 且抑制旧回执", async () => {
+  const rendererSrc = readSrc("renderer.js");
+  let now = 1000;
+  let nextTid = 1;
+  const timers = new Map();
+  let toastCount = 0;
+
+  const els = {
+    privacyStatus: makeFakeElement("p"),
+    privacyBadge: makeFakeElement("span"),
+    privacyActions: makeFakeElement("div"),
+    privacyIssuesWrap: makeFakeElement("div"),
+    privacyDetailsBody: makeFakeElement("div"),
+    rollbackButton: makeFakeElement("span"),
+    snapshotTime: makeFakeElement("p"),
+  };
+  els.rollbackButton.hidden = true;
+  els.snapshotTime.hidden = true;
+
+  const ctx = {
+    Date: { now: () => now },
+    $: (id) => els[id],
+    esc: escHtml,
+    btn: (cmd, label) => `<button data-a="${cmd}">${label}</button>`,
+    validProgress: () => true,
+    indexIssues: () => ({ summary: "" }),
+    updatingIndex: () => false,
+    queryWorking: () => false,
+    bindRebuildControl: () => {},
+    settingsForeground: () => true,
+    focusSettingsStatus: () => {},
+    revealRebuild: () => {},
+    document: { activeElement: null },
+    stoppingHere: new Map(),
+    retryingHere: new Map(),
+    settingsView: undefined,
+    page: "settings",
+    modal: "",
+    switching: false,
+    accessToken: "tok-p21",
+    indexGeneration: 1,
+    settings: { id: "lib-1", rev: 1, migration: null },
+    device: { lib: { path: "/tmp/lib-1" } },
+    checkingRollback: "核对中…",
+    pendingLibErrorScroll: false,
+    call: async () => ({ paused: false, failed: false, working: false, done: 2, total: 2, errors: [], cache: "/tmp/c.sqlite", size: 512 }),
+    msg: () => { toastCount++; },
+    setTimeout: (fn, ms) => {
+      const id = nextTid++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+    },
+  };
+
+  vm.runInNewContext(
+    sliceBetween(rendererSrc, "function fmtCacheSize(", "function settingsPage(") +
+      "\n" +
+      sliceBetween(rendererSrc, "function buildPrivacyState(", "function go(") +
+      "\n" +
+      sliceBetween(rendererSrc, "const busyButtons =", "async function act(") +
+      "\nthis.refreshSettingsStatus = refreshSettingsStatus;" +
+      "\nthis.withButtonBusy = withButtonBusy;",
+    ctx,
+  );
+
+  await ctx.refreshSettingsStatus();
+  const btn = makeFakeElement("button", "重新核对");
+  const p = ctx.withButtonBusy(
+    btn,
+    "正在核对…",
+    async () => {
+      now += 20;
+      return "ok";
+    },
+    {
+      minMs: 220,
+      doneText: "✓ 已核对",
+      scheduleTimer: (fn, ms, onCancel) => ctx.settingsView?.trackTimer?.(fn, ms, onCancel) ?? null,
+      cancelTimer: (tid) => ctx.settingsView?.cancelTimer?.(tid),
+      onDone: () => {
+        toastCount++;
+      },
+    },
+  );
+  await new Promise((r) => setImmediate(r));
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.classList.contains("is-busy"), true);
+  assert.equal(timers.size, 1, "处于 220ms 最小等待期");
+
+  // 触发 view.clear({ keepDom: true }) -> 必须立即结算等待 Promise 并恢复按钮可用！
+  ctx.settingsView.clear({ keepDom: true });
+  assert.equal(timers.size, 0, "view.clear 后待执行计时器必须严格为 0");
+  await Promise.race([
+    p,
+    new Promise((_, rej) => setTimeout(() => rej(new Error("P2-1_HUNG_BUSY")), 100)),
+  ]);
+  assert.equal(btn.disabled, false, "取消后按钮必须恢复可点击");
+  assert.equal(btn.classList.contains("is-busy"), false, "取消后必须移除 .is-busy");
+  assert.equal(btn.classList.contains("is-done"), false, "已取消请求不得展示过时 .is-done");
+  assert.equal(btn.textContent, "重新核对", "取消后必须恢复原始文案");
+  assert.equal(toastCount, 0, "已取消请求不得触发旧轻提示回执");
+
+  // 再次点击必须能正常执行第二轮
+  let secondRan = false;
+  await ctx.withButtonBusy(
+    btn,
+    "正在核对…",
+    async () => {
+      secondRan = true;
+    },
+    { minMs: 0 },
+  );
+  assert.equal(secondRan, true, "恢复后必须允许再次点击");
+});
+
+test("UX3-5（P2-2）：300ms .is-done 窗口内连续点击「重新核对」不重叠 .is-done/.is-busy，1.9s 后恢复原始文案且零残留计时器", async () => {
+  const rendererSrc = readSrc("renderer.js");
+  let now = 1000;
+  let nextTid = 1;
+  const timers = new Map();
+  const ctx = {
+    Date: { now: () => now },
+    setTimeout: (fn, ms) => {
+      const id = nextTid++;
+      timers.set(id, { fn, due: now + ms, ms });
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+    },
+  };
+  vm.runInNewContext(
+    sliceBetween(rendererSrc, "const busyButtons =", "function runRefreshIndexStatus(") +
+      "\nthis.withButtonBusy = withButtonBusy;",
+    ctx,
+  );
+
+  const flushDue = async () => {
+    while (true) {
+      const due = [...timers.entries()].filter(([, t]) => t.due <= now).sort((a, b) => a[1].due - b[1].due);
+      if (!due.length) break;
+      const [id, t] = due[0];
+      timers.delete(id);
+      t.fn();
+      await new Promise((r) => setImmediate(r));
+    }
+  };
+
+  const btn = makeFakeElement("button", "重新核对");
+
+  // 第 1 轮完成 -> 进入 1400ms .is-done ("✓ 已核对")
+  const p1 = ctx.withButtonBusy(btn, "正在核对…", async () => "ok", {
+    minMs: 220,
+    doneMs: 1400,
+    doneText: "✓ 已核对",
+  });
+  await new Promise((r) => setImmediate(r));
+  now += 220;
+  await flushDue();
+  await p1;
+  assert.equal(btn.classList.contains("is-done"), true);
+  assert.equal(btn.textContent, "✓ 已核对");
+  assert.equal(timers.size, 1, "第 1 轮 1.4s 恢复定时器在途");
+
+  // 300ms 后（仍在 .is-done 窗口内）连续点击第 2 轮
+  now += 300;
+  let resolveRun2;
+  const p2 = ctx.withButtonBusy(
+    btn,
+    "正在核对…",
+    () => new Promise((r) => { resolveRun2 = r; }),
+    { minMs: 220, doneMs: 1400, doneText: "✓ 已核对" },
+  );
+  assert.equal(btn.classList.contains("is-busy"), true, "第 2 轮期间 is-busy 必须为 true");
+  assert.equal(btn.classList.contains("is-done"), false, "第 2 轮期间绝不能与 is-done 重叠");
+  assert.equal(btn.textContent, "正在核对…");
+  assert.equal(timers.size, 0, "第 1 轮遗留的 1.4s .is-done 定时器必须已取消");
+
+  // 第 2 轮在 50ms 完成 -> 等待剩余 170ms -> 进入新 1.4s .is-done
+  now += 50;
+  resolveRun2("ok");
+  await new Promise((r) => setImmediate(r));
+  now += 170;
+  await flushDue();
+  await p2;
+  assert.equal(btn.classList.contains("is-busy"), false);
+  assert.equal(btn.classList.contains("is-done"), true);
+  assert.equal(btn.textContent, "✓ 已核对");
+  assert.equal(timers.size, 1);
+
+  // 推进 1400ms（累计自第 2 轮起 <1.9s）-> 恢复稳定原始文案 "重新核对" 且待执行计时器为 0
+  now += 1400;
+  await flushDue();
+  assert.equal(btn.classList.contains("is-done"), false);
+  assert.equal(btn.classList.contains("is-busy"), false);
+  assert.equal(btn.textContent, "重新核对", "绝不能永久停留在 ✓ 已核对");
+  assert.equal(timers.size, 0, "恢复后待执行计时器必须严格为 0");
 });

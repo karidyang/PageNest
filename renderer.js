@@ -2272,6 +2272,7 @@ function refreshSettingsStatus(opts) {
     lastIssuesHtml: prevIssuesHtml,
     resumePoll: null,
     trackTimer: null,
+    cancelTimer: null,
     current: () =>
       !view.invalid &&
       generation === indexGeneration &&
@@ -2316,6 +2317,7 @@ function refreshSettingsStatus(opts) {
       for (const entry of Array.from(pendingTimers)) {
         pendingTimers.delete(entry);
         if (typeof clearTimeout === "function") clearTimeout(entry.tid);
+        entry.onCancel?.();
       }
       pendingTimers.clear();
       if (!keepDom) {
@@ -2334,7 +2336,7 @@ function refreshSettingsStatus(opts) {
       }
     },
   };
-  const scheduleTimer = (fn, ms) => {
+  const scheduleTimer = (fn, ms, onCancel) => {
     if (!view.current() || typeof setTimeout !== "function") return null;
     let entry;
     const tid = setTimeout(() => {
@@ -2342,20 +2344,23 @@ function refreshSettingsStatus(opts) {
       if (view.timer === tid) view.timer = null;
       return fn();
     }, ms);
-    entry = { tid };
+    entry = { tid, onCancel: typeof onCancel === "function" ? onCancel : null };
     pendingTimers.add(entry);
     return tid;
   };
   const cancelTimer = (tid) => {
     if (tid === null || tid === undefined) return;
+    let removed = null;
     for (const entry of pendingTimers) {
       if (entry.tid === tid) {
         pendingTimers.delete(entry);
+        removed = entry;
         break;
       }
     }
     if (typeof clearTimeout === "function") clearTimeout(tid);
     if (view.timer === tid) view.timer = null;
+    return removed;
   };
   const waitMs = (ms) =>
     new Promise((resolve) => {
@@ -2385,6 +2390,7 @@ function refreshSettingsStatus(opts) {
       }, ms);
     });
   view.trackTimer = scheduleTimer;
+  view.cancelTimer = cancelTimer;
   settingsView = view;
   if (!preserveDom) {
     setBadge("核对中", "badge-muted");
@@ -2674,6 +2680,10 @@ function openDialog(kind, title, html, wide = false) {
   $("overlay").querySelector?.("button")?.focus({ preventScroll: true });
 }
 function closeDialog() {
+  if (closeDialog.attachHighlightTimer) {
+    clearTimeout(closeDialog.attachHighlightTimer);
+    closeDialog.attachHighlightTimer = null;
+  }
   if (modal === "search") clearTimeout(lookupTimer);
   searchOpener = rollbackSearch = null;
   clearRebuildMessage();
@@ -3173,16 +3183,38 @@ function search() {
 }
 
 const busyButtons = new WeakSet();
+const buttonBaseLabels = new WeakMap();
+const buttonDoneRestorers = new WeakMap();
 async function withButtonBusy(btn, busyText, fn, opts = {}) {
   const minMs = Number.isFinite(opts.minMs) ? opts.minMs : 220;
   const doneMs = Number.isFinite(opts.doneMs) ? opts.doneMs : 1400;
   const doneText = typeof opts.doneText === "string" ? opts.doneText : "";
   const trackTimer = typeof opts.scheduleTimer === "function" ? opts.scheduleTimer : null;
+  const untrackTimer = typeof opts.cancelTimer === "function" ? opts.cancelTimer : null;
   const el = btn && btn.nodeType === 1 ? btn : null;
   if (el && (busyButtons.has(el) || el.disabled)) return undefined;
-  const prevText = el ? el.textContent : "";
-  const prevHtml = el ? el.innerHTML : "";
-  const hadHtml = !!(el && el.children?.length);
+  if (el) {
+    const cancelPendingDone = buttonDoneRestorers.get(el);
+    if (cancelPendingDone) {
+      buttonDoneRestorers.delete(el);
+      cancelPendingDone();
+    }
+    el.classList?.remove?.("is-done");
+    if (!buttonBaseLabels.has(el) && !el.classList?.contains?.("is-busy")) {
+      buttonBaseLabels.set(el, {
+        text: el.textContent,
+        html: el.innerHTML,
+        hadHtml: !!(el.children?.length),
+      });
+    }
+  }
+  const baseLabel = el ? buttonBaseLabels.get(el) : null;
+  const restoreBase = () => {
+    if (!el || el.isConnected === false || !baseLabel) return;
+    el.classList?.remove?.("is-done");
+    if (baseLabel.hadHtml) el.innerHTML = baseLabel.html;
+    else el.textContent = baseLabel.text;
+  };
   const start = Date.now();
   if (el) {
     busyButtons.add(el);
@@ -3191,15 +3223,27 @@ async function withButtonBusy(btn, busyText, fn, opts = {}) {
     el.setAttribute?.("aria-busy", "true");
     if (busyText) el.textContent = busyText;
   }
+  let waitCancelled = false;
   const wait = (ms) =>
     ms <= 0
-      ? Promise.resolve()
+      ? Promise.resolve(true)
       : new Promise((resolve) => {
+          let settled = false;
+          const finish = (completed) => {
+            if (settled) return;
+            settled = true;
+            if (!completed) waitCancelled = true;
+            resolve(completed);
+          };
           if (trackTimer) {
-            const tid = trackTimer(resolve, ms);
-            if (tid === null || tid === undefined) resolve();
+            const tid = trackTimer(
+              () => finish(true),
+              ms,
+              () => finish(false),
+            );
+            if (tid === null || tid === undefined) finish(false);
           } else {
-            setTimeout(resolve, ms);
+            setTimeout(() => finish(true), ms);
           }
         });
   let ok = false;
@@ -3221,26 +3265,41 @@ async function withButtonBusy(btn, busyText, fn, opts = {}) {
         el.disabled = false;
         const showDone =
           ok &&
+          !waitCancelled &&
           doneText &&
           (typeof opts.shouldShowDone === "function" ? opts.shouldShowDone(result) : true);
         if (showDone) {
           el.classList?.add?.("is-done");
           el.textContent = doneText;
-          const restore = () => {
-            if (el.isConnected === false) return;
-            el.classList?.remove?.("is-done");
-            if (hadHtml) el.innerHTML = prevHtml;
-            else el.textContent = prevText;
+          let doneTid = null;
+          const onDoneFireOrCancel = () => {
+            doneTid = null;
+            if (buttonDoneRestorers.get(el) === cancelSelf) {
+              buttonDoneRestorers.delete(el);
+            }
+            restoreBase();
           };
-          if (trackTimer) trackTimer(restore, doneMs);
-          else setTimeout(restore, doneMs);
+          const cancelSelf = () => {
+            const id = doneTid;
+            doneTid = null;
+            if (id !== null && id !== undefined) {
+              if (untrackTimer) untrackTimer(id);
+              else if (typeof clearTimeout === "function") clearTimeout(id);
+            }
+          };
+          buttonDoneRestorers.set(el, cancelSelf);
+          if (trackTimer) {
+            doneTid = trackTimer(onDoneFireOrCancel, doneMs, onDoneFireOrCancel);
+            if (doneTid === null || doneTid === undefined) onDoneFireOrCancel();
+          } else {
+            doneTid = setTimeout(onDoneFireOrCancel, doneMs);
+          }
         } else {
-          if (hadHtml) el.innerHTML = prevHtml;
-          else el.textContent = prevText;
+          restoreBase();
         }
       }
     }
-    if (ok && typeof opts.onDone === "function") opts.onDone(result);
+    if (ok && !waitCancelled && typeof opts.onDone === "function") opts.onDone(result);
   }
 }
 function runRefreshIndexStatus(pointer, run) {
@@ -3248,7 +3307,8 @@ function runRefreshIndexStatus(pointer, run) {
   return withButtonBusy(btnEl, "正在核对…", run, {
     minMs: 220,
     doneText: "✓ 已核对",
-    scheduleTimer: (fn, ms) => settingsView?.trackTimer?.(fn, ms) ?? null,
+    scheduleTimer: (fn, ms, onCancel) => settingsView?.trackTimer?.(fn, ms, onCancel) ?? null,
+    cancelTimer: (tid) => settingsView?.cancelTimer?.(tid),
     onDone: () => {
       if (page !== "settings") return;
       const text = $("privacyStatus")?.textContent?.trim();
@@ -3284,31 +3344,23 @@ async function act(a, submit, pointer) {
         msg("该资料已删除或不存在");
         break;
       }
+      if (modal) closeDialog();
       go(item.p < 0 ? "inbox" : "p" + item.p, item.dir || 0);
       await showDetail(item.id, Number.isInteger(attachIdx) ? attachIdx : -1, 0, pointer, false, true);
-      break;
-    }
-    case "revealIssue": {
-      const btnEl = pointer?.target?.closest?.("[data-a]");
-      const runReveal = async () => {
-        try {
-          await call("reveal", rest, accessToken);
-          msg("已在" + fm() + "中显示原件");
-          return true;
-        } catch (e) {
-          msg(e?.message || "无法在文件管理器中显示该原件");
-          return false;
+      if (Number.isInteger(attachIdx) && attachIdx >= 0) {
+        const el = document.querySelectorAll(".full details")[attachIdx];
+        if (el) {
+          clearTimeout(closeDialog.attachHighlightTimer);
+          el.classList.remove("att-locate-flash");
+          el.classList.add("att-locate-flash");
+          closeDialog.attachHighlightTimer = setTimeout(() => {
+            closeDialog.attachHighlightTimer = null;
+            if (el.isConnected) el.classList.remove("att-locate-flash");
+          }, 1800);
         }
-      };
-      if (btnEl) {
-        return withButtonBusy(btnEl, "正在打开…", runReveal, {
-          minMs: 220,
-          doneText: "✓ 已显示",
-          shouldShowDone: (ok) => ok === true,
-          scheduleTimer: (fn, ms) => settingsView?.trackTimer?.(fn, ms) ?? null,
-        });
+        msg("已定位到对应附件，可在此点击显示原件或打开");
       }
-      return runReveal();
+      break;
     }
     case "retrySearch":
       clearRebuildMessage();

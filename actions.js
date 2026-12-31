@@ -576,7 +576,8 @@ async function extra(cmd, x, fullAction, pointer) {
           minMs: 220,
           doneText: "✓ 已备份",
           shouldShowDone: (ok) => ok === true,
-          scheduleTimer: (fn, ms) => (typeof settingsView !== "undefined" ? settingsView?.trackTimer?.(fn, ms) ?? null : null),
+          scheduleTimer: (fn, ms, onCancel) => (typeof settingsView !== "undefined" ? settingsView?.trackTimer?.(fn, ms, onCancel) ?? null : null),
+          cancelTimer: (tid) => (typeof settingsView !== "undefined" ? settingsView?.cancelTimer?.(tid) : undefined),
         });
       } else {
         if (page === "settings") render();
@@ -670,7 +671,8 @@ async function extra(cmd, x, fullAction, pointer) {
             minMs: 220,
             doneText: "✓ 已打开",
             shouldShowDone: (ok) => ok === true,
-            scheduleTimer: (fn, ms) => (typeof settingsView !== "undefined" ? settingsView?.trackTimer?.(fn, ms) ?? null : null),
+            scheduleTimer: (fn, ms, onCancel) => (typeof settingsView !== "undefined" ? settingsView?.trackTimer?.(fn, ms, onCancel) ?? null : null),
+            cancelTimer: (tid) => (typeof settingsView !== "undefined" ? settingsView?.cancelTimer?.(tid) : undefined),
           });
         } else {
           await runRevealLib();
@@ -2115,6 +2117,39 @@ function indexIssues(errors) {
     counts.anomalies > 0 || counts.partial > 0 || counts.limitExceeded > 0;
   return { partial, summary, files, fileMeta, groups, counts, hasRealAnomaly };
 }
+const LIMIT_EXCEEDED_EXACT = new Set([
+  "文件超过 64 MB，请拆分",
+  "文本超过 6 MB，请拆分",
+  "超过 100 页，请拆分 PDF",
+  "超过 6000 万像素，请缩小图片",
+  "系统不支持该图片长边，请拆分图片",
+  "正文超过上限",
+  "超过解压或正文上限",
+  "超过 4000000 字节正文上限",
+  "超过解压条目上限 3000",
+  "超过解压总量上限 64000000 字节",
+  "重复 XML 或超过解压单项上限 16000000 字节",
+  "超过解压 XML 累计上限 32000000 字节",
+  "超过正文上限 1500000 单元",
+  "超过段落或单元格上限 50000",
+  "超过 256 张工作表上限",
+  "扩展名与文件格式不符",
+  "扩展名与旧文件格式不符",
+  "请转换为 UTF-8 文本",
+  "不支持的文本编码",
+]);
+const LIMIT_EXCEEDED_PATTERNS = [
+  /^超过 \d+ 字节正文上限$/,
+  /^超过 \d+ 页，请拆分 PDF$/,
+  /^超过 \d+ 万像素，请缩小图片$/,
+  /^超过解压条目上限 \d+$/,
+  /^超过解压总量上限 \d+ 字节$/,
+  /^重复 XML 或超过解压单项上限 \d+ 字节$/,
+  /^超过解压 XML 累计上限 \d+ 字节$/,
+  /^超过正文上限 \d+ 单元$/,
+  /^超过段落或单元格上限 \d+$/,
+  /^超过 \d+ 张工作表上限$/,
+];
 function classifyIndexError(e, isPartial) {
   if (isPartial) return "partial";
   if (e?.refreshInterrupted === true) return "anomalies";
@@ -2127,17 +2162,8 @@ function classifyIndexError(e, isPartial) {
     return "filenameOnly";
   }
   if (
-    err === "文件超过 64 MB，请拆分" ||
-    err === "文本超过 6 MB，请拆分" ||
-    err === "超过 100 页，请拆分 PDF" ||
-    err === "超过 6000 万像素，请缩小图片" ||
-    err === "系统不支持该图片长边，请拆分图片" ||
-    err === "正文超过上限" ||
-    /^超过.+上限/.test(err) ||
-    err === "重复 XML 或超过解压单项上限 16000000 字节" ||
-    /^扩展名与.*格式不符$/.test(err) ||
-    err === "请转换为 UTF-8 文本" ||
-    err === "不支持的文本编码"
+    LIMIT_EXCEEDED_EXACT.has(err) ||
+    LIMIT_EXCEEDED_PATTERNS.some((re) => re.test(err))
   ) {
     return "limitExceeded";
   }
@@ -2265,12 +2291,7 @@ function renderIndexIssuesHtml(errors, opts = {}) {
               meta.itemId +
               ":" +
               meta.fileIndex +
-              '">定位资料</button>',
-          );
-          actionBtns.push(
-            '<button type="button" class="outline" data-a="revealIssue:' +
-              safeEsc(e.key) +
-              '">显示原件</button>',
+              '">定位并查看</button>',
           );
         }
         if (cat === "anomalies" || cat === "partial") {

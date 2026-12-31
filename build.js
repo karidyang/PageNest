@@ -179,7 +179,7 @@ if (process.argv.length > 4) throw Error("不接受额外构建参数");
 if (new Set(include).size !== 47 || include.length !== 47) throw Error("运行文件清单不完整");
 // 待签清单由同一冻结底本产生，不能在运行打包器时自行接受陌生输入。
 const originals = new Map(Object.entries({
-  "actions.js": "1bf80a01fb0dd0ca1b85a29f542084f79f5124463b163de5beafb9e6d3fbd485",
+  "actions.js": "ef991726e33f14364f0ed04da03a55db05fd4f287cdaa5b97341def2c30b04ed",
   "adapter.cjs": "be40b73192f3f7b938e02611cf3613368f7590e37ea3200c88e7599290b54ed7",
   "ai-content.js": "4c810e179a8fd75a3deec4126deaa1ccfe689fa5a69235364141658c509a6781",
   "assets/png/pagenest-favicon-32.png": "7a63fa4cd8b8fbb101393f6ad1bba54c609f1c65612f9c85213c3d016beb3750",
@@ -199,7 +199,7 @@ const originals = new Map(Object.entries({
   "index.html": "080af586f537fd5416ee1cb372d8e30f41872866b859434aa561372e631017b5",
   "install-anchor.cjs": "64f1ef1effa31794ab899cbd9151b8ebfc295c79e23d63627640a7ba7bb6b4c7",
   "ledger.cjs": "be3fffc6a94e19fad435fe095a7e0d4917ca5a78642793c9d755768cc7cdb38a",
-  "library.js": "8d59ef7ce765343f8eca2286cabba4dbfa124f448550c4d332e91c60e8c3368f",
+  "library.js": "26e4d1ea58fe3eb862640680a911df1fcaa18fa426c03d2aa015c710ea4a2235",
   "local-files.cjs": "aa46c2c728d91ce28e583414c915226d1675233c8b96f7ee9e6344f47f224fd0",
   "main.js": "4df2dccf273a4d0a17948824e8fc53f251bc37fa79b4c60c1da59978bbf7e73b",
   "migration.js": "24a187a46d42ffbbcb43d47308493e298f65eaf83eedb1522009e16d648ee1ac",
@@ -221,11 +221,11 @@ const originals = new Map(Object.entries({
   "read-text.js": "d052f444bbcc025aab006e3b56bc4f01a165bcb78d6eb249bf0e84cad9b561fc",
   "rebuild-action.cjs": "4cdd8a57343eaf4afccaa351ad45c431b9c6d0aa5f421374c210ff0b61d9a0ab",
   "records.cjs": "7391a7f72296a01bef00df8c5a3d0bdab3c9ea0590b0b0616ea7c7e6a6e80c2e",
-  "renderer.js": "85831ebace7a93d9e76a9eb0e5460928a8bd9da0c4a8f1862b42902b25d959dd",
+  "renderer.js": "017efa563ee38f5463528a3144967c5d7401d18aad00c4cb731c442f3973470e",
   "reopen.cjs": "87136939beaff714140d915abe39d43768183e246ecb328baa9594c5f6f05c04",
   "schema.sql": "c6645397283bd7af486cc6de86db6ed516aff12365f84fe45b8af59faed24b44",
   "store.cjs": "878767eea1262d1a5587eec7cd9cdfae2abc98a8c8c07c881c4db84d008bccf3",
-  "style.css": "69cf6da164dec2098b3e8f729e9296792ee1f9f0df41c9d391980912b8af54e7"
+  "style.css": "4b4ac28b24d04fce8732fc64c562955a5c2b6bd6bbb2dbc84ea0c5e63951c6c5"
 }));
 const relocated = new Map(Object.entries({
   "install-anchor.cjs": "08e385ebea86c1b3b3fe431acc29e0e34457e4e97895f9ff18d5b677a5270518",
