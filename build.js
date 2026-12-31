@@ -209,9 +209,9 @@ const originals = new Map(Object.entries({
   "order-install.cjs": "a4fbba4b4c80b57a5967d9fc635b5ed8f47d67c28124b285d1634965746d9a60",
   "order-wiring.cjs": "d50992411a61cc10461352aa3ecebb9e207fdf0cfb56b0343f316302e0fac7f0",
   "organize-ai.js": "89e3551c420ab5f3c74c216a5866a01985ac61fb7eee5bf4465f13f75019d501",
-  "organize-engine.js": "9c264f306e13f0913e1ca5321cb9345e0728c25ed69716c664306487bf0aed50",
-  "organize-templates.js": "34ca641e61aae4b36f3a087429099b0a5830c92c00ef27c5160369da24538473",
-  "organize-ui.js": "92d23f2ba2566beef968240820a6bcb125d83fddd22c511ba6575c7a4d9096d6",
+  "organize-engine.js": "7acc31137a7a2bfa2a900f95152219f295ca579f821bd5b472d9bfc9bfb6c774",
+  "organize-templates.js": "4d8ec568f92d1d484ceec2f7c1e9bd4b092269bd40147ccd4801d8f8bdf2564a",
+  "organize-ui.js": "8787216b06eab55dbb6ae71074f122d5d809b32ba93db3da375bdfc762f2e895",
   "package.json": "edb0c26801db3b7392d1186b109fd96c9aa4bbfa11574016bd7c5cefe1eae51b",
   "preload.js": "964d3431f02b175657e09c5b30f9670189b00dda856c07262d3042e13e46707a",
   "private.cjs": "da24ef4bd64fc87d9602c30b634c59aa7cf426b57220275a019bbdedcb05b6b2",
@@ -221,11 +221,11 @@ const originals = new Map(Object.entries({
   "read-text.js": "d052f444bbcc025aab006e3b56bc4f01a165bcb78d6eb249bf0e84cad9b561fc",
   "rebuild-action.cjs": "4cdd8a57343eaf4afccaa351ad45c431b9c6d0aa5f421374c210ff0b61d9a0ab",
   "records.cjs": "7391a7f72296a01bef00df8c5a3d0bdab3c9ea0590b0b0616ea7c7e6a6e80c2e",
-  "renderer.js": "63f066fd6c99145aaa706303a03a9879e6b1a3a5ddf69fb9cd8693293e29a182",
+  "renderer.js": "b53adf740533221903a09de3e673ad00eabe2983142ccdb521bd3673d7c73381",
   "reopen.cjs": "87136939beaff714140d915abe39d43768183e246ecb328baa9594c5f6f05c04",
   "schema.sql": "c6645397283bd7af486cc6de86db6ed516aff12365f84fe45b8af59faed24b44",
   "store.cjs": "878767eea1262d1a5587eec7cd9cdfae2abc98a8c8c07c881c4db84d008bccf3",
-  "style.css": "d795c550c75d87ce10a9e2afd529232dd63ede1eb2f8e1b78011f3770f924850"
+  "style.css": "ec0845a79f874fc40b57b78be16c6544028b726c1d621de1d85e6baf02c33162"
 }));
 const relocated = new Map(Object.entries({
   "install-anchor.cjs": "08e385ebea86c1b3b3fe431acc29e0e34457e4e97895f9ff18d5b677a5270518",

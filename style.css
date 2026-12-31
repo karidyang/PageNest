@@ -3074,6 +3074,68 @@ summary::-webkit-details-marker {
   color: var(--accent-text);
   font-weight: 600;
 }
+.nav.nav-org {
+  margin-top: 2px;
+  color: var(--accent-text);
+  background: rgba(0, 95, 184, 0.06);
+  font-weight: 500;
+}
+.nav.nav-org:hover {
+  background: rgba(0, 95, 184, 0.12);
+}
+.org-nav-count {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(0, 95, 184, 0.12);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.org-proj-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+  min-width: 0;
+}
+.org-proj-row select {
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+}
+.org-badge-rec {
+  background: #e9f7ef;
+  color: #166534;
+  font-weight: 600;
+}
+.org-badge-match {
+  background: #eef3f9;
+  color: #334155;
+}
+.org-lowhit-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #f2f7ff;
+  border: 1px solid #c7ddff;
+  min-width: 0;
+}
+.org-lowhit-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 260px;
+  color: #1e3a8a;
+}
+.org-lowhit-actions {
+  gap: 6px;
+  flex-wrap: wrap;
+}
 .org-undobar {
   margin: 0 0 18px;
 }
@@ -3604,8 +3666,9 @@ summary::-webkit-details-marker {
   font-size: 13px;
   overflow-wrap: anywhere;
 }
-.outline.sm {
-  padding: 3px 8px;
+.outline.sm,
+.primary.sm {
+  padding: 3px 10px;
   font-size: 12px;
   min-height: 26px;
 }

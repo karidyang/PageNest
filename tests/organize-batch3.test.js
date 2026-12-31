@@ -926,3 +926,229 @@ test("B3-6（复审 P2）：长扩展名（12/13位/多点/首点/尾点）与 p
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("B3-7：Step 1 模板智能推荐（预计可匹配角标、自动预选推荐模板、用户手选优先及切范围刷新）", async () => {
+  const { sandbox, dialogs, nodes } = loadBrowserWizard({
+    items: [
+      { id: 1, p: 1, dir: 0, deleted: false, kind: "文件", title: "支付模块PRD需求.docx", created: Date.UTC(2026, 0, 10), files: [{ key: "k1", name: "支付模块PRD需求.docx" }] },
+      { id: 2, p: 1, dir: 0, deleted: false, kind: "文件", title: "系统架构接口文档.md", created: Date.UTC(2026, 0, 11), files: [{ key: "k2", name: "系统架构接口文档.md" }] },
+      { id: 3, p: 1, dir: 0, deleted: false, kind: "文件", title: "回归缺陷测试用例.xlsx", created: Date.UTC(2026, 0, 12), files: [{ key: "k3", name: "回归缺陷测试用例.xlsx" }] },
+    ],
+    call: async (cmd) => {
+      if (cmd === "organizeTemplatesList") {
+        return {
+          builtin: organizeTemplates.BUILTIN_TEMPLATES,
+          custom: [],
+          warning: "",
+        };
+      }
+      return {};
+    },
+  });
+
+  await sandbox.organizeAction("openAutoOrganize");
+  const html1 = dialogs.at(-1).html;
+  // 应展示预计可匹配角标与推荐徽章，并自动预选 software-lifecycle
+  assert.match(html1, /预计可匹配 3\/3/);
+  assert.match(html1, /org-badge-rec[^>]*>推荐<\/span>/);
+  assert.match(html1, /org-tpl-card sel" data-a="orgPickTpl:software-lifecycle"/);
+
+  // 用户手动切换为 general-5 后，切换范围不应被自动推荐覆盖
+  await sandbox.organizeAction("orgPickTpl", "general-5");
+  nodes.overlay.onchange({ target: { dataset: { orgChange: "scope" }, value: "all" } });
+  const html2 = dialogs.at(-1).html;
+  assert.match(html2, /org-tpl-card sel" data-a="orgPickTpl:general-5"/);
+});
+
+test("B3-8：Step 2 低命中率 AI 引导横幅（走脱敏预览不绕过确认）、胶囊零重叠与 0% 渲染为未命中", async () => {
+  const mkPlan = () => ({
+    projectIndex: 1,
+    slots: [
+      { slotId: "tpl:0", name: "01_项目管理", shortLabel: "项目管理", existingFolderId: null, willCreate: true },
+    ],
+    foldersToCreate: [],
+    items: [
+      {
+        id: 1, moveRev: 0, kind: "文件", isComposite: false, selected: true, level: "good", confidence: 0.85,
+        why: "离线规则 · 文件名含「中标」", candidates: [], beforeP: 1, beforeDir: 0, targetP: 1, targetDir: 0,
+        targetSlotId: "tpl:0", targetFolderName: "01_项目管理", willCreateFolder: true,
+        beforeTitle: "中标通知书.pdf", afterTitle: "20261230_项目管理_中标通知书",
+        files: [{ key: "k1", beforeName: "中标通知书.pdf", afterName: "20261230_项目管理_中标通知书.pdf", willRename: true }],
+      },
+      {
+        id: 2, moveRev: 0, kind: "文件", isComposite: false, selected: false, level: "none", confidence: 0,
+        why: "离线规则 · 未命中关键词（待确认），建议用 AI 复判或手动指定", candidates: [], beforeP: 1, beforeDir: 0,
+        targetP: 1, targetDir: 0, targetSlotId: null, targetFolderName: "", willCreateFolder: false,
+        beforeTitle: "杂项A.pdf", afterTitle: "杂项A.pdf",
+        files: [{ key: "k2", beforeName: "杂项A.pdf", afterName: "杂项A.pdf", willRename: false }],
+      },
+      {
+        id: 3, moveRev: 0, kind: "文件", isComposite: false, selected: false, level: "none", confidence: 0,
+        why: "离线规则 · 未命中关键词（待确认），建议用 AI 复判或手动指定", candidates: [], beforeP: 1, beforeDir: 0,
+        targetP: 1, targetDir: 0, targetSlotId: null, targetFolderName: "", willCreateFolder: false,
+        beforeTitle: "杂项B.pdf", afterTitle: "杂项B.pdf",
+        files: [{ key: "k3", beforeName: "杂项B.pdf", afterName: "杂项B.pdf", willRename: false }],
+      },
+    ],
+  });
+
+  // 1) 已配模型：显示低命中引导横幅，点击快捷按钮只触发脱敏预览（0 Run）
+  const env1 = loadBrowserWizard({
+    call: async (cmd) => {
+      if (cmd === "organizeTemplatesList") return { builtin: organizeTemplates.BUILTIN_TEMPLATES, custom: [], warning: "" };
+      if (cmd === "organizePreviewOffline") return mkPlan();
+      return {};
+    },
+    modelCall: async (cmd) => {
+      if (cmd === "organizeAiClassifyPreview") {
+        return { itemCount: 2, batchCount: 1, excerptCount: 0, batches: [{ payloadJson: "{}" }], confirmToken: "t1", payloadDigest: "d".repeat(64) };
+      }
+      throw Error("unexpected run without confirm: " + cmd);
+    },
+  });
+  await env1.sandbox.organizeAction("openAutoOrganize");
+  await env1.sandbox.organizeAction("orgToStep2");
+  const html = env1.dialogs.at(-1).html;
+  assert.match(html, /id="orgLowHitBanner"/);
+  assert.match(html, /id="orgLowHitAiBtn"[^>]*>用 AI 复判未命中项 \(2\)</);
+  // 胶囊零重叠：无「已跳过」，无「已手动取消」
+  assert.doesNotMatch(html, /已跳过/);
+  assert.doesNotMatch(html, /已手动取消/);
+  assert.match(html, /全部 \(3\)/);
+  assert.match(html, /已归类 \(1\)/);
+  assert.match(html, /待确认 \(2\)/);
+  // 零语义命中渲染「待确认 · 未命中」，无 17%
+  assert.match(html, /待确认 · 未命中/);
+  assert.doesNotMatch(html, /17%/);
+
+  // 手动取消勾选已归类项 #1 -> 出现「已手动取消 (1)」
+  env1.nodes.overlay.onchange({ target: { dataset: { orgRow: "select:1" }, checked: false } });
+  const afterUncheck = env1.dialogs.at(-1).html;
+  assert.match(afterUncheck, /已手动取消 \(1\)/);
+
+  // 点击引导横幅 AI 复判按钮 -> 仅打开脱敏预览卡片
+  await env1.sandbox.organizeAction("orgAiClassifyPreview");
+  assert.match(env1.dialogs.at(-1).html, /id="orgAiClassifyPreviewCard"/);
+
+  // 2) 未配模型：引导横幅给出前往设置配置模型按钮
+  const env2 = loadBrowserWizard({
+    modelSettings: { mode: "off" },
+    call: async (cmd) => {
+      if (cmd === "organizeTemplatesList") return { builtin: organizeTemplates.BUILTIN_TEMPLATES, custom: [], warning: "" };
+      if (cmd === "organizePreviewOffline") return mkPlan();
+      return {};
+    },
+  });
+  await env2.sandbox.organizeAction("openAutoOrganize");
+  await env2.sandbox.organizeAction("orgToStep2");
+  const htmlOff = env2.dialogs.at(-1).html;
+  assert.match(htmlOff, /id="orgLowHitBanner"/);
+  assert.match(htmlOff, /前往设置配置模型/);
+});
+
+test("B3-9：手选目标目录与快捷芯片联动重算标题与磁盘名（锁定后缀），且尊重用户手改不覆盖", async () => {
+  const slots = [
+    { slotId: "tpl:0", name: "01_项目管理", shortLabel: "项目管理", existingFolderId: null, willCreate: true },
+    { slotId: "tpl:2", name: "03_设计与技术", shortLabel: "设计技术", existingFolderId: null, willCreate: true },
+  ];
+  const row = {
+    id: 10,
+    isComposite: false,
+    selected: false,
+    beforeDir: 0,
+    targetDir: 0,
+    targetSlotId: null,
+    beforeTitle: "172a82f3361e88af77492b6edab9f855.jpg",
+    afterTitle: "20261228_霍尔果斯华信大唐国际资本管理有限公司",
+    userEditedTitle: false,
+    renameParts: {
+      datePrefix: "20261228",
+      categoryLabel: "",
+      coreName: "霍尔果斯华信大唐国际资本管理有限公司",
+      version: "",
+    },
+    files: [
+      {
+        key: "k10",
+        beforeName: "172a82f3361e88af77492b6edab9f855.jpg",
+        afterName: "20261228_霍尔果斯华信大唐国际资本管理有限公司.jpg",
+        willRename: true,
+        blockedByPending: false,
+        blockedByLongExt: false,
+        userEdited: false,
+        renameParts: {
+          datePrefix: "20261228",
+          categoryLabel: "",
+          coreName: "霍尔果斯华信大唐国际资本管理有限公司",
+          version: "",
+          baseSeq: "",
+        },
+      },
+    ],
+  };
+
+  // 1) 选择 01_项目管理 -> 标题与磁盘名均自动注入「项目管理」，扩展名锁定 .jpg
+  organizeUi.applyTargetSelectionToRow(row, "slot:tpl:0", slots, [], { renameFiles: true, renameCompositeFiles: true });
+  assert.equal(row.selected, true);
+  assert.equal(row.afterTitle, "20261228_项目管理_霍尔果斯华信大唐国际资本管理有限公司");
+  assert.equal(row.files[0].afterName, "20261228_项目管理_霍尔果斯华信大唐国际资本管理有限公司.jpg");
+
+  // 2) 用户手改标题后再切换到 03_设计与技术 -> 手改标题被保留，未手改的磁盘名自动更新为「设计技术」
+  row.afterTitle = "我手改的证照标题";
+  row.userEditedTitle = true;
+  organizeUi.applyTargetSelectionToRow(row, "slot:tpl:2", slots, [], { renameFiles: true, renameCompositeFiles: true });
+  assert.equal(row.afterTitle, "我手改的证照标题");
+  assert.equal(row.files[0].afterName, "20261228_设计技术_霍尔果斯华信大唐国际资本管理有限公司.jpg");
+
+  // 3) 用户手改磁盘名后再切回 01_项目管理 -> 磁盘名也被保留不被覆盖
+  row.files[0].afterName = "手改磁盘名.jpg";
+  row.files[0].userEdited = true;
+  organizeUi.applyTargetSelectionToRow(row, "slot:tpl:0", slots, [], { renameFiles: true, renameCompositeFiles: true });
+  assert.equal(row.files[0].afterName, "手改磁盘名.jpg");
+});
+
+test("B3-10：全局入口自动预选散放最多项目、Step 1 项目下拉切换实时刷新、空项目库友好提示与静态契约", async () => {
+  const renderer = fs.readFileSync(path.join(root, "renderer.js"), "utf8");
+  assert.match(renderer, /id="sideAutoOrganizeBtn" data-a="openAutoOrganizeGlobal"/);
+  assert.match(renderer, /id="allAutoOrganizeBtn" data-a="openAutoOrganizeGlobal"/);
+  assert.match(renderer, /id="autoOrganizeBtn" data-a="openAutoOrganize"/);
+
+  // 1) 全局入口：项目 0 有 1 份散放，项目 1 有 3 份散放 -> 自动预选项目 1
+  const { sandbox, dialogs, nodes } = loadBrowserWizard({
+    projectId: () => -1, // 模拟在「全部资料」或左侧栏全局打开
+    projects: [{ n: "少量项目" }, { n: "棉籽交易系统<script>x</script>" }],
+    items: [
+      { id: 1, p: 0, dir: 0, deleted: false, kind: "文件", title: "合同.pdf", files: [{ key: "a", name: "合同.pdf" }] },
+      { id: 2, p: 1, dir: 0, deleted: false, kind: "文件", title: "支付PRD需求.docx", files: [{ key: "b", name: "支付PRD需求.docx" }] },
+      { id: 3, p: 1, dir: 0, deleted: false, kind: "文件", title: "回归测试用例.xlsx", files: [{ key: "c", name: "回归测试用例.xlsx" }] },
+      { id: 4, p: 1, dir: 0, deleted: false, kind: "文件", title: "中标通知书.pdf", files: [{ key: "d", name: "中标通知书.pdf" }] },
+    ],
+    call: async (cmd) => {
+      if (cmd === "organizeTemplatesList") return { builtin: organizeTemplates.BUILTIN_TEMPLATES, custom: [], warning: "" };
+      return {};
+    },
+  });
+
+  await sandbox.organizeAction("openAutoOrganizeGlobal");
+  const html1 = dialogs.at(-1).html;
+  assert.match(html1, /id="orgProjectSelect"/);
+  assert.match(html1, /<option value="1" selected>棉籽交易系统&lt;script&gt;x&lt;\/script&gt;（3 份散放）<\/option>/);
+  assert.doesNotMatch(html1, /<script>x<\/script>/);
+  assert.match(html1, /仅项目根目录散放文件（3 份）/);
+
+  // 在下拉框切换到项目 0 -> 范围计数与模板推荐实时刷新为 1 份
+  nodes.overlay.onchange({ target: { dataset: { orgChange: "project" }, value: "0" } });
+  const html2 = dialogs.at(-1).html;
+  assert.match(html2, /<option value="0" selected>少量项目（1 份散放）<\/option>/);
+  assert.match(html2, /仅项目根目录散放文件（1 份）/);
+
+  // 2) 空项目库打开全局入口：给出清晰中文引导提示，不弹窗报错
+  const emptyEnv = loadBrowserWizard({
+    projectId: () => -1,
+    projects: [],
+    items: [],
+  });
+  await emptyEnv.sandbox.organizeAction("openAutoOrganizeGlobal");
+  assert.equal(emptyEnv.dialogs.length, 0);
+  assert.match(emptyEnv.toasts[0]?.text || "", /暂无项目.*新建项目/);
+});

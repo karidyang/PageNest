@@ -913,11 +913,20 @@ function nav(n, v, ico, show = false) {
   );
 }
 const navSq = (n) => '<span class="nav-sq" style="--c:' + col(n) + '"></span>';
+function totalProjectLooseCount() {
+  return items.filter((r) => !r.deleted && r.p >= 0 && (r.dir || 0) === 0).length;
+}
 function sidebar() {
+  const looseAll = totalProjectLooseCount();
   $("side").innerHTML =
     ["home", "inbox", "all", "star"]
       .map((n) => nav(names[n], n, i(n), n === "inbox"))
       .join("") +
+    '<button class="nav nav-org" id="sideAutoOrganizeBtn" data-a="openAutoOrganizeGlobal">' +
+    i("spark") +
+    '<span class="tr grow">智能整理</span>' +
+    (looseAll ? '<span class="org-nav-count">' + looseAll + "</span>" : "") +
+    "</button>" +
     '<div class="nav-sep"></div><div class="cap row"><span class="grow">我的项目</span>' +
     ic("plus", "new", "新建项目") +
     "</div>" +
@@ -1911,10 +1920,21 @@ function render(reset = false, afterRecycle = false) {
     if ([...picks.keys()].some((id) => !visible.has(id))) picks = null;
   }
   let title = page === "home" ? "最近收集" : p >= 0 ? "当前目录" : "资料";
+  const looseAll = totalProjectLooseCount();
   let pageHead =
     '<div class="page-head"><h1 class="page-title">' +
     esc(names[page] || "") +
-    '</h1><div class="page-cmds"><button class="btn accent" data-a="add">' +
+    '</h1><div class="page-cmds">' +
+    (page === "all"
+      ? '<button class="btn org-entry-btn" id="allAutoOrganizeBtn" data-a="openAutoOrganizeGlobal">' +
+        i("spark") +
+        "智能整理" +
+        (looseAll
+          ? '<span class="org-count-badge"> · ' + looseAll + "</span>"
+          : "") +
+        "</button>"
+      : "") +
+    '<button class="btn accent" data-a="add">' +
     i("plus") +
     "快速收集</button></div></div>";
   let top =

@@ -24,10 +24,14 @@ const BUILTIN_TEMPLATES = Object.freeze([
         shortLabel: "立项商务",
         keywords: Object.freeze([
           "立项", "方案书", "报价", "预算", "合同", "协议", "招标", "投标",
-          "中标", "商务", "签约", "审批", "预算表",
+          "中标", "中标通知书", "商务", "签约", "审批", "预算表", "营业执照",
+          "统一社会信用代码", "法定代表人", "企业资质", "证照", "执照",
+          "开户许可", "公章", "公司信息", "开票信息", "有限公司", "采购",
+          "销售合同", "合同模版", "合同模板",
         ]),
         auxKeywords: Object.freeze([
           "客户", "甲方", "合作", "授权", "发票", "付款", "商务条款", "roi",
+          "资质", "报价单",
         ]),
         exts: Object.freeze([".pdf", ".docx", ".xlsx"]),
         kindHints: Object.freeze([]),
@@ -38,10 +42,13 @@ const BUILTIN_TEMPLATES = Object.freeze([
         shortLabel: "原始素材",
         keywords: Object.freeze([
           "原稿", "素材", "底图", "原图", "数据源", "原始数据", "样本", "调研",
-          "清单", "名录", "采集", "拍照", "扫描件",
+          "清单", "名录", "采集", "拍照", "扫描件", "密钥", "公钥", "私钥",
+          "证书", "凭据", "配置", "aes", "rsa", "e签宝", "签宝", "账号",
+          "证照扫描",
         ]),
         auxKeywords: Object.freeze([
           "图片", "logo", "字体", "音频", "视频", "截图", "导入", "导出", "原始",
+          "秘钥", "电子签",
         ]),
         exts: Object.freeze([".png", ".jpg", ".jpeg", ".webp", ".heic", ".csv", ".zip", ".mp4"]),
         kindHints: Object.freeze(["图片"]),
@@ -52,10 +59,12 @@ const BUILTIN_TEMPLATES = Object.freeze([
         shortLabel: "过程沟通",
         keywords: Object.freeze([
           "会议纪要", "纪要", "沟通", "讨论", "聊天", "反馈", "评审", "周报",
-          "日报", "进度", "排期", "待办", "跟进", "修改意见",
+          "日报", "进度", "排期", "待办", "跟进", "修改意见", "短信",
+          "短信模板", "消息模板", "通知", "告知书", "联系函",
         ]),
         auxKeywords: Object.freeze([
           "微信", "钉钉", "邮件", "记录", "对齐", "确认", "问答", "备忘", "草稿",
+          "消息",
         ]),
         exts: Object.freeze([".txt", ".md", ".markdown"]),
         kindHints: Object.freeze(["聊天", "笔记"]),
@@ -79,13 +88,13 @@ const BUILTIN_TEMPLATES = Object.freeze([
         name: "05_参考与归档",
         shortLabel: "参考归档",
         keywords: Object.freeze([
-          "参考", "竞品", "行业报告", "规范", "标准", "模板", "案例", "教程",
-          "归档", "历史", "备份", "旧版", "作废",
+          "参考", "竞品", "行业报告", "规范", "标准", "模板", "模版", "范本",
+          "样表", "示例", "案例", "教程", "归档", "历史", "备份", "旧版", "作废",
         ]),
         auxKeywords: Object.freeze([
           "资料", "手册", "政策", "法规", "白皮书", "文章", "收藏",
         ]),
-        exts: Object.freeze([".pdf", ".md", ".txt"]),
+        exts: Object.freeze([".pdf", ".md", ".txt", ".docx", ".xlsx"]),
         kindHints: Object.freeze([]),
       }),
     ]),
@@ -102,10 +111,15 @@ const BUILTIN_TEMPLATES = Object.freeze([
         shortLabel: "项目管理",
         keywords: Object.freeze([
           "排期", "里程碑", "甘特图", "周报", "例会", "纪要", "立项", "预算",
-          "风险", "wbs", "okr", "复盘", "结项", "人员分工",
+          "风险", "wbs", "okr", "复盘", "结项", "人员分工", "中标",
+          "中标通知书", "招标", "投标", "合同", "采购合同", "协议", "报价",
+          "商务", "审批", "签约", "营业执照", "资质", "证照", "统一社会信用代码",
+          "法定代表人", "有限公司", "开户许可", "授权书", "发票", "付款",
+          "合同模版", "合同模板",
         ]),
         auxKeywords: Object.freeze([
-          "计划", "进度", "评审", "沟通", "对齐", "会议", "任务清单",
+          "计划", "进度", "评审", "沟通", "对齐", "会议", "任务清单", "采购",
+          "甲方", "公章", "开票",
         ]),
         exts: Object.freeze([".xlsx", ".docx", ".md"]),
         kindHints: Object.freeze([]),
@@ -116,10 +130,13 @@ const BUILTIN_TEMPLATES = Object.freeze([
         shortLabel: "需求原型",
         keywords: Object.freeze([
           "prd", "需求", "原型", "交互", "流程图", "用户故事", "用例", "埋点",
-          "业务规则", "需求评审", "竞品分析", "调研",
+          "业务规则", "需求评审", "竞品分析", "调研", "短信", "消息模板",
+          "短信模板", "模版", "模板", "通知模板", "话术", "表单", "字段",
+          "角色权限",
         ]),
         auxKeywords: Object.freeze([
           "axure", "figma", "墨刀", "线框图", "页面", "功能清单", "字段说明",
+          "消息",
         ]),
         exts: Object.freeze([".pdf", ".docx", ".png", ".jpg"]),
         kindHints: Object.freeze([]),
@@ -130,10 +147,15 @@ const BUILTIN_TEMPLATES = Object.freeze([
         shortLabel: "设计技术",
         keywords: Object.freeze([
           "架构", "技术方案", "设计文档", "接口文档", "api", "swagger", "数据库",
-          "表结构", "er图", "ddl", "ui", "视觉稿", "切图", "规范",
+          "表结构", "er图", "ddl", "ui", "视觉稿", "切图", "规范", "密钥",
+          "公钥", "私钥", "加密", "解密", "签名", "验签", "证书", "凭据",
+          "token", "secret", "appkey", "appid", "aes", "rsa", "sm2", "sm4",
+          "e签宝", "签宝", "电子签", "第三方", "sdk", "接入", "回调", "webhook",
+          "配置", "测试账号", "账号",
         ]),
         auxKeywords: Object.freeze([
-          "系统设计", "时序图", "部署图", "rfc", "adr", "组件", "代码评审", "性能",
+          "系统设计", "时序图", "部署图", "rfc", "adr", "组件", "代码评审",
+          "性能", "秘钥", "应用",
         ]),
         exts: Object.freeze([".md", ".pdf", ".png", ".svg", ".sql"]),
         kindHints: Object.freeze([]),
@@ -144,7 +166,8 @@ const BUILTIN_TEMPLATES = Object.freeze([
         shortLabel: "测试验收",
         keywords: Object.freeze([
           "测试用例", "测试报告", "缺陷", "bug", "回归", "压测", "性能测试",
-          "安全扫描", "uat", "验收单", "冒烟", "联调",
+          "安全扫描", "uat", "验收单", "冒烟", "联调", "验收报告", "测试环境",
+          "试运行", "检查清单", "问题单", "联调记录", "测试数据",
         ]),
         auxKeywords: Object.freeze([
           "禅道", "jira", "报错", "截图", "日志", "抓包", "复现", "问题清单",
@@ -158,7 +181,8 @@ const BUILTIN_TEMPLATES = Object.freeze([
         shortLabel: "交付运维",
         keywords: Object.freeze([
           "发布说明", "release", "上线清单", "部署手册", "运维", "监控", "告警",
-          "回滚方案", "操作手册", "培训", "交接", "安装包",
+          "回滚方案", "操作手册", "培训", "交接", "安装包", "运维文档",
+          "上线报告", "应急预案", "操作指南", "培训材料", "移交",
         ]),
         auxKeywords: Object.freeze([
           "docker", "jenkins", "k8s", "域名", "证书", "巡检", "sla", "用户指南",
@@ -192,10 +216,14 @@ const BUILTIN_TEMPLATES = Object.freeze([
         shortLabel: "合同协议",
         keywords: Object.freeze([
           "合同", "协议", "补充协议", "框架协议", "采购合同", "销售合同", "授权书",
-          "保密协议", "nda", "签署", "盖章", "扫描件",
+          "保密协议", "nda", "签署", "盖章", "扫描件", "中标", "中标通知书",
+          "招标", "投标", "营业执照", "资质", "证照", "统一社会信用代码",
+          "法定代表人", "有限公司", "e签宝", "签宝", "电子签", "开户许可",
+          "签约", "密钥", "公钥", "私钥", "aes", "rsa",
         ]),
         auxKeywords: Object.freeze([
           "甲方", "乙方", "条款", "违约", "续签", "解除协议", "法务审核",
+          "凭据", "秘钥",
         ]),
         exts: Object.freeze([".pdf", ".docx"]),
         kindHints: Object.freeze([]),
@@ -219,11 +247,12 @@ const BUILTIN_TEMPLATES = Object.freeze([
         name: "03_模板与规范",
         shortLabel: "模板规范",
         keywords: Object.freeze([
-          "模板", "范本", "制度", "规范", "sop", "流程", "报价模板", "合同模板",
-          "作业指导书", "政策", "标准", "清单模板",
+          "模板", "模版", "范本", "制度", "规范", "sop", "流程", "报价模板",
+          "报价模版", "合同模板", "合同模版", "短信模板", "消息模板",
+          "作业指导书", "政策", "标准", "清单模板", "样表",
         ]),
         auxKeywords: Object.freeze([
-          "填写说明", "样表", "空白表", "指引", "须知", "合规",
+          "填写说明", "空白表", "指引", "须知", "合规", "短信",
         ]),
         exts: Object.freeze([".docx", ".xlsx", ".pptx", ".pdf"]),
         kindHints: Object.freeze([]),

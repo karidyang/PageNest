@@ -30,8 +30,270 @@
 
   const MAX_UTF8_FILENAME_BYTES = 180;
   const MAX_TITLE_LEN = 100;
+  const MAX_CORE_NAME_CHARS = 28;
+  const MIN_STEM_UTF8_BYTES = 12;
   const WIN_RESERVED_RE = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i;
   const BAD_NAME_RE = /[\\/:*?"<>|\x00-\x1f\x7f]|[. ]$/;
+
+  function stripNumberPrefixClient(name) {
+    return String(name || "")
+      .normalize("NFC")
+      .trim()
+      .replace(/^\d{1,3}[_\-.\s、]+/, "")
+      .trim();
+  }
+
+  function deriveShortLabelClient(name) {
+    const stripped = stripNumberPrefixClient(name)
+      .replace(/[\\/:*?"<>|\x00-\x1f\s]+/g, "")
+      .replace(/[与和及、，,]+/g, "");
+    return [...stripped].slice(0, 6).join("") || "分类";
+  }
+
+  function sanitizeSegmentClient(str) {
+    return String(str || "")
+      .normalize("NFC")
+      .replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, "-")
+      .replace(/\s+/g, "-")
+      .replace(/-{2,}/g, "-")
+      .replace(/^[-.\s_]+|[-.\s_]+$/g, "");
+  }
+
+  function truncateUtf8SafeClient(str, maxBytes) {
+    if (utf8Bytes(str) <= maxBytes) return str;
+    let out = "";
+    let bytes = 0;
+    for (const ch of [...str]) {
+      const cb = utf8Bytes(ch);
+      if (bytes + cb > maxBytes) break;
+      out += ch;
+      bytes += cb;
+    }
+    return out.replace(/[-.\s_]+$/g, "");
+  }
+
+  function guardWinReservedClient(stem) {
+    return WIN_RESERVED_RE.test(stem) ? "文件_" + stem : stem;
+  }
+
+  function buildStandardTitleClient({ datePrefix, categoryLabel, coreName, version }) {
+    const parts = [
+      sanitizeSegmentClient(datePrefix),
+      sanitizeSegmentClient(categoryLabel),
+      sanitizeSegmentClient(coreName) || "文档",
+      version ? sanitizeSegmentClient(version) : "",
+    ].filter(Boolean);
+    return [...parts.join("_").normalize("NFC")].slice(0, MAX_TITLE_LEN).join("");
+  }
+
+  function buildStandardFileNameClient({
+    datePrefix,
+    categoryLabel,
+    coreName,
+    version,
+    ext,
+    seqSuffix = "",
+    maxBytes = MAX_UTF8_FILENAME_BYTES,
+  }) {
+    const lockedExt = ext ? String(ext).toLowerCase() : "";
+    const extBytes = utf8Bytes(lockedExt);
+    const stemBudget = maxBytes - extBytes;
+    if (stemBudget < MIN_STEM_UTF8_BYTES) return "";
+
+    const safeDate = sanitizeSegmentClient(datePrefix);
+    const safeCat = sanitizeSegmentClient(categoryLabel);
+    const safeVer = version ? sanitizeSegmentClient(version) : "";
+    const safeSeq = seqSuffix ? sanitizeSegmentClient(seqSuffix) : "";
+
+    const prefix = [safeDate, safeCat].filter(Boolean).join("_");
+    const tailParts = [safeVer, safeSeq].filter(Boolean);
+    const tail = tailParts.length ? "_" + tailParts.join("_") : "";
+
+    let core = sanitizeSegmentClient(coreName) || "文档";
+    core = [...core].slice(0, MAX_CORE_NAME_CHARS).join("").replace(/[-.\s_]+$/g, "") || "文档";
+
+    const fixedBytes = utf8Bytes((prefix ? prefix + "_" : "") + tail) + extBytes;
+    const coreBudget = maxBytes - fixedBytes;
+    if (coreBudget >= 4) {
+      core = truncateUtf8SafeClient(core, coreBudget) || "文档";
+    } else {
+      core = truncateUtf8SafeClient(core, Math.max(4, stemBudget - utf8Bytes(tail))) || "文";
+    }
+
+    let stem = (prefix ? prefix + "_" : "") + core + tail;
+    if (!lockedExt && stem.includes(".")) {
+      stem = stem.replace(/\./g, "-").replace(/-{2,}/g, "-").replace(/^[-.\s_]+|[-.\s_]+$/g, "");
+    }
+    stem = guardWinReservedClient(stem).normalize("NFC");
+    if (utf8Bytes(stem) > stemBudget) {
+      const headBudget = stemBudget - utf8Bytes(tail);
+      if (headBudget >= 4) {
+        let head = truncateUtf8SafeClient((prefix ? prefix + "_" : "") + core, headBudget).replace(/[-.\s_]+$/g, "") || "文件";
+        if (!lockedExt && head.includes(".")) {
+          head = head.replace(/\./g, "-").replace(/-{2,}/g, "-").replace(/^[-.\s_]+|[-.\s_]+$/g, "") || "文件";
+        }
+        stem = guardWinReservedClient(head + tail).normalize("NFC");
+      }
+      stem = truncateUtf8SafeClient(stem, stemBudget).replace(/[. ]+$/g, "") || "";
+    }
+    if (!lockedExt && stem.includes(".")) {
+      stem = stem.replace(/\./g, "-").replace(/-{2,}/g, "-").replace(/^[-.\s_]+|[-.\s_]+$/g, "");
+    }
+    if (!stem) return "";
+    const fullName = (stem + lockedExt).normalize("NFC");
+    if (utf8Bytes(fullName) > maxBytes || !safeFileNameCheck(fullName).ok) return "";
+    if (splitLockedExt(fullName).ext !== lockedExt) return "";
+    return fullName;
+  }
+
+  function isMeaninglessStemClient(stem) {
+    const s = String(stem || "").normalize("NFC").trim();
+    if (!s) return true;
+    if (/^\d+$/.test(s)) return true;
+    if (/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(s)) return true;
+    if (/^[a-f0-9]{12,}$/i.test(s)) return true;
+    if (/^[a-f0-9_-]{16,}$/i.test(s) && /[a-f]/i.test(s) && /\d/.test(s)) return true;
+    return /^(?:wechatimg|mmexport|wx_camera_|wxwork(?:capture)?|dingtalk|img|dsc|pxl|screenshot|screen\s?shot|截屏|屏幕快照|微信图片|企业微信截图|未命名|新建.*文档|document|image|photo|scan)[\s_\-0-9()（）.]*$/i.test(
+      s,
+    );
+  }
+
+  function matchKeywordClient(haystackLower, kw) {
+    const k = String(kw || "").normalize("NFC").trim().toLowerCase();
+    if (!k) return false;
+    if (/^[a-z0-9]+$/.test(k)) {
+      const escaped = k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return new RegExp("(?<![a-z0-9])" + escaped + "(?![a-z0-9])", "i").test(haystackLower);
+    }
+    return haystackLower.includes(k);
+  }
+
+  /**
+   * Step 1 毫秒级纯同步模板预打分（仅基于元信息与已有短正文，不触发 OCR），
+   * 返回各模板预计可匹配数与推荐模板 ID（全为 0 时默认回退 general-5）。
+   */
+  function estimateTemplateMatches(templatesList, allItems, projectIndex, includeSubfolders) {
+    const targetItems = (allItems || []).filter(
+      (r) =>
+        !r.deleted &&
+        r.p === projectIndex &&
+        (includeSubfolders ? true : (r.dir || 0) === 0),
+    );
+    const total = targetItems.length;
+    const byId = new Map();
+    const summaries = [];
+
+    for (const tpl of templatesList || []) {
+      const folders = tpl.folders || [];
+      const extFreq = new Map();
+      for (const f of folders) {
+        for (const e of new Set(f.exts || [])) {
+          extFreq.set(e, (extFreq.get(e) || 0) + 1);
+        }
+      }
+      let matched = 0;
+      let close = 0;
+      for (const r of targetItems) {
+        const files = r.files || [];
+        const nameH = files.flatMap((f) => [f.name, f.original]).filter(Boolean).join(" ").normalize("NFC").toLowerCase();
+        const metaH = [r.title, r.note, r.tags, r.summary, r.src].filter(Boolean).join(" ").normalize("NFC").toLowerCase();
+        const bodyH = [r.text, ...files.map((f) => f.content || "")].filter(Boolean).join("\n").normalize("NFC").toLowerCase();
+        const itemExts = new Set(files.map((f) => splitLockedExt(f.name).ext).filter(Boolean));
+        const allM = files.length > 0 && files.every((f) => isMeaninglessStemClient(splitLockedExt(f.name).stem));
+        const bHW = allM ? 2.8 : 1.8;
+        const bAW = allM ? 1.2 : 0.8;
+
+        let s1 = 0, s2 = 0, sem1 = 0;
+        for (let idx = 0; idx < folders.length; idx++) {
+          const slot = folders[idx];
+          let sem = 0;
+          let prior = 0;
+          const base = stripNumberPrefixClient(slot.name);
+          if (base && base.length >= 2) {
+            if (matchKeywordClient(nameH, base)) sem += 3.0;
+            else if (matchKeywordClient(metaH, base)) sem += 2.4;
+          }
+          let bh = 0;
+          for (const kw of slot.keywords || []) {
+            if (matchKeywordClient(nameH, kw)) sem += 3.0;
+            else if (matchKeywordClient(metaH, kw)) sem += 2.4;
+            else if (bodyH && matchKeywordClient(bodyH, kw) && bh < 3) { sem += bHW; bh++; }
+          }
+          let ba = 0;
+          for (const kw of slot.auxKeywords || []) {
+            if (matchKeywordClient(nameH, kw)) sem += 1.5;
+            else if (matchKeywordClient(metaH, kw)) sem += 1.2;
+            else if (bodyH && matchKeywordClient(bodyH, kw) && ba < 3) { sem += bAW; ba++; }
+          }
+          const matchedExts = (slot.exts || []).filter((e) => itemExts.has(e));
+          if (matchedExts.length) {
+            const hasExclusive = matchedExts.some((e) => (extFreq.get(e) || 0) === 1);
+            prior += hasExclusive ? 0.4 : 0.2;
+          }
+          if ((slot.kindHints || []).includes(r.kind)) prior += 1.2;
+          const sc = sem + prior;
+          if (sc > s1 || (sc === s1 && sem > sem1)) {
+            s2 = s1;
+            s1 = sc;
+            sem1 = sem;
+          } else if (sc > s2) {
+            s2 = sc;
+          }
+        }
+        if (sem1 > 0) {
+          if (s1 >= 2.8 && (s2 === 0 || s1 / s2 >= 1.25 || s1 - s2 >= 0.8)) matched++;
+          else if (s1 >= 1.8 && s2 > 0 && s1 / s2 < 1.25 && s1 - s2 < 0.8) close++;
+        }
+      }
+      const stat = { id: tpl.id, builtin: !!tpl.builtin, matched, close, total };
+      byId.set(tpl.id, stat);
+      summaries.push(stat);
+    }
+
+    const builtinOnly = summaries.filter((s) => s.builtin);
+    let recommendedId = builtinOnly[0]?.id || "general-5";
+    if (builtinOnly.length) {
+      const sorted = [...builtinOnly].sort(
+        (a, b) =>
+          b.matched - a.matched ||
+          b.close - a.close ||
+          (a.id === "general-5" ? -1 : b.id === "general-5" ? 1 : 0),
+      );
+      recommendedId = sorted[0].matched > 0 ? sorted[0].id : (builtinOnly.some((s) => s.id === "general-5") ? "general-5" : sorted[0].id);
+    }
+    return { total, recommendedId, byId, summaries };
+  }
+
+  /**
+   * 决定智能整理向导默认选中的项目索引：
+   * - 非全局入口且指定/当前位于项目页：定位当前项目；
+   * - 全局入口（左侧栏 / 全部资料）：自动预选根目录散放文件最多的项目；
+   * - 无任何项目：返回 -1。
+   */
+  function pickDefaultProjectIndex(projects, allItems, preferredIdx, isGlobal = false) {
+    if (!Array.isArray(projects) || !projects.length) return -1;
+    if (!isGlobal && Number.isInteger(preferredIdx) && preferredIdx >= 0 && projects[preferredIdx]) {
+      return preferredIdx;
+    }
+    let bestIdx = 0;
+    let bestLoose = -1;
+    let bestAll = -1;
+    for (let i = 0; i < projects.length; i++) {
+      let loose = 0;
+      let total = 0;
+      for (const r of allItems || []) {
+        if (r.deleted || r.p !== i) continue;
+        total++;
+        if ((r.dir || 0) === 0) loose++;
+      }
+      if (loose > bestLoose || (loose === bestLoose && total > bestAll)) {
+        bestIdx = i;
+        bestLoose = loose;
+        bestAll = total;
+      }
+    }
+    return bestIdx;
+  }
 
   function htmlEsc(v) {
     const e = host.esc(v); if (typeof e === "string") return e;
@@ -340,10 +602,34 @@
     };
   }
 
-  async function openAutoOrganizeWizard(projectIdx) {
-    const p = Number.isInteger(projectIdx) ? projectIdx : host.projectId();
-    if (!Number.isInteger(p) || p < 0 || !host.projects()?.[p]) {
-      host.msg("请先进入一个项目后再使用智能整理");
+  function refreshTemplateEstimates(state, autoPick = false) {
+    const allTemplates = [
+      ...(state.templates?.builtin || []).map((t) => ({ ...t, builtin: true })),
+      ...(state.templates?.custom || []).map((t) => ({ ...t, builtin: false })),
+    ];
+    const est = estimateTemplateMatches(
+      allTemplates,
+      host.items(),
+      state.projectIndex,
+      state.includeSubfolders,
+    );
+    state.templateEstimates = est;
+    if (autoPick && !state.userPickedTemplate && state.mode === "builtin" && est.recommendedId) {
+      state.selectedTemplateId = est.recommendedId;
+    }
+  }
+
+  async function openAutoOrganizeWizard(projectIdx, opts = {}) {
+    const projs = host.projects() || [];
+    if (!projs.length) {
+      host.msg("资料库暂无项目，请先新建项目并存入资料后再使用智能整理");
+      return;
+    }
+    const isGlobal = opts.global === true;
+    const preferred = Number.isInteger(projectIdx) ? projectIdx : host.projectId();
+    const p = pickDefaultProjectIndex(projs, host.items(), preferred, isGlobal);
+    if (p < 0 || !projs[p]) {
+      host.msg("请先新建项目后再使用智能整理");
       return;
     }
     const loose = projectLooseCount(p);
@@ -353,11 +639,13 @@
       closed: false,
       step: 1,
       projectIndex: p,
-      projectName: host.projects()[p].n,
+      projectName: projs[p].n,
       includeSubfolders: loose === 0 && all > 0,
       mode: "builtin",
       templates: { builtin: [], custom: [], warning: "" },
       selectedTemplateId: "general-5",
+      userPickedTemplate: false,
+      templateEstimates: null,
       customEditor: null,
       renameFiles: true,
       renameCompositeFiles: true, // Q1 默认 true
@@ -384,6 +672,7 @@
       const tplData = await host.call("organizeTemplatesList");
       if (!isAliveState(state)) return;
       state.templates = tplData || { builtin: [], custom: [], warning: "" };
+      refreshTemplateEstimates(state, true);
     } catch (e) {
       if (!isAliveState(state)) return;
       state.aiError = e.message || "无法读取整理模板";
@@ -428,9 +717,31 @@
       html += '<p class="org-warn-banner">' + htmlEsc(state.templates.warning) + "</p>";
     }
 
-    // 1. 整理范围
+    // 1. 整理范围与目标项目选择
+    const projs = host.projects() || [];
     html += '<section class="org-sec">';
     html += '<h3 class="org-sec-title">整理范围 · ' + htmlEsc(state.projectName) + "</h3>";
+    html += '<div class="org-proj-row">';
+    html += '<label class="org-field-lbl" for="orgProjectSelect">整理项目</label>';
+    html += '<select id="orgProjectSelect" data-org-change="project">';
+    for (let idx = 0; idx < projs.length; idx++) {
+      const pr = projs[idx];
+      const pLoose = projectLooseCount(idx);
+      const pAll = projectAllCount(idx);
+      html +=
+        '<option value="' +
+        idx +
+        '"' +
+        (idx === state.projectIndex ? " selected" : "") +
+        ">" +
+        htmlEsc(pr.n) +
+        "（" +
+        pLoose +
+        " 份散放" +
+        (pAll > pLoose ? "，共 " + pAll + " 份" : "") +
+        "）</option>";
+    }
+    html += "</select></div>";
     html += '<div class="org-scope-row">';
     html +=
       '<label class="org-radio"><input type="radio" name="orgScope" value="root"' +
@@ -479,9 +790,14 @@
     html += "</div>";
 
     if (state.mode === "builtin") {
+      if (!state.templateEstimates) refreshTemplateEstimates(state, false);
+      const est = state.templateEstimates;
+      const recId = est?.recommendedId || "general-5";
       html += '<div class="org-tpl-grid">';
       for (const tpl of builtinList) {
         const on = state.selectedTemplateId === tpl.id;
+        const tEst = est?.byId?.get(tpl.id);
+        const isRec = tEst && tEst.matched > 0 && tpl.id === recId;
         html +=
           '<button type="button" class="org-tpl-card' +
           (on ? " sel" : "") +
@@ -490,7 +806,16 @@
           '">' +
           '<div class="org-tpl-head"><b>' +
           htmlEsc(tpl.name) +
-          '</b><span class="org-badge">' +
+          "</b>" +
+          (isRec ? '<span class="org-badge org-badge-rec">推荐</span>' : "") +
+          (tEst
+            ? '<span class="org-badge org-badge-match">预计可匹配 ' +
+              tEst.matched +
+              "/" +
+              tEst.total +
+              "</span>"
+            : "") +
+          '<span class="org-badge">' +
           (tpl.folders?.length || 0) +
           " 个子目录</span></div>" +
           '<p class="small">' +
@@ -529,9 +854,12 @@
       if (!customList.length) {
         html += '<p class="small org-empty-note">暂无自定义模板，可点击上方「新建模板」创建，或从 AI 建议结构另存。</p>';
       } else {
+        if (!state.templateEstimates) refreshTemplateEstimates(state, false);
+        const est = state.templateEstimates;
         html += '<div class="org-tpl-grid">';
         for (const tpl of customList) {
           const on = state.selectedTemplateId === tpl.id;
+          const tEst = est?.byId?.get(tpl.id);
           html +=
             '<div class="org-tpl-card' +
             (on ? " sel" : "") +
@@ -540,7 +868,15 @@
             htmlEsc(tpl.id) +
             '"><b>' +
             htmlEsc(tpl.name) +
-            '</b></button><button type="button" class="outline sm" data-a="orgCustomEdit:' +
+            "</b></button>" +
+            (tEst
+              ? '<span class="org-badge org-badge-match">预计可匹配 ' +
+                tEst.matched +
+                "/" +
+                tEst.total +
+                "</span>"
+              : "") +
+            '<button type="button" class="outline sm" data-a="orgCustomEdit:' +
             htmlEsc(tpl.id) +
             '">编辑</button><button type="button" class="outline sm danger" data-a="orgCustomDel:' +
             htmlEsc(tpl.id) +
@@ -729,17 +1065,22 @@
       good: rows.filter((r) => r.level === "good").length,
       close: rows.filter((r) => r.level === "close").length,
       none: rows.filter((r) => r.level === "none").length,
-      skipped: rows.filter((r) => !r.selected).length,
+      manualUnchecked: rows.filter((r) => !r.selected && r.manualUnchecked).length,
     };
     const missIds = rows
       .filter((r) => !r.selected || r.level !== "good")
       .map((r) => r.id);
+    const unmatchedCount = rows.filter((r) => r.level === "none" || r.level === "close").length;
+    const showLowHitBanner =
+      rows.length > 0 &&
+      missIds.length > 0 &&
+      (unmatchedCount / rows.length > 0.3 || unmatchedCount >= 5);
 
     const visibleRows = rows.filter((r) => {
       if (state.filterTab === "good") return r.level === "good";
       if (state.filterTab === "close") return r.level === "close";
       if (state.filterTab === "none") return r.level === "none";
-      if (state.filterTab === "skipped") return !r.selected;
+      if (state.filterTab === "manualUnchecked") return !r.selected && !!r.manualUnchecked;
       return true;
     });
 
@@ -750,15 +1091,19 @@
         !slots.some((s) => s.existingFolderId === f.id),
     );
 
-    let html = '<div class="org-step2-top">';
-    html += '<div class="org-filter-bar" role="tablist">';
-    for (const [key, label] of [
+    const filterTabs = [
       ["all", "全部"],
       ["good", "已归类"],
       ["close", "候选接近"],
       ["none", "待确认"],
-      ["skipped", "已跳过"],
-    ]) {
+    ];
+    if (counts.manualUnchecked > 0 || state.filterTab === "manualUnchecked") {
+      filterTabs.push(["manualUnchecked", "已手动取消"]);
+    }
+
+    let html = '<div class="org-step2-top">';
+    html += '<div class="org-filter-bar" role="tablist">';
+    for (const [key, label] of filterTabs) {
       html +=
         '<button type="button" role="tab" aria-selected="' +
         (state.filterTab === key) +
@@ -805,6 +1150,32 @@
         '<div class="org-warn-banner" id="orgAiWarnings">' +
         state.aiClassifyWarnings.map((w) => "<div>" + htmlEsc(w) + "</div>").join("") +
         "</div>";
+    }
+
+    if (showLowHitBanner && !state.aiClassifyPreview) {
+      html += '<div class="org-lowhit-banner" id="orgLowHitBanner" role="status">';
+      if (modelEnabled) {
+        html +=
+          '<div class="org-lowhit-text"><b>离线规则还有 ' +
+          missIds.length +
+          "/" +
+          rows.length +
+          ' 份资料待确认</b><span class="small">可用 AI 复判未命中项（外发前会先展示脱敏预览并经你确认），或返回切换更匹配的模板。</span></div>' +
+          '<div class="row org-lowhit-actions"><button type="button" class="primary sm" id="orgLowHitAiBtn" data-a="orgAiClassifyPreview"' +
+          (state.aiClassifyBusy ? " disabled" : "") +
+          ">用 AI 复判未命中项 (" +
+          missIds.length +
+          ')</button><button type="button" class="outline sm" data-a="orgBackStep1">切换模板</button></div>';
+      } else {
+        html +=
+          '<div class="org-lowhit-text"><b>离线规则还有 ' +
+          missIds.length +
+          "/" +
+          rows.length +
+          ' 份资料待确认</b><span class="small">可返回切换更匹配的模板、手动为条目指定目标目录，或在设置中配置模型启用 AI 复判。</span></div>' +
+          '<div class="row org-lowhit-actions"><button type="button" class="outline sm" data-a="orgBackStep1">切换模板</button><button type="button" class="outline sm" data-a="orgGotoSettings">前往设置配置模型</button></div>';
+      }
+      html += "</div>";
     }
 
     if (state.aiClassifyPreview) {
@@ -882,7 +1253,11 @@
           badgeCls +
           '">' +
           badgeText +
-          (row.confidence ? " · " + Math.round(row.confidence * 100) + "%" : "") +
+          (row.level === "none" && !row.confidence
+            ? " · 未命中"
+            : row.confidence
+              ? " · " + Math.round(row.confidence * 100) + "%"
+              : "") +
           "</span>";
         html += "</div>";
 
@@ -1106,9 +1481,27 @@
       if (!orgState) return;
       const el = e.target;
       const chg = el.dataset?.orgChange;
+      if (chg === "project") {
+        const nextP = Number(el.value);
+        const projs = host.projects() || [];
+        if (Number.isInteger(nextP) && projs[nextP]) {
+          orgState.projectIndex = nextP;
+          orgState.projectName = projs[nextP].n;
+          const pLoose = projectLooseCount(nextP);
+          const pAll = projectAllCount(nextP);
+          orgState.includeSubfolders = pLoose === 0 && pAll > 0;
+          orgState.aiTreePreview = null;
+          orgState.aiTreeFolders = null;
+          orgState.plan = null;
+          refreshTemplateEstimates(orgState, true);
+          renderOrganizeWizard();
+        }
+        return;
+      }
       if (chg === "scope") {
         orgState.includeSubfolders = el.value === "all";
         orgState.aiTreePreview = null;
+        refreshTemplateEstimates(orgState, true);
         renderOrganizeWizard();
         return;
       }
@@ -1158,6 +1551,11 @@
         orgState.userEditedIds.add(row.id);
         if (kind === "select") {
           row.selected = !!el.checked;
+          if (!row.selected && (row.initiallySelected || row.level === "good" || row.targetSlotId || row.targetDir !== row.beforeDir)) {
+            row.manualUnchecked = true;
+          } else if (row.selected) {
+            row.manualUnchecked = false;
+          }
           renderOrganizeWizard();
         } else if (kind === "target") {
           applyTargetSelection(row, el.value);
@@ -1184,6 +1582,7 @@
       orgState.userEditedIds.add(row.id);
       if (kind === "title") {
         row.afterTitle = el.value;
+        row.userEditedTitle = true;
         updateLiveValidationInPlace();
       } else if (kind === "file") {
         const fp = row.files?.[Number(fIdxStr)];
@@ -1191,30 +1590,92 @@
         const lockedExt = splitLockedExt(fp.beforeName).ext;
         fp.afterName = composeLockedFileName(el.value, lockedExt);
         fp.willRename = fp.afterName !== fp.beforeName;
+        fp.userEdited = true;
         updateLiveValidationInPlace();
       }
     };
   }
 
-  function applyTargetSelection(row, val) {
+  function applyTargetSelectionToRow(row, val, planSlots, allFolders, opts = {}) {
+    const renameFiles = opts.renameFiles !== false;
+    const renameCompositeFiles = opts.renameCompositeFiles !== false;
+    let newShortLabel = "";
+
     if (val.startsWith("slot:")) {
       const slotId = val.slice(5);
-      const slot = orgState.plan.slots.find((s) => s.slotId === slotId);
+      const slot = (planSlots || []).find((s) => s.slotId === slotId);
       row.targetSlotId = slotId;
       row.targetDir = 0;
       row.targetFolderName = slot ? slot.name : "";
       row.willCreateFolder = !!slot?.willCreate;
       row.selected = true;
+      row.manualUnchecked = false;
+      newShortLabel = slot?.shortLabel || deriveShortLabelClient(slot?.name || "");
     } else if (val.startsWith("dir:")) {
       const dirId = Number(val.slice(4));
-      const slot = orgState.plan.slots.find((s) => s.existingFolderId === dirId);
-      const folder = host.folders().find((f) => f.id === dirId);
+      const slot = (planSlots || []).find((s) => s.existingFolderId === dirId);
+      const folder = (allFolders || []).find((f) => f.id === dirId);
       row.targetSlotId = null;
       row.targetDir = dirId;
       row.targetFolderName = slot?.name || folder?.n || "";
       row.willCreateFolder = false;
-      if (dirId !== row.beforeDir) row.selected = true;
+      if (dirId !== row.beforeDir) {
+        row.selected = true;
+        row.manualUnchecked = false;
+      }
+      newShortLabel =
+        slot?.shortLabel || (dirId > 0 ? deriveShortLabelClient(folder?.n || "") : "");
+    } else {
+      return row;
     }
+
+    if (renameFiles) {
+      if (!row.userEditedTitle && row.renameParts) {
+        const nextTitle = buildStandardTitleClient({
+          datePrefix: row.renameParts.datePrefix,
+          categoryLabel: newShortLabel,
+          coreName: row.renameParts.coreName,
+          version: row.renameParts.version,
+        });
+        if (nextTitle) {
+          row.afterTitle = nextTitle;
+          row.renameParts.categoryLabel = newShortLabel;
+        }
+      }
+      for (const fp of row.files || []) {
+        if (
+          fp.userEdited ||
+          fp.blockedByPending ||
+          fp.blockedByLongExt ||
+          (row.isComposite && !renameCompositeFiles) ||
+          !fp.renameParts
+        ) {
+          continue;
+        }
+        const lockedExt = splitLockedExt(fp.beforeName).ext;
+        const nextName = buildStandardFileNameClient({
+          datePrefix: fp.renameParts.datePrefix,
+          categoryLabel: newShortLabel,
+          coreName: fp.renameParts.coreName,
+          version: fp.renameParts.version,
+          ext: lockedExt,
+          seqSuffix: fp.renameParts.baseSeq || "",
+        });
+        if (nextName) {
+          fp.afterName = nextName;
+          fp.willRename = nextName !== fp.beforeName;
+          fp.renameParts.categoryLabel = newShortLabel;
+        }
+      }
+    }
+    return row;
+  }
+
+  function applyTargetSelection(row, val) {
+    applyTargetSelectionToRow(row, val, orgState?.plan?.slots, host.folders(), {
+      renameFiles: orgState?.renameFiles !== false,
+      renameCompositeFiles: orgState?.renameCompositeFiles !== false,
+    });
   }
 
   function updateLiveValidationInPlace() {
@@ -1360,6 +1821,12 @@
       }
       const plan = await host.call("organizePreviewOffline", arg);
       if (!isAliveState(state)) return;
+      for (const item of plan?.items || []) {
+        item.initiallySelected = !!item.selected;
+        item.manualUnchecked = false;
+        item.userEditedTitle = false;
+        for (const fp of item.files || []) fp.userEdited = false;
+      }
       state.plan = plan;
       state.step = 2;
       state.filterTab = "all";
@@ -1445,7 +1912,13 @@
       state.plan.items = state.plan.items.map((existing) => {
         // 保留用户已手改的行
         if (state.userEditedIds.has(existing.id)) return existing;
-        return mergedById.get(existing.id) || existing;
+        const next = mergedById.get(existing.id);
+        if (!next) return existing;
+        next.initiallySelected = !!next.selected;
+        next.manualUnchecked = false;
+        next.userEditedTitle = false;
+        for (const fp of next.files || []) fp.userEdited = false;
+        return next;
       });
       if (Array.isArray(res.slots) && res.slots.length) {
         state.plan.slots = res.slots;
@@ -1643,6 +2116,8 @@
     switch (cmd) {
       case "openAutoOrganize":
         return openAutoOrganizeWizard();
+      case "openAutoOrganizeGlobal":
+        return openAutoOrganizeWizard(undefined, { global: true });
       case "autoOrganizeUndo":
         return runAutoOrganizeUndo();
       case "orgMode":
@@ -1654,7 +2129,7 @@
           }
         } else if (x === "builtin" && orgState.templates?.builtin?.length) {
           if (!orgState.templates.builtin.some((t) => t.id === orgState.selectedTemplateId)) {
-            orgState.selectedTemplateId = orgState.templates.builtin[0].id;
+            orgState.selectedTemplateId = orgState.templateEstimates?.recommendedId || orgState.templates.builtin[0].id;
           }
         }
         renderOrganizeWizard();
@@ -1662,6 +2137,7 @@
       case "orgPickTpl":
         if (!orgState) return true;
         orgState.selectedTemplateId = x;
+        orgState.userPickedTemplate = true;
         renderOrganizeWizard();
         return true;
       case "orgCustomNew":
@@ -1841,6 +2317,9 @@
       formatUndoFeedback,
       renderUndoDetailsHtml,
       computeNeededNewFolders,
+      estimateTemplateMatches,
+      pickDefaultProjectIndex,
+      applyTargetSelectionToRow,
     });
   }
 })(typeof window !== "undefined" ? window : globalThis);

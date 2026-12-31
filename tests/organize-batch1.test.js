@@ -1628,3 +1628,163 @@ test("B1-13：真实冻结件 protection.update() 集成测试（正常整理、
   );
   assert.equal(fssync.existsSync(destCopy), false);
 });
+
+// ============================================================
+// 11. 阶段 2 召回与体验优化回归：5×3 真实样本全命中、零语义归 0%、受限并发摘录与乱码标题同步
+// ============================================================
+
+test("B1-14：5 份真实样本在 3 套内置模板下均 5/5 清晰归类为 good、零语义命中归 0% 且模板推荐准确", () => {
+  const realSamples = [
+    {
+      label: "E 签宝应用",
+      item: {
+        id: 1, p: 0, dir: 0, kind: "组合资料", title: "E 签宝应用", text: "", note: "", tags: "", summary: "", src: "",
+        files: [
+          { key: "k1", name: "aes.txt", original: "aes.txt", size: 64, content: "AES_KEY=xxxx" },
+          { key: "k2", name: "rsa.txt", original: "rsa.txt", size: 256, content: "-----BEGIN PUBLIC KEY-----" },
+        ],
+      },
+      excerpt: "AES_KEY=xxxx\n-----BEGIN PUBLIC KEY-----",
+    },
+    {
+      label: "营业执照哈希图",
+      item: {
+        id: 2, p: 0, dir: 0, kind: "图片", title: "172a82f3361e88af77492b6edab9f855.jpg", text: "", note: "", tags: "", summary: "", src: "",
+        files: [{ key: "k3", name: "172a82f3361e88af77492b6edab9f855.jpg", original: "172a82f3361e88af77492b6edab9f855.jpg", size: 120000 }],
+      },
+      excerpt: "霍尔果斯华信大唐国际资本管理有限公司\n营业执照\n统一社会信用代码 91654004MA78XXXXXX\n法定代表人 张三",
+    },
+    {
+      label: "中标通知书",
+      item: {
+        id: 3, p: 0, dir: 0, kind: "文件", title: "中标通知书(1)(1).pdf", text: "", note: "", tags: "", summary: "", src: "",
+        files: [{ key: "k4", name: "中标通知书(1)(1).pdf", original: "中标通知书(1)(1).pdf", size: 200000 }],
+      },
+      excerpt: "",
+    },
+    {
+      label: "采购合同模版",
+      item: {
+        id: 4, p: 0, dir: 0, kind: "文件", title: "毛棉籽采购（到场）合同模版1.xlsx", text: "", note: "", tags: "", summary: "", src: "",
+        files: [{ key: "k5", name: "毛棉籽采购（到场）合同模版1.xlsx", original: "毛棉籽采购（到场）合同模版1.xlsx", size: 30000 }],
+      },
+      excerpt: "",
+    },
+    {
+      label: "短信消息模板",
+      item: {
+        id: 5, p: 0, dir: 0, kind: "文件", title: "籽籽通短信消息模板.docx", text: "", note: "", tags: "", summary: "", src: "",
+        files: [{ key: "k6", name: "籽籽通短信消息模板.docx", original: "籽籽通短信消息模板.docx", size: 20000 }],
+      },
+      excerpt: "",
+    },
+  ];
+
+  // 5 真实样本 × 3 内置模板全部 5/5 good，零打平、零 17% 假分
+  for (const tpl of templates.BUILTIN_TEMPLATES) {
+    const slots = templates.resolveTemplateFolders(tpl.folders, [], 0);
+    for (const sample of realSamples) {
+      const cls = engine.classifySingleItem(sample.item, slots, null, sample.excerpt);
+      assert.equal(cls.level, "good", `${tpl.id} 下「${sample.label}」应归类为 good，实际 ${cls.level} (${cls.why})`);
+      assert.ok(cls.targetSlot, `${tpl.id} 下「${sample.label}」应有目标槽位`);
+      assert.ok(cls.confidence >= 0.72, `${tpl.id} 下「${sample.label}」置信度应 >=0.72`);
+    }
+
+    // 零语义命中仅靠扩展名/图片先验必须归 none + confidence === 0（彻底消除 17% 假分）
+    for (const zeroItem of [
+      { id: 91, p: 0, dir: 0, kind: "文件", title: "未知文档xyz.pdf", files: [{ key: "z1", name: "未知文档xyz.pdf" }] },
+      { id: 92, p: 0, dir: 0, kind: "图片", title: "abcdef1234567890.jpg", files: [{ key: "z2", name: "abcdef1234567890.jpg" }] },
+      { id: 93, p: 0, dir: 0, kind: "文件", title: "foo.txt", files: [{ key: "z3", name: "foo.txt" }] },
+    ]) {
+      const zCls = engine.classifySingleItem(zeroItem, slots, null, "");
+      assert.equal(zCls.level, "none");
+      assert.equal(zCls.confidence, 0, `${tpl.id} 下无语义命中的 ${zeroItem.title} 必须归 0%，不得虚标 17%`);
+      assert.match(zCls.why, /未命中关键词/);
+    }
+  }
+
+  // recommendTemplates：纯软件产研项目推荐 software-lifecycle；全零命中回退 general-5
+  const swDb = {
+    projects: [{ n: "研发" }],
+    folders: [],
+    items: [
+      { id: 1, p: 0, dir: 0, deleted: false, kind: "文件", title: "支付PRD需求.docx", files: [{ name: "支付PRD需求.docx" }] },
+      { id: 2, p: 0, dir: 0, deleted: false, kind: "文件", title: "系统架构接口文档.md", files: [{ name: "系统架构接口文档.md" }] },
+      { id: 3, p: 0, dir: 0, deleted: false, kind: "文件", title: "回归缺陷测试用例.xlsx", files: [{ name: "回归缺陷测试用例.xlsx" }] },
+    ],
+  };
+  const swRec = engine.recommendTemplates(swDb, 0, templates.BUILTIN_TEMPLATES);
+  assert.equal(swRec.recommendedId, "software-lifecycle");
+  assert.equal(swRec.estimates.find((x) => x.id === "software-lifecycle").matched, 3);
+
+  const emptyDb = {
+    projects: [{ n: "杂项" }],
+    folders: [],
+    items: [
+      { id: 1, p: 0, dir: 0, deleted: false, kind: "文件", title: "qwerty.bin", files: [{ name: "qwerty.bin" }] },
+    ],
+  };
+  const fallbackRec = engine.recommendTemplates(emptyDb, 0, templates.BUILTIN_TEMPLATES);
+  assert.equal(fallbackRec.recommendedId, "general-5");
+});
+
+test("B1-15：只读摘录上限 1500 字/12s 超时、受限并发=3 及乱码文件待确认态同步 OCR 可读标题", async (t) => {
+  assert.equal(engine.MAX_EXCERPT_CHARS, 1500);
+  assert.equal(engine.EXCERPT_TIMEOUT_MS, 12000);
+  assert.equal(engine.EXTRACT_CONCURRENCY, 3);
+
+  const root = await makeTempDir("org-conc-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const lib = await Library.create(join(root, "lib"), "sec-conc");
+  await lib.commit((db) => {
+    db.projects.push({ n: "并发与乱码测试", k: 0 });
+  });
+
+  // 1) 6 份 PDF 文件验证只读摘录并发峰值 <= 3 且 > 1（真实并发提速）
+  const createdTs = new Date(2026, 11, 28).getTime();
+  for (let i = 0; i < 6; i++) {
+    await addFileItem(lib, root, {
+      name: `未知扫描件${i}.pdf`,
+      content: `pdf-${i}`,
+      created: createdTs,
+    });
+  }
+  // 2) 乱码哈希图，OCR 提取出无关键词的纯地名标题（保持待确认态），验证「新展示标题」已同步为可读核心名（不含 .jpg）
+  const hashImg = await addFileItem(lib, root, {
+    name: "172a82f3361e88af77492b6edab9f855.jpg",
+    content: "fake-jpg",
+    created: createdTs,
+  });
+
+  let active = 0;
+  let maxActive = 0;
+  engine.clearSessionCache();
+  const tpl = templates.BUILTIN_TEMPLATES.find((x) => x.id === "software-lifecycle");
+  const plan = await engine.planOfflineOrganize(lib, {
+    projectIndex: 0,
+    templateFolders: tpl.folders,
+    extractContent: true,
+    nowYear: 2026,
+    readTextFn: async (f) => {
+      active++;
+      if (active > maxActive) maxActive = active;
+      await new Promise((r) => setTimeout(r, 35));
+      active--;
+      if (f.name.startsWith("172a82f3")) {
+        return {
+          parts: [{ source: "ocr", text: "新疆霍尔果斯园区现场实拍\n无特定业务词" }],
+        };
+      }
+      return { parts: [{ source: "pdf", text: "普通正文".repeat(300) }] };
+    },
+  });
+
+  assert.ok(maxActive >= 2 && maxActive <= 3, `受限并发峰值应在 [2, 3]，实际 ${maxActive}`);
+  const hashPlan = plan.items.find((x) => x.id === hashImg.id);
+  assert.equal(hashPlan.selected, false);
+  assert.equal(hashPlan.level, "none");
+  assert.equal(hashPlan.confidence, 0);
+  assert.equal(hashPlan.afterTitle, "20261228_新疆霍尔果斯园区现场实拍");
+  assert.equal(hashPlan.files[0].afterName, "20261228_新疆霍尔果斯园区现场实拍.jpg");
+  assert.ok(hashPlan.renameParts && hashPlan.renameParts.fromContent === true);
+});

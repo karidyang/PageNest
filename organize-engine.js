@@ -11,8 +11,9 @@ const {
   resolveTemplateFolders,
 } = require("./organize-templates");
 
-const MAX_EXCERPT_CHARS = 800;
-const EXCERPT_TIMEOUT_MS = 8000;
+const MAX_EXCERPT_CHARS = 1500;
+const EXCERPT_TIMEOUT_MS = 12000;
+const EXTRACT_CONCURRENCY = 3;
 const MAX_SESSION_CACHE_ENTRIES = 500;
 const MAX_FILENAME_UTF8_BYTES = 180;
 const MAX_CORE_NAME_CHARS = 28;
@@ -538,6 +539,7 @@ function deriveReadableCoreName({
   const meaningless = !origStem || isMeaninglessName(origStem);
 
   let core = "";
+  let fromContent = false;
   if (typeof aiCoreName === "string" && aiCoreName.trim()) {
     core = stripNoiseWords(aiCoreName);
   }
@@ -551,10 +553,12 @@ function deriveReadableCoreName({
     const excerptHeading = excerpt?.firstHeading || extractFirstHeading(excerpt?.text || "");
     if (excerptHeading) {
       core = stripNoiseWords(excerptHeading);
+      if (core) fromContent = true;
     }
   }
   if (!core && text && text.trim()) {
     core = stripNoiseWords(extractFirstHeading(text));
+    if (core) fromContent = true;
   }
   if (!core && title && title.trim()) {
     const titleStem = path.basename(title.trim(), path.extname(title.trim()));
@@ -564,17 +568,19 @@ function deriveReadableCoreName({
     ) {
       const { rest: tRest } = extractVersionAndClean(titleStem);
       core = stripNoiseWords(tRest);
+      if (core) fromContent = true;
     }
   }
   if (!core && note && note.trim()) {
     const firstClause = note.trim().split(/[。！？\n；;]/)[0];
     core = stripNoiseWords(firstClause);
+    if (core) fromContent = true;
   }
   if (!core) {
     core = fallbackCoreByExt(origStem, ext, kind);
   }
 
-  return { coreName: core, version, wasMeaningless: meaningless };
+  return { coreName: core, version, wasMeaningless: meaningless, fromContent };
 }
 
 function buildStandardTitle({ datePrefix, categoryLabel, coreName, version }) {
@@ -620,11 +626,20 @@ function classifySingleItem(r, slots, tfidfPredict, excerptText) {
     r.files.every((f) =>
       isMeaninglessName(path.basename(f.name || "", path.extname(f.name || ""))),
     );
-  const bodyHighWeight = allMeaningless ? 2.6 : 1.8;
+  const bodyHighWeight = allMeaningless ? 2.8 : 1.8;
   const bodyAuxWeight = allMeaningless ? 1.2 : 0.8;
 
+  // 统计每个扩展名在模板各目录的出现频次：目录专有扩展名 +0.4，多目录共享扩展名 +0.2
+  const extFreq = new Map();
+  for (const s of slots) {
+    for (const e of new Set(s.exts || [])) {
+      extFreq.set(e, (extFreq.get(e) || 0) + 1);
+    }
+  }
+
   const scored = slots.map((slot) => {
-    let score = 0;
+    let semanticScore = 0;
+    let priorScore = 0;
     const reasons = [];
 
     const nameHighHits = [];
@@ -638,24 +653,24 @@ function classifySingleItem(r, slots, tfidfPredict, excerptText) {
     const slotBaseName = stripNumberPrefix(slot.templateName || slot.name);
     if (slotBaseName && slotBaseName.length >= 2) {
       if (matchKeywordInText(nameHaystack, slotBaseName)) {
-        score += 3.0;
+        semanticScore += 3.0;
         nameHighHits.push(slotBaseName);
       } else if (matchKeywordInText(metaHaystack, slotBaseName)) {
-        score += 2.4;
+        semanticScore += 2.4;
         metaHighHits.push(slotBaseName);
       }
     }
 
     for (const kw of slot.keywords || []) {
       if (matchKeywordInText(nameHaystack, kw)) {
-        score += 3.0;
+        semanticScore += 3.0;
         nameHighHits.push(kw);
       } else if (matchKeywordInText(metaHaystack, kw)) {
-        score += 2.4;
+        semanticScore += 2.4;
         metaHighHits.push(kw);
       } else if (bodyHaystack && matchKeywordInText(bodyHaystack, kw)) {
         if (bodyHighHits.length < 3) {
-          score += bodyHighWeight;
+          semanticScore += bodyHighWeight;
           bodyHighHits.push(kw);
         }
       }
@@ -663,36 +678,41 @@ function classifySingleItem(r, slots, tfidfPredict, excerptText) {
 
     for (const kw of slot.auxKeywords || []) {
       if (matchKeywordInText(nameHaystack, kw)) {
-        score += 1.5;
+        semanticScore += 1.5;
         nameAuxHits.push(kw);
       } else if (matchKeywordInText(metaHaystack, kw)) {
-        score += 1.2;
+        semanticScore += 1.2;
         metaAuxHits.push(kw);
       } else if (bodyHaystack && matchKeywordInText(bodyHaystack, kw)) {
         if (bodyAuxHits.length < 3) {
-          score += bodyAuxWeight;
+          semanticScore += bodyAuxWeight;
           bodyAuxHits.push(kw);
         }
       }
     }
 
-    const matchedExt = (slot.exts || []).find((e) => itemExts.has(e));
-    if (matchedExt) {
-      score += 1.0;
+    const matchedExts = (slot.exts || []).filter((e) => itemExts.has(e));
+    let matchedExt = "";
+    if (matchedExts.length) {
+      const exclusiveExt = matchedExts.find((e) => (extFreq.get(e) || 0) === 1);
+      matchedExt = exclusiveExt || matchedExts[0];
+      priorScore += exclusiveExt ? 0.4 : 0.2;
     }
     const matchedKind = (slot.kindHints || []).includes(r.kind);
     if (matchedKind) {
-      score += 1.2;
+      priorScore += 1.2;
     }
 
     let histHit = null;
     if (slot.existingFolderId !== null && tfidfMap.has(slot.existingFolderId)) {
       const h = tfidfMap.get(slot.existingFolderId);
       if (h.score >= 0.12) {
-        score += Math.min(2.5, h.score * 4.0);
+        semanticScore += Math.min(2.5, h.score * 4.0);
         histHit = h;
       }
     }
+
+    const score = semanticScore + priorScore;
 
     const nameWords = [...new Set([...nameHighHits, ...nameAuxHits])].slice(0, 2);
     const metaWords = [...new Set([...metaHighHits, ...metaAuxHits])].slice(0, 2);
@@ -706,25 +726,36 @@ function classifySingleItem(r, slots, tfidfPredict, excerptText) {
 
     return {
       slot,
+      semanticScore: Number(semanticScore.toFixed(3)),
       score: Number(score.toFixed(3)),
       reasons,
     };
   });
 
-  scored.sort((a, b) => b.score - a.score || a.slot.index - b.slot.index);
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      b.semanticScore - a.semanticScore ||
+      a.slot.index - b.slot.index,
+  );
   const best = scored[0];
   const second = scored[1];
   const s1 = best ? best.score : 0;
   const s2 = second ? second.score : 0;
+  const sem1 = best ? best.semanticScore : 0;
 
   let level = "none";
   let confidence = 0;
-  if (s1 >= 3.5 && (s2 === 0 || s1 / s2 >= 1.25)) {
+  if (sem1 <= 0) {
+    // 语义得分为 0 时绝不凭纯扩展名/类型先验虚标百分比（彻底消除全员 17% 假分）
+    level = "none";
+    confidence = 0;
+  } else if (s1 >= 2.8 && (s2 === 0 || s1 / s2 >= 1.25 || s1 - s2 >= 0.8)) {
     level = "good";
     const base = s1 / (s1 + 2.5);
     const margin = s2 === 0 ? 1.0 : Math.min(1.0, (s1 / s2) / 1.45);
     confidence = Number(Math.max(0.72, Math.min(0.98, base * (0.85 + 0.15 * margin))).toFixed(2));
-  } else if (s1 >= 2.5 && s2 > 0 && s1 / s2 < 1.25) {
+  } else if (s1 >= 1.8 && s2 > 0 && s1 / s2 < 1.25 && s1 - s2 < 0.8) {
     level = "close";
     confidence = Number(Math.min(0.68, Math.max(0.45, s1 / (s1 + 3.5))).toFixed(2));
   } else {
@@ -733,7 +764,7 @@ function classifySingleItem(r, slots, tfidfPredict, excerptText) {
   }
 
   const topCandidates = scored
-    .filter((x) => x.score >= 2.0)
+    .filter((x) => x.semanticScore > 0 && x.score >= 1.8)
     .slice(0, 2)
     .map((x) => ({
       slotId: x.slot.slotId,
@@ -753,11 +784,14 @@ function classifySingleItem(r, slots, tfidfPredict, excerptText) {
           second.slot.name +
           "），请确认：" +
           (best.reasons.join(" + ") || "关键词接近")
-        : "离线规则 · 线索不足，保留原位（待确认）";
+        : sem1 <= 0
+          ? "离线规则 · 未命中关键词（待确认），建议用 AI 复判或手动指定"
+          : "离线规则 · 线索不足（待确认），建议用 AI 复判或手动指定";
 
   return {
     level,
     confidence,
+    semanticScore: sem1,
     targetSlot: level === "good" ? best.slot : null,
     candidates: topCandidates,
     why,
@@ -887,21 +921,50 @@ async function planOfflineOrganize(lib, options = {}) {
   const targetIds = new Set(targetItems.map((r) => r.id));
   const tfidfPredict = buildProjectTfIdf(db, projectIndex, targetIds);
 
-  const plans = [];
-
-  for (const r of targetItems) {
-    // 提取正文/OCR（会话内存缓存，仅在离线可用时按需提取）
-    const excerptsByKey = new Map();
-    const combinedExcerpts = [];
-    if (extractContent && r.files.length) {
-      for (const f of r.files) {
+  // 受限并发（concurrency = 3）提前完成只读正文/OCR 摘录，仍按 targetItems 确定性顺序生成方案
+  const globalExcerptsByKey = new Map();
+  if (extractContent && targetItems.length) {
+    const tasks = [];
+    const seenKeys = new Set();
+    for (const r of targetItems) {
+      for (const f of r.files || []) {
+        if (!f || !f.key || seenKeys.has(f.key)) continue;
+        seenKeys.add(f.key);
+        tasks.push(f);
+      }
+    }
+    const rawConc = Number.isInteger(options.extractConcurrency)
+      ? options.extractConcurrency
+      : EXTRACT_CONCURRENCY;
+    const concurrency = Math.max(1, Math.min(rawConc, tasks.length || 1));
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < tasks.length) {
+        if (options.signal?.aborted) break;
+        const f = tasks[cursor++];
         const snippet = await extractReadOnlySnippet(lib, f, {
           signal: options.signal,
           timeoutMs: options.excerptTimeoutMs,
           readTextFn: options.readTextFn,
         });
-        excerptsByKey.set(f.key, snippet);
-        if (snippet.text) combinedExcerpts.push(snippet.text);
+        globalExcerptsByKey.set(f.key, snippet);
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  }
+
+  const plans = [];
+
+  for (const r of targetItems) {
+    const excerptsByKey = new Map();
+    const combinedExcerpts = [];
+    if (extractContent && r.files.length) {
+      for (const f of r.files) {
+        const snippet = globalExcerptsByKey.get(f.key);
+        if (snippet) {
+          excerptsByKey.set(f.key, snippet);
+          if (snippet.text) combinedExcerpts.push(snippet.text);
+        }
       }
     }
 
@@ -925,6 +988,14 @@ async function planOfflineOrganize(lib, options = {}) {
     );
     let itemCoreName = "";
     let itemVersion = "";
+    let itemFromContent = false;
+    const allFilesMeaningless =
+      (r.files || []).length > 0 &&
+      r.files.every((f) =>
+        isMeaninglessName(path.basename(f.name || "", path.extname(f.name || ""))),
+      );
+    const titleStem = path.basename(String(r.title || "").trim(), path.extname(String(r.title || "").trim()));
+    const titleMeaningless = !titleStem || isMeaninglessName(titleStem);
 
     if (r.files.length === 0) {
       const derived = deriveReadableCoreName({
@@ -938,6 +1009,7 @@ async function planOfflineOrganize(lib, options = {}) {
       });
       itemCoreName = derived.coreName;
       itemVersion = derived.version;
+      itemFromContent = !!derived.fromContent;
     } else if (r.files.length === 1) {
       const f = r.files[0];
       const ext = path.extname(f.name).toLowerCase();
@@ -955,6 +1027,7 @@ async function planOfflineOrganize(lib, options = {}) {
       });
       itemCoreName = derived.coreName;
       itemVersion = derived.version;
+      itemFromContent = !!derived.fromContent;
 
       const blockedByPending = !!f.pending;
       const canRenameBase = renameFiles && !blockedByPending;
@@ -1009,6 +1082,7 @@ async function planOfflineOrganize(lib, options = {}) {
       });
       itemCoreName = titleDerived.coreName;
       itemVersion = titleDerived.version;
+      itemFromContent = !!titleDerived.fromContent;
 
       for (let idx = 0; idx < r.files.length; idx++) {
         const f = r.files[idx];
@@ -1083,6 +1157,9 @@ async function planOfflineOrganize(lib, options = {}) {
           version: itemVersion,
         })
       : r.title;
+    // 乱码文件名/标题且已从 OCR/正文提炼出可读核心名时，即使处于待确认态也同步展示规范可读标题（不含扩展名）
+    const syncMeaninglessTitle =
+      renameFiles && allFilesMeaningless && titleMeaningless && itemFromContent;
 
     plans.push({
       id: r.id,
@@ -1102,7 +1179,15 @@ async function planOfflineOrganize(lib, options = {}) {
       targetFolderName: targetSlot ? targetSlot.name : "",
       willCreateFolder: !!(targetSlot && targetSlot.willCreate),
       beforeTitle: r.title,
-      afterTitle: selected ? afterTitle : r.title,
+      afterTitle: selected || syncMeaninglessTitle ? afterTitle : r.title,
+      renameParts: {
+        datePrefix: itemDatePrefix,
+        categoryLabel,
+        coreName: itemCoreName,
+        version: itemVersion,
+        wasMeaningless: allFilesMeaningless && titleMeaningless,
+        fromContent: itemFromContent,
+      },
       files: filePlans,
     });
   }
@@ -1147,10 +1232,61 @@ async function planOfflineOrganize(lib, options = {}) {
   };
 }
 
+/**
+ * 纯同步毫秒级模板轻量预打分（不跑 OCR，仅据元信息与已有短正文）：
+ * 用于 Step 1 展示各模板预计可匹配数并推荐最佳模板。
+ */
+function recommendTemplates(db, projectIndex, templateList, opts = {}) {
+  const includeSubfolders = opts.includeSubfolders === true;
+  const targetItems = (db?.items || []).filter(
+    (r) =>
+      !r.deleted &&
+      r.p === projectIndex &&
+      (includeSubfolders ? true : (r.dir || 0) === 0),
+  );
+  const targetIds = new Set(targetItems.map((r) => r.id));
+  const tfidfPredict = buildProjectTfIdf(db || { items: [] }, projectIndex, targetIds);
+  const total = targetItems.length;
+  const estimates = [];
+
+  for (const tpl of templateList || []) {
+    const slots = resolveTemplateFolders(tpl.folders || [], db?.folders || [], projectIndex);
+    let matched = 0;
+    let close = 0;
+    for (const r of targetItems) {
+      const cls = classifySingleItem(r, slots, tfidfPredict, "");
+      if (cls.level === "good") matched++;
+      else if (cls.level === "close") close++;
+    }
+    estimates.push({
+      id: tpl.id,
+      builtin: !!tpl.builtin,
+      matched,
+      close,
+      total,
+    });
+  }
+
+  let recommendedId = "general-5";
+  const builtinEst = estimates.filter((e) => e.builtin);
+  if (builtinEst.length) {
+    const sorted = [...builtinEst].sort(
+      (a, b) =>
+        b.matched - a.matched ||
+        b.close - a.close ||
+        (a.id === "general-5" ? -1 : b.id === "general-5" ? 1 : 0),
+    );
+    recommendedId = sorted[0].matched > 0 ? sorted[0].id : "general-5";
+  }
+
+  return { total, recommendedId, estimates };
+}
+
 module.exports = Object.freeze({
   MAX_EXCERPT_CHARS,
   MAX_FILENAME_UTF8_BYTES,
   EXCERPT_TIMEOUT_MS,
+  EXTRACT_CONCURRENCY,
   clearSessionCache,
   getSessionCacheSize,
   extractReadOnlySnippet,
@@ -1168,4 +1304,5 @@ module.exports = Object.freeze({
   classifySingleItem,
   resolveBatchRenameConflicts,
   planOfflineOrganize,
+  recommendTemplates,
 });
