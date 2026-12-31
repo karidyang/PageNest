@@ -1901,7 +1901,7 @@ const blockedQuery = (r) => r.reason !== undefined || r.failed || r.paused || r.
 const queryWorking = (r) => !blockedQuery(r) && r.working === true;
 function validProgress(r) {
   return Number.isSafeInteger(r.done) && r.done >= 0 &&
-    Number.isSafeInteger(r.total) && r.total >= r.done && Array.isArray(r.errors);
+    Number.isSafeInteger(r.total) && r.total >= 0 && Array.isArray(r.errors);
 }
 function indexProgress(r, when = "当前") {
   return "已计入 " + r.done + "/" + r.total +
@@ -2230,8 +2230,9 @@ function formatIndexElapsed(ms) {
 }
 function formatIndexProgress(r, elapsedMs) {
   if (!r || r.working !== true || r.failed || r.paused || r.awaiting || r.residual) return "";
-  const done = Number.isSafeInteger(r.done) && r.done >= 0 ? r.done : 0;
-  const total = Number.isSafeInteger(r.total) && r.total >= done ? r.total : 0;
+  const total = Number.isSafeInteger(r.total) && r.total >= 0 ? r.total : 0;
+  const rawDone = Number.isSafeInteger(r.done) && r.done >= 0 ? r.done : 0;
+  const done = total > 0 ? Math.min(rawDone, total) : 0;
   const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((done * 100) / total))) : 0;
   const elapsed = Number.isFinite(elapsedMs) && elapsedMs >= 0 ? formatIndexElapsed(elapsedMs) : "";
   return (

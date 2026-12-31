@@ -2146,6 +2146,8 @@ function buildPrivacyState(r, migration, elapsedMs) {
       actionsHtml = '<button class="primary" data-a="rebuildIndex" aria-describedby="settingsRebuild">重新建立索引</button>';
       hasRebuild = true;
     } else if (!r.failed && validProgress(r)) {
+      const safeTotal = Number.isSafeInteger(r.total) && r.total >= 0 ? r.total : 0;
+      const safeDone = safeTotal > 0 ? Math.min(Number.isSafeInteger(r.done) && r.done >= 0 ? r.done : 0, safeTotal) : 0;
       const parsedIssues =
         Array.isArray(r.errors) && r.errors.length > 0 ? indexIssues(r.errors) : null;
       if (parsedIssues && typeof renderIndexIssuesHtml === "function") {
@@ -2155,17 +2157,17 @@ function buildPrivacyState(r, migration, elapsedMs) {
       if (r.working === true) {
         badge = "建立中";
         badgeClass = "badge-info";
-        summary = "正在为资料建立搜索索引 · 已完成 " + r.done + "/" + r.total + " 份 · 缓存 " + sizeLabel;
+        summary = "正在为资料建立搜索索引 · 已完成 " + safeDone + "/" + safeTotal + " 份 · 缓存 " + sizeLabel;
         if (typeof formatIndexProgress === "function") {
           progressHtml = formatIndexProgress(r, elapsedMs);
         } else {
-          const pct = r.total > 0 ? Math.min(100, Math.max(0, Math.round((r.done * 100) / r.total))) : 0;
+          const pct = safeTotal > 0 ? Math.min(100, Math.max(0, Math.round((safeDone * 100) / safeTotal))) : 0;
           const sec = Number.isFinite(elapsedMs) && elapsedMs >= 0 ? Math.max(0, Math.floor(elapsedMs / 1000)) : -1;
           const elStr = sec < 0 ? "" : (sec < 60 ? "已用 " + sec + " 秒" : "已用 " + Math.floor(sec / 60) + " 分 " + (sec % 60 < 10 ? "0" : "") + (sec % 60) + " 秒");
           progressHtml =
             '<div class="privacy-progress" id="privacyProgress">' +
             '<div class="privacy-progress-meta">' +
-            '<span class="privacy-progress-pct" id="privacyProgressPct">进度 ' + pct + '%（' + r.done + '/' + r.total + '）</span>' +
+            '<span class="privacy-progress-pct" id="privacyProgressPct">进度 ' + pct + '%（' + safeDone + '/' + safeTotal + '）</span>' +
             (elStr ? '<span class="privacy-progress-elapsed" id="privacyProgressElapsed">' + elStr + '</span>' : "") +
             '</div>' +
             '<div class="privacy-progress-track" role="progressbar" aria-label="全文索引建立进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '">' +
@@ -2177,20 +2179,20 @@ function buildPrivacyState(r, migration, elapsedMs) {
         actionsHtml =
           '<button class="outline" data-a="refreshIndexStatus">刷新进度</button>' +
           '<button class="outline danger" data-a="pauseIndex">停止并清空缓存</button>';
-      } else if (r.errors.length > 0 || r.done < r.total) {
+      } else if (r.errors.length > 0 || safeDone < safeTotal) {
         const onlyFilenameOnly = Boolean(
           parsedIssues?.counts &&
             parsedIssues.counts.anomalies === 0 &&
             parsedIssues.counts.partial === 0 &&
             parsedIssues.counts.limitExceeded === 0 &&
             parsedIssues.counts.filenameOnly > 0 &&
-            r.done + parsedIssues.counts.filenameOnly >= r.total,
+            safeDone + parsedIssues.counts.filenameOnly >= safeTotal,
         );
         badge = onlyFilenameOnly ? "已开启" : "部分异常";
         badgeClass = onlyFilenameOnly ? "badge-ok" : "badge-warn";
         const issue = parsedIssues?.summary || "";
         summary =
-          "已索引 " + r.done + "/" + r.total + " 份，" +
+          "已索引 " + safeDone + "/" + safeTotal + " 份，" +
           (issue || "仍有内容未计入") +
           " · 缓存 " + sizeLabel;
         actionsHtml =
@@ -2202,7 +2204,7 @@ function buildPrivacyState(r, migration, elapsedMs) {
       } else {
         badge = "已开启";
         badgeClass = "badge-ok";
-        summary = "已就绪，新增或修改资料会自动更新 · 已索引 " + r.done + "/" + r.total + " 份 · 缓存 " + sizeLabel;
+        summary = "已就绪，新增或修改资料会自动更新 · 已索引 " + safeDone + "/" + safeTotal + " 份 · 缓存 " + sizeLabel;
         actionsHtml =
           '<button class="outline" data-a="rebuildIndex" aria-describedby="settingsRebuild">清空并重建</button>' +
           '<button class="outline" data-a="refreshIndexStatus">重新核对</button>' +
@@ -2346,6 +2348,10 @@ function refreshSettingsStatus(opts) {
         entry.onCancel?.();
       }
       pendingTimers.clear();
+      if (progressWrap) {
+        progressWrap.innerHTML = "";
+        progressWrap.hidden = true;
+      }
       if (!keepDom) {
         status.textContent = "";
         setBadge("核对中", "badge-muted");

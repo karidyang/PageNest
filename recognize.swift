@@ -2,6 +2,7 @@ import Foundation
 import PDFKit
 import Vision
 import ImageIO
+import CryptoKit
 
 struct Part: Codable {
     let loc: String
@@ -86,6 +87,13 @@ private final class PDFDrawings {
     var rectangle: CGRect?
     var complex = false
     var clipping = false
+    var pathHasCurve = false
+    var pathHasDiagonal = false
+    var pathLineSegments = 0
+    var pathSubpaths = 0
+    var currentPoint: CGPoint?
+    // 持久页级标记：记录页面是否出现过复杂绘制/填充轮廓路径（如转曲文字 text_as_path），路径结束绝不清零。
+    var hasComplexVectorPath = false
     var regions = [CGRect]()
     var imageDraws = [ImageDraw]()
     typealias Placement = (origin: CGPoint, advance: CGFloat, after: Int?, spaced: Bool)
@@ -146,13 +154,29 @@ private final class PDFDrawings {
         }
         return b
     }
-    func endPath() {
+    func endPath(painted: Bool, filled: Bool) {
         if clipping {
             if let r = rectangle, !complex { state.clip = state.clip.intersection(r) } else { state.exact = false }
+        }
+        if painted {
+            // 区分普通办公表格横竖线/矩形底纹与转曲文字/多段轮廓填充路径：
+            // 含贝塞尔曲线绘制、多段/斜线填充轮廓，或多段斜线描边路径均置位持久页级标记。
+            if pathHasCurve {
+                hasComplexVectorPath = true
+            } else if filled && (pathHasDiagonal || pathLineSegments > 4 || pathSubpaths > 1) {
+                hasComplexVectorPath = true
+            } else if pathHasDiagonal && pathLineSegments >= 3 {
+                hasComplexVectorPath = true
+            }
         }
         rectangle = nil
         complex = false
         clipping = false
+        pathHasCurve = false
+        pathHasDiagonal = false
+        pathLineSegments = 0
+        pathSubpaths = 0
+        currentPoint = nil
     }
     func draw(_ scanner: CGPDFScannerRef) {
         let parent = CGPDFScannerGetContentStream(scanner)
@@ -196,12 +220,17 @@ private final class PDFDrawings {
             return
         }
         forms -= 1
-        let saved = (state, stack, rectangle, complex, clipping)
-        defer { (state, stack, rectangle, complex, clipping) = saved }
+        let saved = (state, stack, rectangle, complex, clipping, pathHasCurve, pathHasDiagonal, pathLineSegments, pathSubpaths, currentPoint)
+        defer { (state, stack, rectangle, complex, clipping, pathHasCurve, pathHasDiagonal, pathLineSegments, pathSubpaths, currentPoint) = saved }
         stack = []
         rectangle = nil
         complex = false
         clipping = false
+        pathHasCurve = false
+        pathHasDiagonal = false
+        pathLineSegments = 0
+        pathSubpaths = 0
+        currentPoint = nil
         func array(_ key: String, _ count: Int) -> [CGFloat]? {
             var a: CGPDFArrayRef?
             guard CGPDFDictionaryGetArray(dict, key, &a), let a = a, CGPDFArrayGetCount(a) == count else { return nil }
@@ -437,14 +466,59 @@ private final class PDFDrawings {
             if d.rectangle != nil { d.complex = true }
             if let v = d.numbers(s, 4) { d.rectangle = d.bounds(CGRect(x: v[0], y: v[1], width: v[2], height: v[3])) }
         }
-        for op in ["m", "l", "c", "v", "y"] {
-            CGPDFOperatorTableSetCallback(table, op) { _, p in PDFDrawings.owner(p).complex = true }
+        CGPDFOperatorTableSetCallback(table, "m") { s, p in
+            let d = PDFDrawings.owner(p)
+            d.complex = true
+            d.pathSubpaths += 1
+            if let v = d.numbers(s, 2) {
+                d.currentPoint = CGPoint(x: v[0], y: v[1])
+            }
+        }
+        CGPDFOperatorTableSetCallback(table, "l") { s, p in
+            let d = PDFDrawings.owner(p)
+            d.complex = true
+            d.pathLineSegments += 1
+            if let v = d.numbers(s, 2) {
+                let next = CGPoint(x: v[0], y: v[1])
+                if let prev = d.currentPoint, abs(next.x - prev.x) > 0.01 && abs(next.y - prev.y) > 0.01 {
+                    d.pathHasDiagonal = true
+                }
+                d.currentPoint = next
+            }
+        }
+        CGPDFOperatorTableSetCallback(table, "c") { s, p in
+            let d = PDFDrawings.owner(p)
+            d.complex = true
+            d.pathHasCurve = true
+            if let v = d.numbers(s, 6) {
+                d.currentPoint = CGPoint(x: v[4], y: v[5])
+            }
+        }
+        for op in ["v", "y"] {
+            CGPDFOperatorTableSetCallback(table, op) { s, p in
+                let d = PDFDrawings.owner(p)
+                d.complex = true
+                d.pathHasCurve = true
+                if let v = d.numbers(s, 4) {
+                    d.currentPoint = CGPoint(x: v[2], y: v[3])
+                }
+            }
         }
         for op in ["W", "W*"] {
             CGPDFOperatorTableSetCallback(table, op) { _, p in PDFDrawings.owner(p).clipping = true }
         }
-        for op in ["n", "S", "s", "f", "F", "f*", "B", "B*", "b", "b*"] {
-            CGPDFOperatorTableSetCallback(table, op) { _, p in PDFDrawings.owner(p).endPath() }
+        CGPDFOperatorTableSetCallback(table, "n") { _, p in
+            PDFDrawings.owner(p).endPath(painted: false, filled: false)
+        }
+        for op in ["S", "s"] {
+            CGPDFOperatorTableSetCallback(table, op) { _, p in
+                PDFDrawings.owner(p).endPath(painted: true, filled: false)
+            }
+        }
+        for op in ["f", "F", "f*", "B", "B*", "b", "b*"] {
+            CGPDFOperatorTableSetCallback(table, op) { _, p in
+                PDFDrawings.owner(p).endPath(painted: true, filled: true)
+            }
         }
         CGPDFOperatorTableSetCallback(table, "BI") { _, p in PDFDrawings.owner(p).unknown = true }
         CGPDFOperatorTableSetCallback(table, "Do") { s, p in
@@ -855,46 +929,81 @@ func inputBuffer(_ image: CGImage) -> CVPixelBuffer? {
     return pixels
 }
 
-// 极轻量像素对比度与局部边缘预检（<1ms），跳过纯色图标与空白页，保守阈值避免误跳低对比淡字扫描件。
+// 极速全分辨率原像素对比度检测（绝不做 96x96 降采样，防止大白底角落浅灰细字被平均抹平）。
+// 仅当原分辨率全图各通道最大差值均 < 8（真正纯白/纯色底）才快返 false；存在任意局部对比度即刻早退返回 true。
 private func hasVisibleInk(_ image: CGImage) -> Bool {
-    let w = min(96, image.width)
-    let h = min(96, image.height)
-    guard w > 0, h > 0,
-          let ctx = CGContext(
-              data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
-              space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
+    let w = image.width, h = image.height
+    guard w > 0, h > 0 else { return false }
+    let alphaInfo = image.alphaInfo
+    let opaque = alphaInfo == .none || alphaInfo == .noneSkipLast || alphaInfo == .noneSkipFirst
+    let bpc = image.bitsPerComponent
+    let bpp = image.bitsPerPixel
+    if opaque, bpc == 8, (bpp == 8 || bpp == 24 || bpp == 32),
+       let cfData = image.dataProvider?.data,
+       let ptr = CFDataGetBytePtr(cfData) {
+        let totalBytes = CFDataGetLength(cfData)
+        let rowStride = image.bytesPerRow
+        let bytesPerPixel = bpp / 8
+        if rowStride >= w * bytesPerPixel && totalBytes >= (h - 1) * rowStride + w * bytesPerPixel {
+            if bytesPerPixel == 1 {
+                var minV = Int(ptr[0]), maxV = minV
+                for y in 0..<h {
+                    let base = y * rowStride
+                    for x in 0..<w {
+                        let v = Int(ptr[base + x])
+                        if v < minV { minV = v } else if v > maxV { maxV = v }
+                        if maxV - minV >= 8 { return true }
+                    }
+                }
+                return false
+            } else {
+                let chOffset = (alphaInfo == .noneSkipFirst && bytesPerPixel == 4) ? 1 : 0
+                var min0 = Int(ptr[chOffset]), max0 = min0
+                var min1 = Int(ptr[chOffset + 1]), max1 = min1
+                var min2 = Int(ptr[chOffset + 2]), max2 = min2
+                for y in 0..<h {
+                    let rowBase = y * rowStride + chOffset
+                    var idx = rowBase
+                    let end = rowBase + w * bytesPerPixel
+                    while idx < end {
+                        let c0 = Int(ptr[idx])
+                        let c1 = Int(ptr[idx + 1])
+                        let c2 = Int(ptr[idx + 2])
+                        if c0 < min0 { min0 = c0 } else if c0 > max0 { max0 = c0 }
+                        if c1 < min1 { min1 = c1 } else if c1 > max1 { max1 = c1 }
+                        if c2 < min2 { min2 = c2 } else if c2 > max2 { max2 = c2 }
+                        if max0 - min0 >= 8 || max1 - min1 >= 8 || max2 - min2 >= 8 { return true }
+                        idx += bytesPerPixel
+                    }
+                }
+                return false
+            }
+        }
+    }
+    // 含透明通道或非 8-bit 像素格式：1:1 原分辨率白底合成后逐像素检测（不做降采样）。
+    guard let ctx = CGContext(
+        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
           let data = ctx.data?.assumingMemoryBound(to: UInt8.self)
     else { return true }
     defer { withExtendedLifetime(ctx) {} }
-    ctx.interpolationQuality = .low
+    ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
     ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-    var minV = 255, maxV = 0
-    let total = w * h
-    for i in 0..<total {
-        let v = Int(data[i])
-        if v < minV { minV = v }
-        if v > maxV { maxV = v }
-    }
-    let contrast = maxV - minV
-    if contrast < 6 { return false }
-    let edgeThresh = max(3, min(12, contrast / 4))
-    var edges = 0
-    for y in 0..<h {
-        let row = y * w
-        for x in 1..<w {
-            if abs(Int(data[row + x]) - Int(data[row + x - 1])) >= edgeThresh {
-                edges += 1
-                if edges >= 6 { return true }
-            }
-        }
-    }
-    for x in 0..<w {
-        for y in 1..<h {
-            if abs(Int(data[y * w + x]) - Int(data[(y - 1) * w + x])) >= edgeThresh {
-                edges += 1
-                if edges >= 6 { return true }
-            }
-        }
+    var min0 = Int(data[0]), max0 = min0
+    var min1 = Int(data[1]), max1 = min1
+    var min2 = Int(data[2]), max2 = min2
+    let end = w * h * 4
+    var idx = 0
+    while idx < end {
+        let c0 = Int(data[idx])
+        let c1 = Int(data[idx + 1])
+        let c2 = Int(data[idx + 2])
+        if c0 < min0 { min0 = c0 } else if c0 > max0 { max0 = c0 }
+        if c1 < min1 { min1 = c1 } else if c1 > max1 { max1 = c1 }
+        if c2 < min2 { min2 = c2 } else if c2 > max2 { max2 = c2 }
+        if max0 - min0 >= 8 || max1 - min1 >= 8 || max2 - min2 >= 8 { return true }
+        idx += 4
     }
     return false
 }
@@ -915,11 +1024,19 @@ private func hasSuspiciousElectronicText(_ lines: [Line]) -> Bool {
     return total == 0 || (bad > 0 && bad * 5 >= total)
 }
 
-// 仅在必要时对 PDF 单个嵌入图像区域裁剪渲染，避免为页眉小图标或局部印章光栅化整页 3200px。
-private func renderCropRegion(_ ref: CGPDFPage, subRect: CGRect, maxDim: CGFloat) -> CGImage? {
+private struct CandidateRegion {
+    let rect: CGRect
+    let sourceScale: CGFloat
+    let maxPixelDim: Int
+}
+
+// 仅在必要时对 PDF 单个嵌入图像区域裁剪渲染；对窄条高分辨率嵌入图按源图密度与短边下限放大，确保 Vision 清晰可辨。
+private func renderCropRegion(_ ref: CGPDFPage, subRect: CGRect, maxDim: CGFloat, preferredScale: CGFloat = 4.0) -> CGImage? {
     guard subRect.width > 0.5, subRect.height > 0.5 else { return nil }
-    let rawScale = min(4.0, maxDim / max(subRect.width, subRect.height))
-    let scale = max(1.0, rawScale)
+    let minSide = min(subRect.width, subRect.height)
+    let shortEdgeBoost: CGFloat = minSide < 24 ? (96.0 / max(1.0, minSide)) : 4.0
+    let wantedScale = max(4.0, min(18.0, max(preferredScale, shortEdgeBoost)))
+    let scale = max(1.0, min(wantedScale, maxDim / max(subRect.width, subRect.height)))
     let cw = max(16, min(Int(maxDim), Int((subRect.width * scale).rounded())))
     let ch = max(16, min(Int(maxDim), Int((subRect.height * scale).rounded())))
     guard cw > 0, ch > 0,
@@ -936,22 +1053,26 @@ private func renderCropRegion(_ ref: CGPDFPage, subRect: CGRect, maxDim: CGFloat
     return ctx.makeImage()
 }
 
-// 合并高度重叠或紧邻的嵌入图区域，避免对切片拼接图重复执行局部 OCR。
-private func mergeCandidateRects(_ rects: [CGRect]) -> [CGRect] {
-    var merged = [CGRect]()
-    for r in rects {
-        var cur = r
+// 合并高度重叠或紧邻的嵌入图区域，保留最高源图清晰度参数，避免切片拼接图重复局部 OCR。
+private func mergeCandidateRegions(_ items: [CandidateRegion]) -> [CandidateRegion] {
+    var merged = [CandidateRegion]()
+    for item in items {
+        var curRect = item.rect
+        var curScale = item.sourceScale
+        var curMaxPx = item.maxPixelDim
         var changed = true
         while changed {
             changed = false
             for idx in merged.indices {
                 let other = merged[idx]
-                if cur.insetBy(dx: -2, dy: -2).intersects(other) {
-                    let u = cur.union(other)
+                if curRect.insetBy(dx: -2, dy: -2).intersects(other.rect) {
+                    let u = curRect.union(other.rect)
                     let areaU = u.width * u.height
-                    let areaSum = cur.width * cur.height + other.width * other.height
+                    let areaSum = curRect.width * curRect.height + other.rect.width * other.rect.height
                     if areaU <= areaSum * 1.45 {
-                        cur = u
+                        curRect = u
+                        curScale = max(curScale, other.sourceScale)
+                        curMaxPx = max(curMaxPx, other.maxPixelDim)
                         merged.remove(at: idx)
                         changed = true
                         break
@@ -959,7 +1080,7 @@ private func mergeCandidateRects(_ rects: [CGRect]) -> [CGRect] {
                 }
             }
         }
-        merged.append(cur)
+        merged.append(CandidateRegion(rect: curRect, sourceScale: curScale, maxPixelDim: curMaxPx))
     }
     return merged
 }
@@ -979,24 +1100,25 @@ private func normText(_ s: String) -> String {
     s.precomposedStringWithCanonicalMapping.lowercased().components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
 }
 
-private func hashImagePixels(_ image: CGImage) -> UInt64? {
+// 使用 256 位完整像素 SHA-256（宽高 + 全量 RGBA 像素）作为局部裁剪缓存键，彻底杜绝 64 位碰撞风险。
+private func sha256ImagePixels(_ image: CGImage) -> Data? {
     let w = image.width, h = image.height
-    guard w > 0, h > 0, w <= 512, h <= 512,
+    guard w > 0, h > 0, w * h <= 512 * 512,
           let ctx = CGContext(
-              data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
-              space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0),
-          let data = ctx.data?.assumingMemoryBound(to: UInt8.self)
+              data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+          let data = ctx.data
     else { return nil }
     defer { withExtendedLifetime(ctx) {} }
+    ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
     ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-    var hash: UInt64 = 14695981039346656037
-    hash = (hash ^ UInt64(w)) &* 1099511628211
-    hash = (hash ^ UInt64(h)) &* 1099511628211
-    let count = w * h
-    for i in 0..<count {
-        hash = (hash ^ UInt64(data[i])) &* 1099511628211
-    }
-    return hash
+    var hasher = SHA256()
+    var dims = [UInt32(w).littleEndian, UInt32(h).littleEndian]
+    withUnsafeBytes(of: &dims[0]) { hasher.update(bufferPointer: $0) }
+    withUnsafeBytes(of: &dims[1]) { hasher.update(bufferPointer: $0) }
+    hasher.update(bufferPointer: UnsafeRawBufferPointer(start: data, count: w * h * 4))
+    return Data(hasher.finalize())
 }
 
 func recognize(_ image: CGImage, pdf: Bool = false) -> [Line]? {
@@ -1110,8 +1232,13 @@ if url.pathExtension.lowercased() == "pdf" {
     guard let doc = PDFDocument(url: url) else { fail(2) }
     if doc.isLocked || !doc.allowsCopying { fail(3) }
     if doc.pageCount > 100 { fail(7) }
-    // 文档级局部小图识别缓存：办公文档每页重复出现的页眉 Logo/页脚徽标仅首见识别一次，后续页按像素指纹直接复用。
-    var cropCache = [UInt64: [Line]]()
+    // 文档级局部小图识别缓存：使用 256 位 SHA-256 像素指纹，同时记录识别行与墨迹计数，
+    // 命中缓存时免去重复 Vision 调用，但每页仍独立执行电子层覆盖与 partial 缺区记账。
+    struct CachedCropResult {
+        let lines: [Line]
+        let inkCount: Int
+    }
+    var cropCache = [Data: CachedCropResult]()
 
     struct PendingScan {
         let index: Int
@@ -1224,7 +1351,7 @@ if url.pathExtension.lowercased() == "pdf" {
             let cropArea = crop.width * crop.height
             let imageDraws = drawings.imageDraws
 
-            if electronicHealthy && imageDraws.isEmpty && !drawings.unknown {
+            if electronicHealthy && imageDraws.isEmpty && !drawings.unknown && !drawings.hasComplexVectorPath {
                 flushScanBatch()
                 for line in electronic {
                     add(loc, line.text, "text", index+1, line.box, line.box == nil)
@@ -1233,14 +1360,22 @@ if url.pathExtension.lowercased() == "pdf" {
                 return
             }
 
-            let candidateRects = mergeCandidateRects(
-                imageDraws
-                    .filter { min($0.rect.width, $0.rect.height) >= 10 }
-                    .map { $0.rect.intersection(crop) }
-                    .filter { !$0.isEmpty && min($0.width, $0.height) >= 10 }
-            )
-            let regionAreaSum = candidateRects.reduce(CGFloat(0)) { $0 + $1.width * $1.height }
-            let useLocalCrop = electronicHealthy && !drawings.unknown && regionAreaSum <= cropArea * 0.45 && candidateRects.count <= 24
+            let rawCandidates: [CandidateRegion] = imageDraws.compactMap { draw in
+                let r = draw.rect.intersection(crop)
+                guard !r.isEmpty, r.width > 1.0, r.height > 1.0 else { return nil }
+                // 仅在页面尺寸与源像素尺寸同时极小无法承载可读文字时跳过，严禁仅凭短边 <10pt 丢弃高分窄条图。
+                if draw.pixelWidth <= 4 && draw.pixelHeight <= 4 { return nil }
+                if r.width < 4.0 && r.height < 4.0 && draw.pixelWidth < 16 && draw.pixelHeight < 16 { return nil }
+                let srcScale = max(
+                    CGFloat(draw.pixelWidth) / max(1.0, draw.rect.width),
+                    CGFloat(draw.pixelHeight) / max(1.0, draw.rect.height)
+                )
+                return CandidateRegion(rect: r, sourceScale: srcScale, maxPixelDim: max(draw.pixelWidth, draw.pixelHeight))
+            }
+            let candidateRegions = mergeCandidateRegions(rawCandidates)
+            let regionAreaSum = candidateRegions.reduce(CGFloat(0)) { $0 + $1.rect.width * $1.rect.height }
+            let useLocalCrop = electronicHealthy && !drawings.unknown && !drawings.hasComplexVectorPath
+                && regionAreaSum <= cropArea * 0.45 && candidateRegions.count <= 24
 
             if useLocalCrop {
                 flushScanBatch()
@@ -1253,55 +1388,68 @@ if url.pathExtension.lowercased() == "pdf" {
                 var cropMissing = false
                 page.rotation = 0
                 defer { page.rotation = rotation }
-                for rect in candidateRects {
-                    let padded = rect.insetBy(dx: -4, dy: -4).intersection(crop)
-                    guard let cropImg = renderCropRegion(ref, subRect: padded, maxDim: 1600) else {
+                for cand in candidateRegions {
+                    let rect = cand.rect
+                    let padX = min(4.0, max(1.5, rect.width * 0.08))
+                    let padY = min(4.0, max(1.5, rect.height * 0.25))
+                    let padded = rect.insetBy(dx: -padX, dy: -padY).intersection(crop)
+                    let isHighResNarrow = cand.sourceScale > 4.5 || min(rect.width, rect.height) < 20.0
+                    let primaryMaxDim: CGFloat = isHighResNarrow ? 2048 : 1600
+                    let retryMaxDim: CGFloat = isHighResNarrow ? 3200 : 2400
+                    guard let cropImg = renderCropRegion(ref, subRect: padded, maxDim: primaryMaxDim, preferredScale: cand.sourceScale) else {
                         cropMissing = true
                         continue
                     }
                     if !hasVisibleInk(cropImg) { continue }
-                    let smallDecorCandidate = rect.width <= 48 && rect.height <= 48
-                    let cacheKey = hashImagePixels(cropImg)
+                    // 仅对页面与源像素都小的简单页眉小徽标豁免无字缺区，高分窄条图与大尺寸无字图均纳入缺区核验。
+                    let smallDecorCandidate = rect.width <= 48 && rect.height <= 48 && cand.maxPixelDim <= 160
+                    let cacheKey = sha256ImagePixels(cropImg)
                     var cropLines: [Line]?
+                    var inkCount = 0
                     if let key = cacheKey, let cached = cropCache[key] {
-                        cropLines = cached
+                        cropLines = cached.lines
+                        inkCount = cached.inkCount
                     } else {
                         let ink = scanInk(CGRect(x: 0, y: 0, width: 1, height: 1), cropImg)
-                        if let ink, ink.isEmpty {
-                            if let key = cacheKey, cropCache.count < 64 { cropCache[key] = [] }
-                            continue
-                        }
-                        cropLines = recognize(cropImg, pdf: true)
-                        if (cropLines == nil || cropLines!.isEmpty) && !smallDecorCandidate {
-                            if let hi = renderCropRegion(ref, subRect: padded, maxDim: 2400) {
-                                cropLines = recognize(hi, pdf: true)
+                        inkCount = ink?.count ?? -1
+                        if inkCount == 0 {
+                            cropLines = []
+                            if let key = cacheKey, cropCache.count < 64 {
+                                cropCache[key] = CachedCropResult(lines: [], inkCount: 0)
                             }
-                        }
-                        if let valid = cropLines, let key = cacheKey, cropCache.count < 64 {
-                            cropCache[key] = valid
-                        }
-                        if let valid = cropLines, valid.isEmpty {
-                            if !smallDecorCandidate, let ink, ink.count >= 24 {
-                                let normR = padded.applying(normalize)
-                                let rBox = rotatedBox([normR.minX, normR.minY, normR.maxX, normR.maxY], rotation)
-                                let coveredByElec = rBox.map { rb in
-                                    electronic.contains { e in
-                                        guard let eb = e.box else { return false }
-                                        return boxesOverlap(rb, eb) >= 0.3
-                                    }
-                                } ?? false
-                                if !coveredByElec {
-                                    cropMissing = true
+                        } else {
+                            cropLines = recognize(cropImg, pdf: true)
+                            if (cropLines == nil || cropLines!.isEmpty) && !smallDecorCandidate {
+                                if let hi = renderCropRegion(ref, subRect: padded, maxDim: retryMaxDim, preferredScale: cand.sourceScale) {
+                                    cropLines = recognize(hi, pdf: true)
                                 }
                             }
-                            continue
+                            if let valid = cropLines, let key = cacheKey, cropCache.count < 64 {
+                                cropCache[key] = CachedCropResult(lines: valid, inkCount: inkCount)
+                            }
                         }
                     }
                     guard let observedCrop = cropLines else {
                         if !smallDecorCandidate { cropMissing = true }
                         continue
                     }
-                    if observedCrop.isEmpty { continue }
+                    if observedCrop.isEmpty {
+                        // 无论是否命中缓存，均对当前页独立执行电子层覆盖与 partial 缺区评估。
+                        if !smallDecorCandidate && (inkCount < 0 || inkCount >= 24) {
+                            let normR = padded.applying(normalize)
+                            let rBox = rotatedBox([normR.minX, normR.minY, normR.maxX, normR.maxY], rotation)
+                            let coveredByElec = rBox.map { rb in
+                                electronic.contains { e in
+                                    guard let eb = e.box else { return false }
+                                    return boxesOverlap(rb, eb) >= 0.3
+                                }
+                            } ?? false
+                            if !coveredByElec {
+                                cropMissing = true
+                            }
+                        }
+                        continue
+                    }
                     let normSub = padded.applying(normalize)
                     for row in observedCrop {
                         let mappedBox: [CGFloat]?

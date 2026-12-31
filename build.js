@@ -179,7 +179,7 @@ if (process.argv.length > 4) throw Error("不接受额外构建参数");
 if (new Set(include).size !== 47 || include.length !== 47) throw Error("运行文件清单不完整");
 // 待签清单由同一冻结底本产生，不能在运行打包器时自行接受陌生输入。
 const originals = new Map(Object.entries({
-  "actions.js": "d3da3d63d112863fc320cda386f47aa599cc3d8139d86261b2ebc595b0980894",
+  "actions.js": "8c6096ceedc74d9f3b5a844c3b94ff86f8e295ba6102cf090baeb16e0e5884bc",
   "adapter.cjs": "be40b73192f3f7b938e02611cf3613368f7590e37ea3200c88e7599290b54ed7",
   "ai-content.js": "4c810e179a8fd75a3deec4126deaa1ccfe689fa5a69235364141658c509a6781",
   "assets/png/pagenest-favicon-32.png": "7a63fa4cd8b8fbb101393f6ad1bba54c609f1c65612f9c85213c3d016beb3750",
@@ -221,7 +221,7 @@ const originals = new Map(Object.entries({
   "read-text.js": "372cb571e496ea4ef82c6b47a2292eb5da3fe8cf79c81f79d39c1ec8b4389c4b",
   "rebuild-action.cjs": "4cdd8a57343eaf4afccaa351ad45c431b9c6d0aa5f421374c210ff0b61d9a0ab",
   "records.cjs": "7391a7f72296a01bef00df8c5a3d0bdab3c9ea0590b0b0616ea7c7e6a6e80c2e",
-  "renderer.js": "a541ac377b3577aa287de8f8047f16ad7d5c926173ecb6a83cb2d1c860f2aa41",
+  "renderer.js": "42b31c4e93445ec57a02ee245b2661324d5bb9a2d216e2469ed537993e2cb945",
   "reopen.cjs": "87136939beaff714140d915abe39d43768183e246ecb328baa9594c5f6f05c04",
   "schema.sql": "c6645397283bd7af486cc6de86db6ed516aff12365f84fe45b8af59faed24b44",
   "store.cjs": "878767eea1262d1a5587eec7cd9cdfae2abc98a8c8c07c881c4db84d008bccf3",

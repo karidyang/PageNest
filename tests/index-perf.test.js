@@ -72,45 +72,104 @@ function makeSolidRgb(width, height, r = 235, g = 240, b = 248) {
 const FONT_5X7 = {
   A: ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
   C: ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
+  D: ["11110", "10001", "10001", "10001", "10001", "10001", "11110"],
   E: ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+  F: ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+  I: ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
   K: ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
+  M: ["10001", "11011", "10101", "10001", "10001", "10001", "10001"],
+  N: ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
   O: ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
   P: ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
   R: ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
   S: ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
   T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+  V: ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
+  Y: ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
   "2": ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
   "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
   "6": ["01110", "10000", "11110", "10001", "10001", "10001", "01110"],
   " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
 };
 
-function renderBlockTextRgb(text, scale = 10, pad = 40) {
+function renderBlockTextRgb(text, scale = 10, pad = 40, fg = 15, fixedSize = null, origin = null) {
   const chars = [...text.toUpperCase()];
   const charW = 6 * scale;
-  const width = pad * 2 + chars.length * charW;
-  const height = pad * 2 + 7 * scale;
+  const width = fixedSize ? fixedSize.width : pad * 2 + chars.length * charW;
+  const height = fixedSize ? fixedSize.height : pad * 2 + 7 * scale;
+  const startX = origin ? origin.x : pad;
+  const startY = origin ? origin.y : pad;
   const rgb = makeSolidRgb(width, height, 255, 255, 255);
   chars.forEach((ch, idx) => {
     const glyph = FONT_5X7[ch] || FONT_5X7[" "];
-    const ox = pad + idx * charW;
+    const ox = startX + idx * charW;
     for (let gy = 0; gy < 7; gy++) {
       for (let gx = 0; gx < 5; gx++) {
         if (glyph[gy][gx] !== "1") continue;
         for (let dy = 0; dy < scale; dy++) {
           for (let dx = 0; dx < scale; dx++) {
             const px = ox + gx * scale + dx;
-            const py = pad + gy * scale + dy;
+            const py = startY + gy * scale + dy;
+            if (px < 0 || py < 0 || px >= width || py >= height) continue;
             const off = (py * width + px) * 3;
-            rgb[off] = 15;
-            rgb[off + 1] = 15;
-            rgb[off + 2] = 15;
+            rgb[off] = fg;
+            rgb[off + 1] = fg;
+            rgb[off + 2] = fg;
           }
         }
       }
     }
   });
   return { width, height, rgb };
+}
+
+function makeConcentricEllipsesRgb(width = 360, height = 320, rings = 12) {
+  const rgb = makeSolidRgb(width, height, 255, 255, 255);
+  const cx = width / 2;
+  const cy = height / 2;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const dx = (x - cx) / (width * 0.46);
+      const dy = (y - cy) / (height * 0.46);
+      const r = Math.hypot(dx, dy);
+      if (r <= 1.0) {
+        const ringPos = r * rings;
+        const frac = ringPos - Math.floor(ringPos);
+        if (frac < 0.28) {
+          const off = (y * width + x) * 3;
+          rgb[off] = 10;
+          rgb[off + 1] = 10;
+          rgb[off + 2] = 10;
+        }
+      }
+    }
+  }
+  return { width, height, rgb };
+}
+
+// Render bold vector outlined letters using PDF filled paths (m/l/c/h/f) with zero electronic text layer
+function vectorOutlineTextOps(text, startX, baselineY, cell = 7) {
+  const ops = ["q 0 0 0 rg"];
+  const chars = [...text.toUpperCase()];
+  chars.forEach((ch, idx) => {
+    const glyph = FONT_5X7[ch] || FONT_5X7[" "];
+    const ox = startX + idx * (6 * cell);
+    for (let gy = 0; gy < 7; gy++) {
+      for (let gx = 0; gx < 5; gx++) {
+        if (glyph[gy][gx] !== "1") continue;
+        const x0 = ox + gx * cell;
+        const y0 = baselineY + (6 - gy) * cell;
+        const x1 = x0 + cell;
+        const y1 = y0 + cell;
+        // Draw each glyph cell as a filled polygon/curve path (like text_as_path outlines)
+        ops.push(
+          `${x0} ${y0} m ${x1} ${y0} l ${x1} ${y1} l ${x0} ${y1} ${x0} ${y1} ${x0} ${y1} c h f`,
+        );
+      }
+    }
+  });
+  ops.push("Q");
+  return ops.join("\n");
 }
 
 function buildPdf(pageSpecs) {
@@ -239,10 +298,15 @@ function findRecognizeBin() {
 function runRecognizeAsync(bin, file) {
   return new Promise((resolve, reject) => {
     const t0 = performance.now();
-    cp.execFile(bin, [file], { maxBuffer: 16 * 1024 * 1024, encoding: "utf8" }, (err, out) => {
-      if (err) return reject(err);
-      resolve({ ms: performance.now() - t0, parts: JSON.parse(out) });
-    });
+    cp.execFile(
+      bin,
+      [file],
+      { maxBuffer: 16 * 1024 * 1024, encoding: "utf8", timeout: 4500, killSignal: "SIGKILL" },
+      (err, out) => {
+        if (err) return reject(err);
+        resolve({ ms: performance.now() - t0, parts: JSON.parse(out) });
+      },
+    );
   });
 }
 
@@ -594,4 +658,251 @@ test("A4：设置页进度条与已用时长随既有轮询刷新，严守 prelo
   assert.equal(els.privacyProgressWrap.hidden, true);
   assert.equal(els.privacyProgressWrap.innerHTML, "");
   assert.equal(timers.size, 0);
+});
+
+test("R2 P1-1：带电子页眉的轮廓矢量路径文字（3/3 页）不被快路径遮蔽，同时普通表格 PDF 仍走快路径", async () => {
+  const swiftSrc = readSrc("recognize.swift");
+  assert.match(swiftSrc, /hasComplexVectorPath/, "PDFDrawings 须记录持久的页级复杂矢量路径标记");
+
+  const bin = findRecognizeBin();
+  if (!bin || process.platform !== "darwin") return;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "shiye-perf-p1-1-"));
+  try {
+    const vectorPages = [];
+    for (let p = 1; p <= 3; p++) {
+      vectorPages.push({
+        stream: [
+          `BT /F1 15 Tf 50 740 Td (HEADER TITLE PAGE ${p}) Tj ET`,
+          vectorOutlineTextOps("VECTOR", 36, 440, 8),
+          vectorOutlineTextOps("CONTRACT", 36, 330, 8),
+        ].join("\n"),
+      });
+    }
+    const vecPdf = path.join(tmp, "vector-header-3p.pdf");
+    fs.writeFileSync(vecPdf, buildPdf(vectorPages));
+    const rVec = await runRecognizeAsync(bin, vecPdf);
+    for (let p = 1; p <= 3; p++) {
+      const pageTxt = rVec.parts
+        .filter((x) => x.page === p)
+        .map((x) => x.text)
+        .join(" ");
+      assert.ok(pageTxt.includes("HEADER TITLE"), `第 ${p} 页须保留电子页眉: ${pageTxt}`);
+      assert.ok(
+        pageTxt.includes("VECTOR") || pageTxt.includes("CONTRACT"),
+        `第 ${p} 页轮廓矢量文字不得被快路径遮蔽（应 3/3 召回）: ${pageTxt}`,
+      );
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("R2 P1-2：114x9pt 窄条高分嵌入图（1520x120px PAYMENT CONFIRMED）3/3 页 100% 召回", async () => {
+  const bin = findRecognizeBin();
+  if (!bin || process.platform !== "darwin") return;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "shiye-perf-p1-2-"));
+  try {
+    // 1520x120px 白底黑字 PAYMENT CONFIRMED 放置在 114x9pt 窄条区域（短边 9pt < 10pt）
+    const strip = renderBlockTextRgb("PAYMENT CONFIRMED", 14, 0, 10, { width: 1520, height: 120 }, { x: 40, y: 11 });
+    const pages = [];
+    for (let p = 1; p <= 3; p++) {
+      pages.push({
+        images: [strip],
+        stream: [
+          `BT /F1 16 Tf 56 760 Td (MAIN TEXT PAGE ${p}) Tj ET`,
+          "q 114 0 0 9 56 500 cm /Im0 Do Q",
+        ].join("\n"),
+      });
+    }
+    const narrowPdf = path.join(tmp, "narrow-strip-3p.pdf");
+    fs.writeFileSync(narrowPdf, buildPdf(pages));
+    const rNarrow = await runRecognizeAsync(bin, narrowPdf);
+    for (let p = 1; p <= 3; p++) {
+      const pageTxt = rNarrow.parts
+        .filter((x) => x.page === p)
+        .map((x) => x.text)
+        .join(" ");
+      assert.ok(pageTxt.includes("MAIN TEXT"), `第 ${p} 页电子正文须保留`);
+      assert.ok(
+        pageTxt.replace(/\s+/g, "").includes("PAYMENTCONFIRMED"),
+        `第 ${p} 页 114x9pt 窄条嵌入图 PAYMENT CONFIRMED 须召回: ${pageTxt}`,
+      );
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("R2 P1-3：1600x1200 白底角落浅灰 RGB=200/215/225/235 PAID 4/4 召回，纯白/纯蓝图毫秒快返", async () => {
+  const swiftSrc = readSrc("recognize.swift");
+  assert.doesNotMatch(swiftSrc, /let w = min\(96, image\.width\)/, "必须废除 96x96 降采样缩略图判空逻辑");
+
+  const bin = findRecognizeBin();
+  if (!bin || process.platform !== "darwin") return;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "shiye-perf-p1-3-"));
+  try {
+    // 1. 4 档浅灰 RGB=(200, 215, 225, 235) 21px 高 PAID 在 (3,3) 角落 -> 必须 4/4 召回（串行调用避免并发触发 ANE 队列堆积）
+    for (const gray of [200, 215, 225, 235]) {
+      const bmp = renderBlockTextRgb("PAID", 3, 0, gray, { width: 1600, height: 1200 }, { x: 3, y: 3 });
+      const pngPath = path.join(tmp, `corner-${gray}.png`);
+      fs.writeFileSync(pngPath, makePngFromRgb(bmp.width, bmp.height, bmp.rgb));
+      const r = await runRecognizeAsync(bin, pngPath);
+      const txt = r.parts.map((x) => x.text).join(" ");
+      assert.ok(txt.includes("PAID"), `RGB=${gray} 角落浅灰 PAID 必须召回，实际: ${JSON.stringify(r.parts)}`);
+    }
+    // 2. 纯白与纯蓝图仍毫秒级快返空
+    for (const [name, rgb] of [
+      ["pure-white.png", makeSolidRgb(1600, 1200, 255, 255, 255)],
+      ["pure-blue.png", makeSolidRgb(128, 128, 40, 110, 200)],
+    ]) {
+      const p = path.join(tmp, name);
+      fs.writeFileSync(p, makePngFromRgb(name.includes("white") ? 1600 : 128, name.includes("white") ? 1200 : 128, rgb));
+      const r = await runRecognizeAsync(bin, p);
+      assert.deepEqual(r.parts, []);
+      assert.ok(r.ms < 150, `${name} 应毫秒级快返，实际 ${Math.round(r.ms)}ms`);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("R2 P1-4：3 页重复 90x80pt 同心椭圆无字图必须 3/3 报 partial=[1,2,3] 且裁剪缓存升级为 SHA-256", async () => {
+  const swiftSrc = readSrc("recognize.swift");
+  assert.match(swiftSrc, /SHA256/, "局部裁剪缓存指纹必须升级为 256 位 SHA-256");
+  assert.doesNotMatch(swiftSrc, /14695981039346656037/, "不得保留 64 位 FNV-1a 碰撞风险指纹");
+
+  const bin = findRecognizeBin();
+  if (!bin || process.platform !== "darwin") return;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "shiye-perf-p1-4-"));
+  try {
+    const ellipse = makeConcentricEllipsesRgb(360, 320, 12);
+    const pages = [];
+    for (let p = 1; p <= 3; p++) {
+      pages.push({
+        images: [ellipse],
+        stream: [
+          "BT /F1 16 Tf 56 760 Td (REPEATED HEADER) Tj ET",
+          "q 90 0 0 80 200 300 cm /Im0 Do Q",
+        ].join("\n"),
+      });
+    }
+    const pdfPath = path.join(tmp, "concentric-3p.pdf");
+    fs.writeFileSync(pdfPath, buildPdf(pages));
+    const r = await runRecognizeAsync(bin, pdfPath);
+    const partialPages = [...new Set(r.parts.filter((x) => x.partial).map((x) => x.page))].sort((a, b) => a - b);
+    assert.deepEqual(partialPages, [1, 2, 3], "3 页重复同心椭圆无字图必须 3/3 报 partial=[1,2,3]");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("R2 P2-1：done > total 钳制为 100%（total/total）且不误报暂不可用，view.clear({ keepDom: true }) 必须清空进度条且 0 计时器", async () => {
+  const rendererSrc = readSrc("renderer.js");
+  const actionsSrc = readSrc("actions.js");
+
+  let nextTid = 1;
+  const timers = new Map();
+  const mkEl = () => ({
+    isConnected: true,
+    hidden: false,
+    textContent: "",
+    innerHTML: "",
+    className: "",
+    hasAttribute: () => false,
+    removeAttribute: () => {},
+    querySelector: () => null,
+  });
+  const els = {
+    privacyStatus: mkEl(),
+    privacyBadge: mkEl(),
+    privacyActions: mkEl(),
+    privacyProgressWrap: mkEl(),
+    privacyIssuesWrap: mkEl(),
+    privacyDetailsBody: mkEl(),
+    rollbackButton: mkEl(),
+    snapshotTime: mkEl(),
+  };
+
+  const ctx = {
+    Date: { now: () => 20000 },
+    esc: (s) => String(s ?? ""),
+    btn: (a, t) => `<button data-a="${a}">${t}</button>`,
+    indexIssues: () => ({ summary: "", counts: { anomalies: 0, partial: 0, limitExceeded: 0, filenameOnly: 0 } }),
+    updatingIndex: () => false,
+    queryWorking: (r) => !!(r && r.working === true && !r.failed && !r.paused && !r.awaiting && !r.residual),
+    bindRebuildControl: () => {},
+    revealRebuild: () => {},
+    settingsForeground: () => true,
+    document: { activeElement: null },
+    $: (id) => els[id] || null,
+    page: "settings",
+    modal: null,
+    switching: false,
+    accessToken: "tok-p2",
+    indexGeneration: 1,
+    settings: { id: "lib-p2", rev: 1, migration: null },
+    device: { lib: { path: "/tmp/lib-p2" } },
+    settingsView: null,
+    stoppingHere: new Set(),
+    retryingHere: new Set(),
+    call: async () => ({ paused: false, failed: false, working: true, done: 9, total: 3, size: 4096, errors: [] }),
+    setTimeout: (fn, ms) => {
+      const id = nextTid++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+    },
+  };
+
+  // 加载真实的 validProgress + formatIndexElapsed + formatIndexProgress + buildPrivacyState + refreshSettingsStatus
+  vm.runInNewContext(
+    sliceBetween(actionsSrc, "function validProgress(", "function indexProgress(") +
+      "\n" +
+      sliceBetween(actionsSrc, "function formatIndexElapsed(", "function renderIndexIssuesHtml(") +
+      "\n" +
+      sliceBetween(rendererSrc, "function fmtCacheSize(", "function settingsPage(") +
+      "\n" +
+      sliceBetween(rendererSrc, "function buildPrivacyState(", "function go(") +
+      "\nthis.validProgress = validProgress; this.formatIndexProgress = formatIndexProgress; this.buildPrivacyState = buildPrivacyState; this.refreshSettingsStatus = refreshSettingsStatus;",
+    ctx,
+  );
+
+  // 1. formatIndexProgress(done=9, total=3) -> 必须钳制为 100%（3/3），绝非 0%（9/0）
+  const htmlOver = ctx.formatIndexProgress({ working: true, done: 9, total: 3, errors: [] }, 5000);
+  assert.match(htmlOver, /进度 100%（3\/3）/);
+  assert.match(htmlOver, /aria-valuenow="100"/);
+  assert.doesNotMatch(htmlOver, /9\/0/);
+
+  // 2. total <= 0 -> 显示 0%
+  const htmlZero = ctx.formatIndexProgress({ working: true, done: 5, total: 0, errors: [] }, 1000);
+  assert.match(htmlZero, /进度 0%（0\/0）/);
+  assert.match(htmlZero, /aria-valuenow="0"/);
+
+  // 3. 真实状态入口 buildPrivacyState + validProgress 对 done=9, total=3 不得误判为「暂不可用」
+  const uiOver = ctx.buildPrivacyState(
+    { paused: false, failed: false, working: true, done: 9, total: 3, size: 4096, errors: [] },
+    null,
+    5000,
+  );
+  assert.equal(uiOver.badge, "建立中", "done > total 不得误判为「暂不可用」");
+  assert.match(uiOver.summary, /已完成 3\/3 份/);
+  assert.match(uiOver.progressHtml, /进度 100%（3\/3）/);
+
+  // 4. refreshSettingsStatus 后调用 view.clear({ keepDom: true }) 必须隐藏并清空进度条容器，且 0 计时器泄漏
+  const res = await ctx.refreshSettingsStatus();
+  assert.equal(res.applied, true);
+  assert.equal(els.privacyProgressWrap.hidden, false);
+  assert.match(els.privacyProgressWrap.innerHTML, /进度 100%（3\/3）/);
+  assert.equal(timers.size, 1);
+
+  ctx.settingsView.clear({ keepDom: true });
+  assert.equal(els.privacyProgressWrap.hidden, true, "view.clear({ keepDom: true }) 必须隐藏进度条容器");
+  assert.equal(els.privacyProgressWrap.innerHTML, "", "view.clear({ keepDom: true }) 必须清空进度条内容");
+  assert.equal(timers.size, 0, "view.clear({ keepDom: true }) 后待执行计时器必须严格为 0");
 });
