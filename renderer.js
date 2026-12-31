@@ -2556,13 +2556,13 @@ function refreshSettingsStatus(opts) {
   };
 
   const runInitial = (reqArg) => {
-    if (view.inFlight) return Promise.resolve();
+    if (view.inFlight) return Promise.resolve({ applied: false, cancelled: !view.current(), view });
     view.inFlight = true;
     view.initialPending = true;
     view.pendingResume = false;
     return call("indexStatus", reqArg, reqArg === undefined ? session : undefined)
       .then(async (r) => {
-        if (!view.current()) return;
+        if (!view.current()) return { applied: false, cancelled: true, view };
         // 首载最多 2 次 450ms 短退避重试；每次等待后复查视图有效性及弹窗状态。
         while (updatingIndex(r) || isTransientUnavailable(r)) {
           const updating = updatingIndex(r);
@@ -2578,19 +2578,20 @@ function refreshSettingsStatus(opts) {
           status.textContent = updating ? "索引正在切换，请稍候…" : "正在核对本库索引状态…";
           view.initialRetryCount++;
           await waitMs(450);
-          if (!view.current()) return;
+          if (!view.current()) return { applied: false, cancelled: true, view };
           if (stoppingHere.has(session) || retryingHere.has(session)) throw Error("状态不可用");
           if (modal) {
             view.pendingResume = true;
-            return;
+            return { applied: false, cancelled: false, deferred: true, view };
           }
           r = await call("indexStatus", undefined, session);
-          if (!view.current()) return;
+          if (!view.current()) return { applied: false, cancelled: true, view };
         }
         if (r?.reason !== undefined) throw Error("状态不可用");
         view.initialPending = false;
         view.pendingResume = false;
         applyStatus(r, false);
+        return { applied: true, cancelled: false, status: r, view };
       })
       .catch(() => {
         view.initialPending = false;
@@ -2605,6 +2606,7 @@ function refreshSettingsStatus(opts) {
           pendingLibErrorScroll = false;
           revealSettingsLibError();
         }
+        return { applied: false, cancelled: !view.current(), view };
       })
       .finally(() => {
         view.inFlight = false;
@@ -3304,17 +3306,31 @@ async function withButtonBusy(btn, busyText, fn, opts = {}) {
 }
 function runRefreshIndexStatus(pointer, run) {
   const btnEl = pointer?.target?.closest?.("[data-a]");
-  return withButtonBusy(btnEl, "正在核对…", run, {
-    minMs: 220,
-    doneText: "✓ 已核对",
-    scheduleTimer: (fn, ms, onCancel) => settingsView?.trackTimer?.(fn, ms, onCancel) ?? null,
-    cancelTimer: (tid) => settingsView?.cancelTimer?.(tid),
-    onDone: () => {
-      if (page !== "settings") return;
-      const text = $("privacyStatus")?.textContent?.trim();
-      if (text) msg("索引状态已核对：" + text.split(" · 缓存")[0]);
+  let boundView = null;
+  const isBoundLive = () =>
+    Boolean(boundView && boundView === settingsView && !boundView.invalid);
+  return withButtonBusy(
+    btnEl,
+    "正在核对…",
+    () => {
+      const p = run();
+      boundView = settingsView;
+      return p;
     },
-  });
+    {
+      minMs: 220,
+      doneText: "✓ 已核对",
+      scheduleTimer: (fn, ms, onCancel) =>
+        isBoundLive() ? boundView.trackTimer?.(fn, ms, onCancel) ?? null : null,
+      cancelTimer: (tid) => boundView?.cancelTimer?.(tid),
+      shouldShowDone: (res) => isBoundLive() && res?.applied === true,
+      onDone: (res) => {
+        if (page !== "settings" || !isBoundLive() || res?.applied !== true) return;
+        const text = $("privacyStatus")?.textContent?.trim();
+        if (text) msg("索引状态已核对：" + text.split(" · 缓存")[0]);
+      },
+    },
+  );
 }
 
 async function act(a, submit, pointer) {
@@ -3358,7 +3374,7 @@ async function act(a, submit, pointer) {
             if (el.isConnected) el.classList.remove("att-locate-flash");
           }, 1800);
         }
-        msg("已定位到对应附件，可在此点击显示原件或打开");
+        msg("已定位到对应附件，如附件已锁定请先点击「重新检查文件」再展开查看或显示原件");
       }
       break;
     }

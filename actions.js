@@ -2138,18 +2138,6 @@ const LIMIT_EXCEEDED_EXACT = new Set([
   "请转换为 UTF-8 文本",
   "不支持的文本编码",
 ]);
-const LIMIT_EXCEEDED_PATTERNS = [
-  /^超过 \d+ 字节正文上限$/,
-  /^超过 \d+ 页，请拆分 PDF$/,
-  /^超过 \d+ 万像素，请缩小图片$/,
-  /^超过解压条目上限 \d+$/,
-  /^超过解压总量上限 \d+ 字节$/,
-  /^重复 XML 或超过解压单项上限 \d+ 字节$/,
-  /^超过解压 XML 累计上限 \d+ 字节$/,
-  /^超过正文上限 \d+ 单元$/,
-  /^超过段落或单元格上限 \d+$/,
-  /^超过 \d+ 张工作表上限$/,
-];
 function classifyIndexError(e, isPartial) {
   if (isPartial) return "partial";
   if (e?.refreshInterrupted === true) return "anomalies";
@@ -2161,10 +2149,7 @@ function classifyIndexError(e, isPartial) {
   ) {
     return "filenameOnly";
   }
-  if (
-    LIMIT_EXCEEDED_EXACT.has(err) ||
-    LIMIT_EXCEEDED_PATTERNS.some((re) => re.test(err))
-  ) {
+  if (LIMIT_EXCEEDED_EXACT.has(err)) {
     return "limitExceeded";
   }
   return "anomalies";

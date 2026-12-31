@@ -598,12 +598,77 @@ function validate(db) {
     );
     if (db.undo.kind === "auto-organize") {
       const org = db.undo.organize;
+      const validCreatedFolder = (cf) =>
+        Boolean(
+          cf &&
+            typeof cf === "object" &&
+            !Array.isArray(cf) &&
+            Number.isSafeInteger(cf.id) &&
+            cf.id > 0 &&
+            typeof cf.n === "string" &&
+            cf.n.trim().length > 0 &&
+            Number.isInteger(cf.p) &&
+            cf.p >= 0 &&
+            cf.p < db.projects.length &&
+            Number.isSafeInteger(cf.parent) &&
+            cf.parent >= 0,
+        );
+      const validFileLog = (fl) =>
+        Boolean(
+          fl &&
+            typeof fl === "object" &&
+            !Array.isArray(fl) &&
+            typeof fl.beforeKey === "string" &&
+            fl.beforeKey.length > 0 &&
+            typeof fl.afterKey === "string" &&
+            fl.afterKey.length > 0 &&
+            typeof fl.beforeName === "string" &&
+            fl.beforeName.length > 0 &&
+            typeof fl.afterName === "string" &&
+            fl.afterName.length > 0 &&
+            typeof fl.hash === "string" &&
+            fl.hash.length > 0 &&
+            (fl.original === undefined || typeof fl.original === "string"),
+        );
+      const validItemLog = (it) =>
+        Boolean(
+          it &&
+            typeof it === "object" &&
+            !Array.isArray(it) &&
+            Number.isSafeInteger(it.id) &&
+            it.id > 0 &&
+            Number.isSafeInteger(it.beforeMoveRev) &&
+            it.beforeMoveRev >= 0 &&
+            Number.isSafeInteger(it.afterMoveRev) &&
+            it.afterMoveRev >= 0 &&
+            Number.isInteger(it.beforeP) &&
+            it.beforeP >= -1 &&
+            it.beforeP < db.projects.length &&
+            Number.isSafeInteger(it.beforeDir) &&
+            it.beforeDir >= 0 &&
+            Number.isInteger(it.afterP) &&
+            it.afterP >= 0 &&
+            it.afterP < db.projects.length &&
+            Number.isSafeInteger(it.afterDir) &&
+            it.afterDir >= 0 &&
+            typeof it.beforeTitle === "string" &&
+            typeof it.afterTitle === "string" &&
+            Number.isSafeInteger(it.beforeUpdated) &&
+            Number.isSafeInteger(it.afterUpdated) &&
+            Array.isArray(it.files) &&
+            it.files.every(validFileLog),
+        );
       ensure(
         org &&
           typeof org === "object" &&
+          !Array.isArray(org) &&
           Number.isInteger(org.projectIndex) &&
+          org.projectIndex >= 0 &&
+          org.projectIndex < db.projects.length &&
           Array.isArray(org.createdFolders) &&
-          Array.isArray(org.items),
+          org.createdFolders.every(validCreatedFolder) &&
+          Array.isArray(org.items) &&
+          org.items.every(validItemLog),
         "智能整理撤销记录错误",
       );
     }
