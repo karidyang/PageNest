@@ -215,6 +215,33 @@ class ContentIndex {
     return { failures, removed };
   }
 
+  hasLegacyPauseOrPending(lib) {
+    for (const lp of this.legacyPartitions(lib)) {
+      if (fs.existsSync(lp.stop)) return true;
+      for (const name of LEGACY_PENDING_FILES) {
+        if (fs.existsSync(join(lp.dir, name))) return true;
+      }
+    }
+    return false;
+  }
+
+  // 首次升级迁移旧停建/未完成清理意图：仅当新版主/备状态均不存在时运行，
+  // 严格先持久化新版 paused: true，再清理仅属本库的旧明文与旧标记，绝不触碰他库。
+  inheritLegacyPauseState(lib) {
+    if (!this.hasLegacyPauseOrPending(lib)) return null;
+    let state;
+    try {
+      state = this.writeState(lib, { enabled: false, paused: true });
+    } catch {
+      // 无法写入状态文件时按安全闭环保持停建，绝不静默启用后台索引。
+      return { enabled: false, paused: true, updatedAt: null };
+    }
+    try {
+      this.cleanupLegacyPartitions(lib);
+    } catch {}
+    return state;
+  }
+
   readState(lib) {
     if (!lib) return { enabled: false, paused: true, updatedAt: null };
     const { stateFile, fallbackStateFile } = this.paths(lib);
@@ -238,6 +265,8 @@ class ContentIndex {
         updatedAt: typeof chosen.updatedAt === "string" ? chosen.updatedAt : null,
       };
     }
+    const inherited = this.inheritLegacyPauseState(lib);
+    if (inherited) return inherited;
     return { enabled: true, paused: false, updatedAt: null };
   }
 

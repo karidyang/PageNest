@@ -2282,4 +2282,3 @@ test("B1-25（R2 P2-1）：设置页单飞轮询、全量计时器清理与每�
     assert.equal(e.timers.size, 0);
   }
 });
-

@@ -1004,3 +1004,246 @@ test("LW-11（P2-2）：IPC 双向对齐、contentQuery/indexStatus 来源与参
     }
   }
 });
+
+test("LW-12（R2 P1）：旧包 paused-* 与未完成清理标记升级继承四步闭环 + 旁路他库完好 + 只读目录降级暴露残留", async (t) => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), "shiye-lw12-"));
+  const profile = path.join(root, "profile");
+  await fsp.mkdir(profile, { mode: 0o700 });
+  let index;
+  let siblingIndex;
+  let lockedLegacyDir = null;
+  t.after(async () => {
+    if (lockedLegacyDir) {
+      try { await fsp.chmod(lockedLegacyDir, 0o700); } catch {}
+    }
+    await index?.close();
+    await siblingIndex?.close();
+    await fsp.rm(root, { recursive: true, force: true });
+  });
+
+  const lib = await Library.create(path.join(root, "lib-paused"), "sec-p");
+  for (let i = 1; i <= 6; i++) {
+    const f = path.join(root, `p-${i}.txt`);
+    await fsp.writeFile(f, `LegacyPausedInheritToken${i} 正文内容`);
+    await lib.save({
+      transfer: "copy",
+      title: `p-${i}`,
+      text: "",
+      note: "",
+      src: "",
+      p: -1,
+      dir: 0,
+      files: [await lib.describe(f)],
+    });
+  }
+
+  // 独立旁路他库（同样带有旧 paused-* 与旧明文），验证绝不被误删或误改状态
+  const sibling = await Library.create(path.join(root, "lib-sib"), "sec-s");
+  const sf = path.join(root, "sib.txt");
+  await fsp.writeFile(sf, "SiblingKeepPausedToken999");
+  await sibling.save({
+    transfer: "copy",
+    title: "sib",
+    text: "",
+    note: "",
+    src: "",
+    p: -1,
+    dir: 0,
+    files: [await sibling.describe(sf)],
+  });
+
+  // 构造真实 a5f6ebf9 location-v2.json（无 current，仅有 data.id + roots）
+  const locData = {
+    id: lib.db.id,
+    roots: {
+      [lib.db.id]: {
+        root: lib.root,
+        secret: lib.secret,
+        rev: lib.db.rev,
+        checksum: createHash("sha256").update(JSON.stringify(lib.db)).digest("hex"),
+        identity: "1:10:20",
+        instance: null,
+      },
+      [sibling.db.id]: {
+        root: sibling.root,
+        secret: sibling.secret,
+        rev: sibling.db.rev,
+        checksum: createHash("sha256").update(JSON.stringify(sibling.db)).digest("hex"),
+        identity: "1:11:21",
+        instance: null,
+      },
+    },
+  };
+  await fsp.writeFile(
+    path.join(profile, "location-v2.json"),
+    JSON.stringify({
+      data: locData,
+      checksum: createHash("sha256").update(JSON.stringify(locData)).digest("hex"),
+    }),
+    { mode: 0o600 },
+  );
+
+  // 预埋本库旧 paused-<hash> + 残留旧明文 + clear.pending，以及旁路他库的 paused-<sibHash> + 旧明文
+  const mainPid = legacyPartId(lib.root, lib.db.id, null);
+  const sibPid = legacyPartId(sibling.root, sibling.db.id, null);
+  const mainStop = path.join(profile, "paused-" + mainPid);
+  const mainLegacyCache = path.join(profile, "index-" + mainPid, "content.sqlite");
+  const mainPending = path.join(profile, "index-" + mainPid, "clear.pending");
+  const sibStop = path.join(profile, "paused-" + sibPid);
+  const sibLegacyCache = path.join(profile, "index-" + sibPid, "content.sqlite");
+
+  await fsp.writeFile(mainStop, "paused", { mode: 0o600 });
+  writeLegacyDeleteDb(mainLegacyCache, "OLD_PAUSED_PLAINTEXT_MUST_GO");
+  await fsp.writeFile(mainPending, "clearing:" + mainPid, { mode: 0o600 });
+  await fsp.writeFile(sibStop, "paused", { mode: 0o600 });
+  writeLegacyDeleteDb(sibLegacyCache, "SIBLING_PAUSED_PLAINTEXT_MUST_STAY");
+
+  // 步骤 (a)：首次升级打开 -> 必须继承停建、0 明文写入、index-state.json 落盘 paused=true、本库旧标记与旧明文清理、他库完好
+  index = new ContentIndex(profile);
+  const sync1 = await index.sync(lib);
+  assert.equal(sync1, false, "命中旧 paused-* 时首次 sync 必须拒绝建索引");
+  const { cache, stateFile } = index.paths(lib);
+  assert.equal(fs.existsSync(cache), false, "停建继承期间新分区必须 0 明文写入");
+  assert.equal(fs.existsSync(mainStop), false, "已继承的本库旧 paused-* 标记应已迁移清理");
+  assert.equal(fs.existsSync(mainLegacyCache), false, "本库旧分区残留明文应已清理");
+  assert.equal(fs.existsSync(mainPending), false, "本库旧 clear.pending 应已清理");
+  const persisted = JSON.parse(await fsp.readFile(stateFile, "utf8"));
+  assert.equal(persisted.enabled, false);
+  assert.equal(persisted.paused, true);
+  assert.equal(fs.existsSync(sibStop), true, "旁路他库 paused-* 绝不可被误删");
+  assert.equal(fs.existsSync(sibLegacyCache), true, "旁路他库旧明文绝不可被误删");
+
+  // 步骤 (b)：二次冷启 -> 仍严格保持停建且 0 明文
+  const cold2 = new ContentIndex(profile);
+  assert.equal(cold2.isPaused(lib), true);
+  assert.equal(await cold2.sync(lib), false);
+  assert.equal(fs.existsSync(cache), false);
+  await cold2.close();
+
+  // 步骤 (c)：用户显式触发重建 -> 恢复 6/6 全文检索
+  assert.equal(await index.sync(lib, "rebuild"), true);
+  const rebuilt = await waitConverged(index, "LegacyPausedInheritToken1");
+  assert.equal(rebuilt.paused, false);
+  assert.equal(rebuilt.done, 6);
+  assert.equal(rebuilt.total, 6);
+  assert.equal(rebuilt.hits.length, 1);
+  for (let i = 1; i <= 6; i++) {
+    const q = await index.query(`LegacyPausedInheritToken${i}`);
+    assert.equal(q.hits.length, 1, `重建后第 ${i}/6 份应命中`);
+  }
+  await index.close();
+
+  // 步骤 (d)：三次冷启 -> 保持已开启且 6/6 可检索
+  index = new ContentIndex(profile);
+  assert.equal(index.isPaused(lib), false);
+  assert.equal(await index.sync(lib), true);
+  const cold3 = await waitConverged(index, "LegacyPausedInheritToken6");
+  assert.equal(cold3.paused, false);
+  assert.equal(cold3.done, 6);
+  assert.equal(cold3.hits.length, 1);
+
+  // 额外边界：仅存在未完成 clear.pending（无 paused-*）且旧目录只读 EACCES 时，必须先持久化停建并暴露残留告警
+  if (process.getuid?.() !== 0) {
+    const root2 = await fsp.mkdtemp(path.join(os.tmpdir(), "shiye-lw12-eacces-"));
+    t.after(() => fsp.rm(root2, { recursive: true, force: true }));
+    const prof2 = path.join(root2, "prof");
+    await fsp.mkdir(prof2, { mode: 0o700 });
+    const lib2 = await Library.create(path.join(root2, "lib2"), "sec2");
+    const pid2 = legacyPartId(lib2.root, lib2.db.id, null);
+    const ldir2 = path.join(prof2, "index-" + pid2);
+    const lcache2 = path.join(ldir2, "content.sqlite");
+    writeLegacyDeleteDb(lcache2, "LOCKED_LEGACY_PLAINTEXT");
+    await fsp.writeFile(path.join(ldir2, "clear.pending"), "clearing:" + pid2, { mode: 0o600 });
+    lockedLegacyDir = ldir2;
+    await fsp.chmod(ldir2, 0o500);
+
+    const idx2 = new ContentIndex(prof2);
+    idx2.lib = lib2;
+    assert.equal(await idx2.sync(lib2), false, "命中 clear.pending 且旧目录只读时绝不可启用后台索引");
+    assert.equal(idx2.isPaused(lib2), true);
+    const st2 = await idx2.query("");
+    assert.equal(st2.paused, true);
+    assert.equal(st2.residualCache, true, "清理旧明文遇 EACCES 时必须暴露 residualCache=true");
+    assert.ok(st2.size > 0);
+    await idx2.close();
+    await fsp.chmod(ldir2, 0o700);
+    lockedLegacyDir = null;
+  }
+});
+
+test("LW-13（R2 P2-1）：closeWithIntent 退出确认绑定草稿/库/会话/rev 代次，弹窗挂起期间状态变更必须作废旧确认", async () => {
+  const channel = require("./channel.cjs");
+  let closeCalls = 0;
+  const fakeIndex = {
+    profile: "/tmp/lw13-prof",
+    lib: null,
+    generation: 1,
+    isPaused: () => false,
+    blocked: () => false,
+    close: async () => {
+      closeCalls++;
+    },
+  };
+
+  // 场景 1：挂起确认弹窗期间发生 dirty(true)->dirty(false)->dirty(true) 翻转，旧弹窗返回 1 绝不可设 allowClose 或关闭库
+  {
+    const owner = { root: "/tmp/lw13-a", secret: "s", db: { id: "lib-13a", rev: 1, items: [] } };
+    const bridge = channel({ i: fakeIndex, lib: owner }, async () => true, false);
+    const resolvers = [];
+    bridge.ctx.dialog.showMessageBox = () =>
+      new Promise((resolve) => {
+        resolvers.push(resolve);
+      });
+
+    bridge.signal("dirty", true, bridge.ctx.accessToken);
+    bridge.ctx.closeWithIntent({ preventDefault() {} }, "app");
+    assert.equal(resolvers.length, 1);
+
+    // 弹窗挂起期间草稿翻转：true -> false -> true（draftGeneration 递增两次）
+    bridge.signal("dirty", false, bridge.ctx.accessToken);
+    bridge.signal("dirty", true, bridge.ctx.accessToken);
+
+    // 旧弹窗返回确认放弃（response=1）
+    resolvers[0]({ response: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(bridge.ctx.allowClose, false, "草稿代次变化后旧弹窗确认必须作废，绝不可设 allowClose=true");
+    assert.equal(bridge.ctx.closing, false);
+    assert.equal(closeCalls, 0);
+    assert.equal(bridge.ctx._appQuitCalls || 0, 0);
+    assert.equal(resolvers.length, 2, "作废旧确认后应按最新 dirty=true 重新弹出新一轮确认框");
+
+    // 新一轮确认框无变化时返回 1，正常优雅退出
+    resolvers[1]({ response: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(bridge.ctx.allowClose, true);
+    assert.equal(closeCalls, 1);
+    assert.equal(bridge.ctx._appQuitCalls, 1);
+  }
+
+  // 场景 2：挂起确认弹窗期间发生换会话 / rev 递增，旧弹窗返回 1 必须彻底作废且绝不关闭库
+  {
+    closeCalls = 0;
+    const owner = { root: "/tmp/lw13-b", secret: "s", db: { id: "lib-13b", rev: 5, items: [] } };
+    const bridge = channel({ i: fakeIndex, lib: owner }, async () => true, false);
+    let resolveDialog;
+    bridge.ctx.dialog.showMessageBox = () =>
+      new Promise((resolve) => {
+        resolveDialog = resolve;
+      });
+
+    bridge.signal("dirty", true, bridge.ctx.accessToken);
+    bridge.ctx.closeWithIntent({ preventDefault() {} }, "app");
+
+    // 等待期间换会话 + rev 递增
+    bridge.ctx.accessToken = "new-session-token";
+    owner.db.rev = 6;
+    resolveDialog({ response: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(bridge.ctx.allowClose, false, "换会话或 rev 变更后旧确认必须作废，绝不可关闭库");
+    assert.equal(bridge.ctx.closing, false);
+    assert.equal(closeCalls, 0);
+    assert.equal(bridge.ctx._appQuitCalls || 0, 0);
+  }
+});

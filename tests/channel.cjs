@@ -72,6 +72,7 @@ module.exports = function channel(t, answer = async () => true, seed = true) {
     selectedCLI: null,
     accessToken: "t",
     dirty: false,
+    draftGeneration: 0,
     busy: false,
     organizePlanBusy: false,
     cancelled: false,

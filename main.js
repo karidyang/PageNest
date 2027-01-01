@@ -56,6 +56,7 @@ let lib;
 let win;
 let config;
 let dirty = false;
+let draftGeneration = 0;
 let busy = false;
 let organizePlanBusy = false;
 let cancelled = false;
@@ -399,6 +400,7 @@ async function activate(next) {
   await content.close(2000);
   accessToken = randomUUID();
   dirty = false;
+  draftGeneration++;
   lib = next;
   content.lib = next;
   saveLibraryRecord(config, next);
@@ -1099,6 +1101,7 @@ ipcMain.on("cancel", (e, tok) => {
 ipcMain.on("dirty", (e, v, tok) => {
   if (currentSender(e, tok)) {
     dirty = !!v;
+    draftGeneration++;
   }
 });
 
@@ -1609,6 +1612,7 @@ async function libraryRequest(e, cmd, arg, tok) {
 
     const data = await dispatch(cmd, arg, states);
     if (lib && lib === previousLib && beforeDb !== lib.db) {
+      draftGeneration++;
       saveLibraryRecord(config, lib);
     }
     if (cmd === "purge") {
@@ -1710,7 +1714,14 @@ function closeWithIntent(e, source = "window") {
   }
   const gen = ++quitGeneration;
   if (dirty) {
-    const decision = { gen, source };
+    const snapshot = {
+      dirty,
+      draftGeneration,
+      libId: lib?.db?.id ?? null,
+      sessionToken: accessToken,
+      rev: lib?.db?.rev ?? null,
+    };
+    const decision = { gen, source, snapshot };
     quitDecision = decision;
     const targetWin = win && !win.isDestroyed() ? win : undefined;
     Promise.resolve(
@@ -1732,6 +1743,28 @@ function closeWithIntent(e, source = "window") {
         if (busy) {
           cancelled = true;
           pendingQuitIntent = false;
+          return;
+        }
+        const curLibId = lib?.db?.id ?? null;
+        const curRev = lib?.db?.rev ?? null;
+        const contextChanged =
+          curLibId !== snapshot.libId ||
+          accessToken !== snapshot.sessionToken ||
+          curRev !== snapshot.rev;
+        const draftChanged =
+          dirty !== snapshot.dirty || draftGeneration !== snapshot.draftGeneration;
+        if (contextChanged) {
+          // 弹窗等待期间发生换库、换会话或 rev 变更：作废旧确认，绝不关闭当前库。
+          pendingQuitIntent = false;
+          return;
+        }
+        if (draftChanged) {
+          // 弹窗等待期间草稿状态发生翻转或新建草稿：作废旧确认，绝不设 allowClose=true，按最新状态重新判定。
+          const reIntent = source === "app" || pendingQuitIntent ? "app" : "window";
+          pendingQuitIntent = false;
+          if (dirty) {
+            closeWithIntent({ preventDefault() {} }, reIntent);
+          }
           return;
         }
         finishGracefulClose(source === "app" || pendingQuitIntent);
@@ -1825,6 +1858,7 @@ if (!app.requestSingleInstanceLock()) {
     });
 
     const disconnect = () => {
+      draftGeneration++;
       abortOrganizePlan();
       organizeEngine.clearSessionCache();
       organizeAiTokens.clearAll();
