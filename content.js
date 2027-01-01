@@ -3,11 +3,32 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { join } = path;
-const { randomUUID } = require("node:crypto");
+const { randomUUID, createHash } = require("node:crypto");
 const { Worker } = require("node:worker_threads");
 const { hash } = require("./chunks");
 
 const CACHE_SUFFIXES = ["", "-wal", "-shm", "-journal"];
+const LEGACY_PENDING_FILES = ["clear.pending", "guard.pending", "cancel.pending"];
+
+function legacyPartId(root, libraryId, instance = null) {
+  return createHash("sha256")
+    .update(JSON.stringify(instance ? [root, libraryId, instance] : [root, libraryId]))
+    .digest("hex");
+}
+
+function unlinkStrict(filePath) {
+  try {
+    fs.unlinkSync(filePath);
+    return null;
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return null;
+    return {
+      path: filePath,
+      code: err?.code || "EIO",
+      message: err?.message || "删除失败",
+    };
+  }
+}
 const OFFLINE = Object.freeze({
   done: 0,
   total: 0,
@@ -87,32 +108,157 @@ class ContentIndex {
       id,
       dir,
       stateFile: join(dir, "index-state.json"),
+      fallbackStateFile: join(this.profile, "index-state-" + id + ".json"),
       cache: join(dir, "content.sqlite"),
     };
   }
 
+  // 严格按旧版 a5f6ebf9 公式推导仅属于“当前这一资料库（lib.db.id）”的历史分区，绝不模糊扫描或误触他库。
+  legacyPartitions(lib) {
+    const libId = typeof lib?.db?.id === "string" ? lib.db.id : "";
+    if (!libId) return [];
+    const newDirName = "index-" + safeLibId(lib);
+    const pairs = [];
+    const seenPairs = new Set();
+    const addPair = (rootPath, instance = null) => {
+      if (typeof rootPath !== "string" || !rootPath || !path.isAbsolute(rootPath)) return;
+      const inst = typeof instance === "string" && instance ? instance : null;
+      const key = JSON.stringify([rootPath, inst]);
+      if (seenPairs.has(key)) return;
+      seenPairs.add(key);
+      pairs.push([rootPath, inst]);
+    };
+
+    if (typeof lib.root === "string" && lib.root) {
+      addPair(lib.root, null);
+      if (lib.instance) addPair(lib.root, lib.instance);
+      try {
+        const real = fs.realpathSync(lib.root);
+        if (real && real !== lib.root) {
+          addPair(real, null);
+          if (lib.instance) addPair(real, lib.instance);
+        }
+      } catch {}
+    }
+
+    for (const regName of ["location-v2.json", "library-registry.json"]) {
+      const raw = readJsonSafe(join(this.profile, regName));
+      const data = raw?.data && typeof raw.data === "object" ? raw.data : raw;
+      const row =
+        data?.roots && typeof data.roots === "object" && Object.hasOwn(data.roots, libId)
+          ? data.roots[libId]
+          : null;
+      if (!row || typeof row !== "object") continue;
+      if (typeof row.root === "string") {
+        addPair(row.root, null);
+        if (typeof row.instance === "string" && row.instance) addPair(row.root, row.instance);
+      }
+      if (Array.isArray(row.priorRoots)) {
+        for (let i = 0; i < row.priorRoots.length; i++) {
+          const pr = row.priorRoots[i];
+          if (typeof pr !== "string") continue;
+          addPair(pr, null);
+          const pi = Array.isArray(row.priorInstances) ? row.priorInstances[i] : null;
+          if (typeof pi === "string" && pi) addPair(pr, pi);
+        }
+      }
+    }
+
+    const out = [];
+    const seenIds = new Set();
+    for (const [rootPath, inst] of pairs) {
+      const pid = legacyPartId(rootPath, libId, inst);
+      if (seenIds.has(pid) || "index-" + pid === newDirName) continue;
+      seenIds.add(pid);
+      const dir = join(this.profile, "index-" + pid);
+      out.push({
+        id: pid,
+        dir,
+        cache: join(dir, "content.sqlite"),
+        stop: join(this.profile, "paused-" + pid),
+        v1: join(this.profile, "content-v1-" + pid + ".sqlite"),
+      });
+    }
+    return out;
+  }
+
+  computeLibraryCacheSize(lib) {
+    if (!lib) return 0;
+    let total = computeCacheSize(this.paths(lib).cache);
+    for (const lp of this.legacyPartitions(lib)) {
+      total += computeCacheSize(lp.cache);
+      total += computeCacheSize(lp.v1);
+    }
+    return total;
+  }
+
+  cleanupLegacyPartitions(lib) {
+    const failures = [];
+    let removed = 0;
+    for (const lp of this.legacyPartitions(lib)) {
+      const targets = [
+        ...CACHE_SUFFIXES.map((s) => lp.cache + s),
+        ...CACHE_SUFFIXES.map((s) => lp.v1 + s),
+        lp.stop,
+        ...LEGACY_PENDING_FILES.map((name) => join(lp.dir, name)),
+      ];
+      for (const filePath of targets) {
+        const existed = fs.existsSync(filePath);
+        const fail = unlinkStrict(filePath);
+        if (fail) failures.push(fail);
+        else if (existed) removed++;
+      }
+      try {
+        fs.rmdirSync(lp.dir);
+      } catch {}
+    }
+    return { failures, removed };
+  }
+
   readState(lib) {
     if (!lib) return { enabled: false, paused: true, updatedAt: null };
-    const { stateFile } = this.paths(lib);
-    const parsed = readJsonSafe(stateFile);
-    if (parsed && typeof parsed === "object" && typeof parsed.paused === "boolean") {
+    const { stateFile, fallbackStateFile } = this.paths(lib);
+    const primary = readJsonSafe(stateFile);
+    const fallback = readJsonSafe(fallbackStateFile);
+    const valid = (obj) => obj && typeof obj === "object" && typeof obj.paused === "boolean";
+    let chosen = null;
+    if (valid(primary) && valid(fallback)) {
+      const pt = Date.parse(primary.updatedAt || "") || 0;
+      const ft = Date.parse(fallback.updatedAt || "") || 0;
+      chosen = ft >= pt ? fallback : primary;
+    } else if (valid(fallback)) {
+      chosen = fallback;
+    } else if (valid(primary)) {
+      chosen = primary;
+    }
+    if (chosen) {
       return {
-        enabled: parsed.enabled !== false && !parsed.paused,
-        paused: parsed.paused === true,
-        updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
+        enabled: chosen.enabled !== false && !chosen.paused,
+        paused: chosen.paused === true,
+        updatedAt: typeof chosen.updatedAt === "string" ? chosen.updatedAt : null,
       };
     }
     return { enabled: true, paused: false, updatedAt: null };
   }
 
   writeState(lib, next) {
-    const { stateFile } = this.paths(lib);
+    const { stateFile, fallbackStateFile } = this.paths(lib);
     const state = {
       enabled: !!next.enabled,
       paused: !!next.paused,
       updatedAt: new Date().toISOString(),
     };
-    writeJsonAtomic(stateFile, state);
+    try {
+      writeJsonAtomic(stateFile, state);
+      try { fs.unlinkSync(fallbackStateFile); } catch {}
+    } catch (err) {
+      if (err?.code === "EACCES" || err?.code === "EPERM" || err?.code === "EROFS") {
+        // 索引分区目录只读或无写权时，在配置根目录原子落盘停建状态，确保冷重启依然保持停建。
+        writeJsonAtomic(fallbackStateFile, state);
+      } else {
+        throw err;
+      }
+    }
     return state;
   }
 
@@ -279,7 +425,14 @@ class ContentIndex {
       },
       15000,
     );
-    return !!(ack && ack.ok === true && this.generation === gen);
+    const ok = !!(ack && ack.ok === true && this.generation === gen);
+    if (ok) {
+      // 新 WAL 分区就绪后，自动清理本库旧分区陈旧明文副本，避免双份明文长期并存（绝不影响他库）。
+      try {
+        this.cleanupLegacyPartitions(lib);
+      } catch {}
+    }
+    return ok;
   }
 
   async query(q = "") {
@@ -287,12 +440,13 @@ class ContentIndex {
       return { ...OFFLINE, paused: false, awaiting: false, size: 0, cache: "" };
     }
     const { cache } = this.paths(this.lib);
-    const size = computeCacheSize(cache);
+    const size = this.computeLibraryCacheSize(this.lib);
     if (this.isPaused(this.lib)) {
       return {
         ...OFFLINE,
         paused: true,
         awaiting: false,
+        residualCache: size > 0,
         cache,
         size,
       };
@@ -311,12 +465,15 @@ class ContentIndex {
     const lib = this.lib;
     const result = await this.#send({ q: String(q || "").trim().slice(0, 256) }, 10000);
     if (!result || result.failed || this.lib !== lib || this.generation !== gen || this.isPaused(lib)) {
+      const curSize = this.computeLibraryCacheSize(lib);
+      const paused = this.isPaused(lib);
       return {
         ...OFFLINE,
-        paused: this.isPaused(lib),
+        paused,
         awaiting: false,
+        residualCache: paused && curSize > 0,
         cache,
-        size: computeCacheSize(cache),
+        size: curSize,
       };
     }
     const out = {
@@ -324,7 +481,7 @@ class ContentIndex {
       paused: false,
       awaiting: false,
       cache,
-      size: computeCacheSize(cache),
+      size: this.computeLibraryCacheSize(lib),
     };
     receipts.set(out, { generation: gen, lib, rev: lib.db.rev });
     return out;
@@ -417,17 +574,45 @@ class ContentIndex {
   }
 
   async clearIndex(lib = this.lib) {
-    if (!lib) return;
+    if (!lib) return { cleared: true, paused: true };
     if (this.stopping) throw Error("正在清理，请稍后重试");
     this.stopping = true;
     try {
       this.generation++;
       await this.close(2000);
-      const { cache } = this.paths(lib);
-      for (const suffix of CACHE_SUFFIXES) {
-        try { fs.unlinkSync(cache + suffix); } catch {}
-      }
+      // 先原子写入 paused: true 保证停建生效，再严格清理新分区与同库所有旧分区缓存文件。
       this.writeState(lib, { enabled: false, paused: true });
+      const { dir, cache } = this.paths(lib);
+      const failures = [];
+      for (const suffix of CACHE_SUFFIXES) {
+        const fail = unlinkStrict(cache + suffix);
+        if (fail) failures.push(fail);
+      }
+      try {
+        for (const name of fs.readdirSync(dir)) {
+          if (name.startsWith("excerpt-")) {
+            const fail = unlinkStrict(join(dir, name));
+            if (fail) failures.push(fail);
+          }
+        }
+      } catch (err) {
+        if (err?.code !== "ENOENT") {
+          failures.push({ path: dir, code: err?.code || "EIO", message: err?.message || "读取目录失败" });
+        }
+      }
+      const legacy = this.cleanupLegacyPartitions(lib);
+      failures.push(...legacy.failures);
+      if (failures.length > 0) {
+        const names = [...new Set(failures.map((f) => path.basename(f.path)))].slice(0, 4).join("、");
+        const err = Error(
+          `索引已停建，但存在未清理缓存残留（${failures[0].code}：${names}），请检查权限后重试清空`,
+        );
+        err.code = failures[0].code;
+        err.paused = true;
+        err.failures = failures;
+        throw err;
+      }
+      return { cleared: true, paused: true, removedLegacy: legacy.removed };
     } finally {
       this.stopping = false;
     }

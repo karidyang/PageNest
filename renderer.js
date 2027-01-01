@@ -2140,10 +2140,19 @@ function buildPrivacyState(r, migration, elapsedMs) {
       actionsHtml = '<button class="primary" data-a="rebuildIndex" aria-describedby="settingsRebuild">开启并建立索引</button>';
       hasRebuild = true;
     } else if (r.paused === true) {
-      badge = "已停建";
-      badgeClass = "badge-muted";
-      summary = "已清空索引缓存并停止建索引（重开不会自动恢复），目前仅可按名称搜索。";
-      actionsHtml = '<button class="primary" data-a="rebuildIndex" aria-describedby="settingsRebuild">重新建立索引</button>';
+      if (r.residualCache === true || sizeNum > 0) {
+        badge = "停建（缓存残留）";
+        badgeClass = "badge-warn";
+        summary = "索引已停建，但存在未清理缓存残留（" + sizeLabel + "），请检查权限后重试清空。";
+        actionsHtml =
+          '<button class="outline danger" data-a="clearIndex">重试清空缓存</button>' +
+          '<button class="primary" data-a="rebuildIndex" aria-describedby="settingsRebuild">重新建立索引</button>';
+      } else {
+        badge = "已停建";
+        badgeClass = "badge-muted";
+        summary = "已清空索引缓存并停止建索引（重开不会自动恢复），目前仅可按名称搜索。";
+        actionsHtml = '<button class="primary" data-a="rebuildIndex" aria-describedby="settingsRebuild">重新建立索引</button>';
+      }
       hasRebuild = true;
     } else if (!r.failed && validProgress(r)) {
       const safeTotal = Number.isSafeInteger(r.total) && r.total >= 0 ? r.total : 0;
@@ -3590,8 +3599,10 @@ async function act(a, submit, pointer) {
           // 同一设置页只需重新核对状态与入口。替换整页会丢失用户刚移走的焦点。
           refreshSettingsStatus();
         } else if (page === "settings") render();
-        // 点击调用方不等待 act；重建的明确错误应在本轮复核后直接显示主侧原文。
-        if (cmd === "rebuildIndex" && reply.error) return showRebuildMessage(round, reply.error);
+        // 点击调用方不等待 act；重建与清理的明确错误应在本轮复核后直接显示主侧原文。
+        if ((cmd === "rebuildIndex" || cmd === "clearIndex" || cmd === "pauseIndex") && reply.error) {
+          return showRebuildMessage(round, reply.error);
+        }
         unwrap(reply);
         break;
       } finally {

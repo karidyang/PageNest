@@ -61,6 +61,9 @@ let organizePlanBusy = false;
 let cancelled = false;
 let closing = false;
 let allowClose = false;
+let quitDecision = null;
+let quitGeneration = 0;
+let pendingQuitIntent = false;
 let switchingLibrary = false;
 let chosen;
 let defaultPath;
@@ -130,25 +133,75 @@ function inShell(e, frame) {
   );
 }
 
-// 轻量本地库登记：读写 library-registry.json，冷开自动兼容读取历史 location-v2.json。
+// 轻量本地库登记：读写 library-registry.json，冷开自动兼容读取历史 location-v2.json（含 data.id / roots / rev / 迁址沿革）。
 function registryPath(cfgDir) {
   return join(cfgDir, "library-registry.json");
 }
 
-function readRegistrySync(cfgDir) {
-  for (const candidate of [registryPath(cfgDir), join(cfgDir, "location-v2.json")]) {
-    try {
-      const raw = JSON.parse(fsSync.readFileSync(candidate, "utf8"));
-      const data = raw?.data && typeof raw.data === "object" ? raw.data : raw;
-      if (data && typeof data === "object" && data.roots && typeof data.roots === "object") {
-        return {
-          current: typeof data.current === "string" ? data.current : null,
-          roots: { ...data.roots },
-        };
-      }
-    } catch {}
+function parseRegistryFileSync(filePath) {
+  try {
+    const raw = JSON.parse(fsSync.readFileSync(filePath, "utf8"));
+    const data = raw?.data && typeof raw.data === "object" ? raw.data : raw;
+    if (!data || typeof data !== "object" || !data.roots || typeof data.roots !== "object" || Array.isArray(data.roots)) {
+      return null;
+    }
+    const active =
+      typeof data.current === "string" && data.current
+        ? data.current
+        : typeof data.id === "string" && data.id
+          ? data.id
+          : null;
+    return {
+      current: active,
+      roots: { ...data.roots },
+    };
+  } catch {
+    return null;
   }
-  return { current: null, roots: {} };
+}
+
+function readRegistrySync(cfgDir) {
+  const primary = parseRegistryFileSync(registryPath(cfgDir));
+  const legacy = parseRegistryFileSync(join(cfgDir, "location-v2.json"));
+  if (!primary) {
+    return legacy ? { current: legacy.current, roots: { ...legacy.roots } } : { current: null, roots: {} };
+  }
+  const mergedRoots = { ...primary.roots };
+  if (legacy?.roots) {
+    for (const [id, legacyRow] of Object.entries(legacy.roots)) {
+      if (!legacyRow || typeof legacyRow !== "object") continue;
+      const curRow = mergedRoots[id];
+      if (!curRow || typeof curRow !== "object") {
+        mergedRoots[id] = { ...legacyRow };
+      } else {
+        const nextRow = { ...curRow };
+        if (nextRow.instance === undefined && legacyRow.instance !== undefined) {
+          nextRow.instance = legacyRow.instance;
+        }
+        if (!Array.isArray(nextRow.priorRoots) && Array.isArray(legacyRow.priorRoots)) {
+          nextRow.priorRoots = [...legacyRow.priorRoots];
+        }
+        if (!Array.isArray(nextRow.priorInstances) && Array.isArray(legacyRow.priorInstances)) {
+          nextRow.priorInstances = [...legacyRow.priorInstances];
+        }
+        if (typeof legacyRow.root === "string" && legacyRow.root && legacyRow.root !== nextRow.root) {
+          const priors = Array.isArray(nextRow.priorRoots) ? [...nextRow.priorRoots] : [];
+          const priorInsts = Array.isArray(nextRow.priorInstances) ? [...nextRow.priorInstances] : [];
+          if (!priors.includes(legacyRow.root)) {
+            priors.push(legacyRow.root);
+            priorInsts.push(legacyRow.instance ?? null);
+          }
+          nextRow.priorRoots = priors;
+          nextRow.priorInstances = priorInsts;
+        }
+        mergedRoots[id] = nextRow;
+      }
+    }
+  }
+  return {
+    current: primary.current || legacy?.current || null,
+    roots: mergedRoots,
+  };
 }
 
 function writeRegistrySync(cfgDir, reg) {
@@ -170,13 +223,30 @@ function writeRegistrySync(cfgDir, reg) {
 
 function saveLibraryRecord(cfgDir, owner) {
   const reg = readRegistrySync(cfgDir);
-  reg.current = owner.db.id;
-  reg.roots[owner.db.id] = {
+  const prev = reg.roots[owner.db.id] && typeof reg.roots[owner.db.id] === "object"
+    ? reg.roots[owner.db.id]
+    : {};
+  const priorRoots = Array.isArray(prev.priorRoots) ? [...prev.priorRoots] : [];
+  const priorInstances = Array.isArray(prev.priorInstances) ? [...prev.priorInstances] : [];
+  while (priorInstances.length < priorRoots.length) priorInstances.push(null);
+  if (typeof prev.root === "string" && prev.root && prev.root !== owner.root && !priorRoots.includes(prev.root)) {
+    priorRoots.push(prev.root);
+    priorInstances.push(prev.instance ?? null);
+  }
+  const entry = {
     root: owner.root,
     secret: owner.secret,
     rev: owner.db.rev,
     updatedAt: new Date().toISOString(),
   };
+  const instance = owner.instance ?? prev.instance ?? null;
+  if (instance) entry.instance = instance;
+  if (priorRoots.length) {
+    entry.priorRoots = priorRoots;
+    entry.priorInstances = priorInstances;
+  }
+  reg.current = owner.db.id;
+  reg.roots[owner.db.id] = entry;
   writeRegistrySync(cfgDir, reg);
 }
 
@@ -186,12 +256,18 @@ async function openRegisteredLibrary(cfgDir, explicitRoot) {
     const realRoot = await fs.realpath(explicitRoot);
     const existing = Object.values(reg.roots).find((r) => r?.root === realRoot);
     const opened = await Library.open(realRoot, existing?.secret);
+    const byId = reg.roots[opened.db.id];
+    if (existing?.instance || byId?.instance) {
+      opened.instance = existing?.instance || byId?.instance;
+    }
     saveLibraryRecord(cfgDir, opened);
     return opened;
   }
-  if (!reg.current || !reg.roots[reg.current]?.root) return null;
-  const entry = reg.roots[reg.current];
-  const opened = await Library.open(entry.root, entry.secret, reg.current);
+  const activeId = reg.current;
+  const entry = activeId && Object.hasOwn(reg.roots, activeId) ? reg.roots[activeId] : null;
+  if (!entry || typeof entry.root !== "string" || !entry.root) return null;
+  const opened = await Library.open(entry.root, entry.secret, activeId);
+  if (entry.instance) opened.instance = entry.instance;
   saveLibraryRecord(cfgDir, opened);
   return opened;
 }
@@ -1057,9 +1133,13 @@ ipcMain.handle("local-rebuild-prepare", async (e, entry, tok, intent = "rebuild"
   return request;
 });
 
+const REBUILD_TOKEN_TTL_MS = 120000;
+
 ipcMain.handle("local-rebuild-activate", async (e, entry, tok, request, _notice, intent = "rebuild") => {
-  const record = rebuildTokens.get(request);
-  rebuildTokens.delete(request);
+  const record = typeof request === "string" ? rebuildTokens.get(request) : null;
+  if (typeof request === "string") rebuildTokens.delete(request);
+  const now = Date.now();
+  const age = record && Number.isFinite(record.createdAt) ? now - record.createdAt : Infinity;
   if (
     !record ||
     !inShell(e, e.senderFrame) ||
@@ -1069,6 +1149,9 @@ ipcMain.handle("local-rebuild-activate", async (e, entry, tok, request, _notice,
     record.session !== tok ||
     record.intent !== intent ||
     record.lib !== lib ||
+    record.rev !== lib?.db?.rev ||
+    age < 0 ||
+    age > REBUILD_TOKEN_TTL_MS ||
     record.frameToken !== e.senderFrame?.frameToken
   ) {
     return { error: "重建入口已失效，请核对当前库和索引状态" };
@@ -1322,12 +1405,13 @@ ipcMain.handle("library", (e, cmd, arg, tok) =>
 
 async function libraryRequest(e, cmd, arg, tok) {
   const querying = cmd === "contentQuery" || cmd === "indexStatus";
-  if (!querying) {
-    ensure(
-      e.sender === win.webContents && e.senderFrame === win.webContents.mainFrame,
-      "窗口无效",
-    );
-  }
+  ensure(
+    !!win &&
+      !win.isDestroyed() &&
+      e.sender === win.webContents &&
+      e.senderFrame === win.webContents.mainFrame,
+    "窗口无效",
+  );
   const transition = ["start", "create", "open", "recover"].includes(cmd);
   if (
     !currentSession(tok) &&
@@ -1346,6 +1430,19 @@ async function libraryRequest(e, cmd, arg, tok) {
   if (transition && lib && dirty) return { error: "请先保存或取消当前收集" };
 
   if (querying) {
+    if (cmd === "contentQuery" && arg !== undefined && typeof arg !== "string") {
+      return { error: "检索参数无效" };
+    }
+    if (
+      cmd === "indexStatus" &&
+      arg !== undefined &&
+      arg !== null &&
+      (typeof arg !== "object" ||
+        Array.isArray(arg) ||
+        (arg.recover !== undefined && typeof arg.recover !== "boolean"))
+    ) {
+      return { error: "索引状态参数无效" };
+    }
     try {
       const owner = lib;
       if (!owner || !currentSession(tok) || closing) return { error: sessionError };
@@ -1360,7 +1457,7 @@ async function libraryRequest(e, cmd, arg, tok) {
         await content.sync(owner).catch(() => {});
       }
       if (!currentSession(tok) || lib !== owner || closing) return { error: sessionError };
-      const data = await content.query(cmd === "indexStatus" ? "" : arg);
+      const data = await content.query(cmd === "indexStatus" ? "" : (arg ?? ""));
       if (!currentSession(tok) || lib !== owner || closing) return { error: sessionError };
       return { data };
     } catch {
@@ -1446,7 +1543,23 @@ async function libraryRequest(e, cmd, arg, tok) {
       if (!ok) return { data: false };
       ensure(currentSession(tok) && lib === owner, sessionError);
       models.cancel();
-      await content.clearIndex(owner);
+      try {
+        await content.clearIndex(owner);
+      } catch (clearErr) {
+        if (clearErr?.paused === true) {
+          const disabled = { token: accessToken, generation: content.generation };
+          if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+            win.webContents.send("indexDisabled", disabled);
+          }
+          return {
+            error: clearErr.message || "索引已停建，但存在未清理缓存残留，请检查权限后重试清空",
+            indexGeneration: content.generation,
+            disabled,
+            partialClear: true,
+          };
+        }
+        throw clearErr;
+      }
       const disabled = { token: accessToken, generation: content.generation };
       if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
         win.webContents.send("indexDisabled", disabled);
@@ -1560,25 +1673,80 @@ async function libraryRequest(e, cmd, arg, tok) {
 }
 
 // ============================================================
-// 优雅退出（最多 2s 中止在途任务并关闭 WAL SQLite，零卡死对话框）
+// 统一关闭与应用级退出决策（单决策锁 + 状态代次校验 + <=2s 优雅关库）
 // ============================================================
-function gracefulClose(e) {
-  if (allowClose) return;
-  e.preventDefault();
+function finishGracefulClose(quitApp) {
   if (closing) return;
   closing = true;
+  quitDecision = null;
+  pendingQuitIntent = false;
   abortOrganizePlan();
   organizeEngine.clearSessionCache();
   organizeAiTokens.clearAll();
   models?.cancel();
-  Promise.resolve()
+  return Promise.resolve()
     .then(() => content?.close(2000))
     .catch(() => {})
     .finally(() => {
       allowClose = true;
-      if (!win || win.isDestroyed()) app.quit();
-      else win.close();
+      if (!win || win.isDestroyed()) {
+        app.quit();
+      } else {
+        win.close();
+        if (quitApp) app.quit();
+      }
     });
+}
+
+function closeWithIntent(e, source = "window") {
+  if (allowClose) return;
+  e.preventDefault();
+  if (source === "app") pendingQuitIntent = true;
+  if (closing || quitDecision) return;
+  if (busy) {
+    cancelled = true;
+    pendingQuitIntent = false;
+    return;
+  }
+  const gen = ++quitGeneration;
+  if (dirty) {
+    const decision = { gen, source };
+    quitDecision = decision;
+    const targetWin = win && !win.isDestroyed() ? win : undefined;
+    Promise.resolve(
+      dialog.showMessageBox(targetWin, {
+        message: "放弃未保存的更改？",
+        detail: "当前有未保存的编辑内容，退出后将不会保存。",
+        buttons: ["继续编辑", "放弃更改"],
+        defaultId: 0,
+        cancelId: 0,
+      }),
+    )
+      .then((res) => {
+        if (quitDecision !== decision || gen !== quitGeneration || closing) return;
+        quitDecision = null;
+        if (!res || res.response !== 1) {
+          pendingQuitIntent = false;
+          return;
+        }
+        if (busy) {
+          cancelled = true;
+          pendingQuitIntent = false;
+          return;
+        }
+        finishGracefulClose(source === "app" || pendingQuitIntent);
+      })
+      .catch(() => {
+        if (quitDecision === decision) quitDecision = null;
+        pendingQuitIntent = false;
+      });
+    return;
+  }
+  finishGracefulClose(source === "app" || pendingQuitIntent);
+}
+
+function gracefulClose(e) {
+  return closeWithIntent(e, "window");
 }
 
 // ============================================================
@@ -1678,28 +1846,10 @@ if (!app.requestSingleInstanceLock()) {
     win.webContents.on("will-navigate", (e) => e.preventDefault());
 
     app.on("before-quit", (e) => {
-      gracefulClose(e);
+      closeWithIntent(e, "app");
     });
     win.on("close", (e) => {
-      if (allowClose) return;
-      if (busy) {
-        cancelled = true;
-        e.preventDefault();
-        return;
-      }
-      if (
-        dirty &&
-        dialog.showMessageBoxSync(win, {
-          message: "放弃未保存的更改？",
-          buttons: ["继续编辑", "放弃更改"],
-          defaultId: 0,
-          cancelId: 0,
-        }) === 0
-      ) {
-        e.preventDefault();
-        return;
-      }
-      gracefulClose(e);
+      closeWithIntent(e, "window");
     });
 
     await win.loadFile("index.html");

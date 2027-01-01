@@ -53,14 +53,18 @@ module.exports = function channel(t, answer = async () => true, seed = true) {
       if (id === "node:url") return require(id);
       return require(id.startsWith("./") ? join("..", id) : id);
     },
-    app: { getPath: () => join(i.profile, "tmp") },
+    app: { getPath: () => join(i.profile, "tmp"), quit() { ctx._appQuitCalls = (ctx._appQuitCalls || 0) + 1; } },
     dialog: {
       showOpenDialog: async () => ({ filePaths: [] }),
       showSaveDialog: async () => ({}),
       showMessageBox: async () => ({ response: (await answer()) ? 1 : 0 }),
     },
     shell: { showItemInFolder() {}, openPath: async () => "" },
-    win: { webContents: sender, isDestroyed: () => false },
+    win: {
+      webContents: sender,
+      isDestroyed: () => false,
+      close() { ctx._winCloseCalls = (ctx._winCloseCalls || 0) + 1; },
+    },
     lib,
     content: i,
     config: i.profile,
@@ -73,6 +77,9 @@ module.exports = function channel(t, answer = async () => true, seed = true) {
     cancelled: false,
     closing: false,
     allowClose: false,
+    quitDecision: null,
+    quitGeneration: 0,
+    pendingQuitIntent: false,
     switchingLibrary: false,
     chosen: null,
     defaultPath: join(i.profile, "default-lib"),

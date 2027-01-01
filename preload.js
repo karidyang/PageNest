@@ -415,9 +415,6 @@ contextBridge.exposeInMainWorld("desktop", {
   indexDisabled: (fn) =>
     ipcRenderer.on("indexDisabled", (_, stamp) => fn(stamp)),
   progress: (fn) => ipcRenderer.on("progress", (_, s) => fn(s)),
-  migration: (fn) =>
-    ipcRenderer.on("migration", (_, token, state) => fn(token, state)),
-  cancelMigration: (token) => ipcRenderer.send("cancelMigration", token),
   cancel: (session) => ipcRenderer.send("cancel", session),
   dirty: (v, session) => ipcRenderer.send("dirty", v, session),
 });

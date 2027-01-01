@@ -56,7 +56,7 @@ const { ContentIndex } = require(path.join(pkg, "content"));
     for (let round = 1; round <= 3; round++) {
       const privateProfile = path.join(profile, String(round));
       await fs.mkdir(privateProfile, { mode: 0o700 });
-      await require(path.join(pkg, "protection")).bind(privateProfile, lib);
+      await require("./registry-helper.cjs").bindRegistry(privateProfile, lib);
       const index = new ContentIndex(privateProfile),
         { dir } = index.paths(lib);
       let transient = 0;

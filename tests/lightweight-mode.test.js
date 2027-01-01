@@ -8,11 +8,44 @@ const fsp = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
+const { createHash } = require("node:crypto");
 const { DatabaseSync } = require("node:sqlite");
 const { Library } = require("../library");
 const { ContentIndex } = require("../content");
 
 const ROOT = path.resolve(__dirname, "..");
+
+function legacyPartId(root, libId, instance = null) {
+  return createHash("sha256")
+    .update(JSON.stringify(instance ? [root, libId, instance] : [root, libId]))
+    .digest("hex");
+}
+
+function writeLegacyDeleteDb(cachePath, secretText) {
+  fs.mkdirSync(path.dirname(cachePath), { recursive: true, mode: 0o700 });
+  const oldDb = new DatabaseSync(cachePath);
+  try {
+    oldDb.exec(`
+      PRAGMA journal_mode = DELETE;
+      CREATE TABLE pending(key TEXT PRIMARY KEY, stamp TEXT NOT NULL, attempt TEXT NOT NULL, evidence TEXT NOT NULL);
+      CREATE TABLE files(key TEXT PRIMARY KEY, stamp TEXT, error TEXT, attempt TEXT NOT NULL);
+      CREATE TABLE chunks(key TEXT, loc TEXT, body TEXT, meta TEXT, attempt TEXT NOT NULL);
+      CREATE INDEX owner ON chunks(key);
+      CREATE VIRTUAL TABLE search USING fts5(body, tokenize='trigram');
+      PRAGMA user_version = 704;
+    `);
+    oldDb.prepare("INSERT INTO chunks(key, loc, body, meta, attempt) VALUES(?, ?, ?, ?, ?)").run(
+      "legacy-k1",
+      "第 1 页",
+      secretText,
+      "{}",
+      "legacy-1",
+    );
+    oldDb.prepare("INSERT INTO search(rowid, body) VALUES(1, ?)").run(secretText);
+  } finally {
+    oldDb.close();
+  }
+}
 
 function findRecognizeBin() {
   for (const p of [path.join(ROOT, "recognize"), path.join(ROOT, "dist", "recognize")]) {
@@ -68,17 +101,19 @@ function buildPdf(streams) {
   return Buffer.concat(parts);
 }
 
-test("LW-1：旧用户历史配置目录（含 authority.sqlite / v1.seal / DELETE 模式 content.sqlite）无缝升级至 WAL 并正常检索", async (t) => {
+test("LW-1（P1-1 + P1-2）：真实 a5f6ebf9 location-v2.json 自动打开旧库 + 精准清理同库旧分区明文且绝不误伤他库", async (t) => {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "shiye-lw1-"));
   const profile = path.join(root, "profile");
   await fsp.mkdir(profile, { mode: 0o700 });
   let index;
+  let siblingIndex;
   t.after(async () => {
     await index?.close();
+    await siblingIndex?.close();
     await fsp.rm(root, { recursive: true, force: true });
   });
 
-  const lib = await Library.create(path.join(root, "lib"), "legacy-secret");
+  const lib = await Library.create(path.join(root, "lib-main"), "legacy-secret-a");
   const sample = path.join(root, "contract.txt");
   await fsp.writeFile(sample, "旧版升级平滑迁移验证词 LegacyWalToken99");
   await lib.save({
@@ -92,35 +127,99 @@ test("LW-1：旧用户历史配置目录（含 authority.sqlite / v1.seal / DELE
     files: [await lib.describe(sample)],
   });
 
-  // 预埋 Phase 1 历史残留与 DELETE 模式 content.sqlite
+  // 旁路独立第二资料库：验证清理本库旧分区时他库新旧索引 100% 完好无损
+  const sibling = await Library.create(path.join(root, "lib-sibling"), "legacy-secret-b");
+  const sibFile = path.join(root, "sibling.txt");
+  await fsp.writeFile(sibFile, "旁路独立他库保护词 SiblingIntactToken789");
+  await sibling.save({
+    transfer: "copy",
+    title: "他库文档",
+    text: "",
+    note: "",
+    src: "",
+    p: -1,
+    dir: 0,
+    files: [await sibling.describe(sibFile)],
+  });
+
+  const priorRoot = path.join(root, "retired-old-location");
+  const locData = {
+    id: lib.db.id,
+    roots: {
+      [lib.db.id]: {
+        root: lib.root,
+        secret: lib.secret,
+        rev: lib.db.rev,
+        checksum: createHash("sha256").update(JSON.stringify(lib.db)).digest("hex"),
+        identity: "1:2:3",
+        instance: null,
+        priorRoots: [priorRoot],
+        priorInstances: [null],
+      },
+      [sibling.db.id]: {
+        root: sibling.root,
+        secret: sibling.secret,
+        rev: sibling.db.rev,
+        checksum: createHash("sha256").update(JSON.stringify(sibling.db)).digest("hex"),
+        identity: "1:2:4",
+        instance: null,
+      },
+    },
+  };
+  const locPath = path.join(profile, "location-v2.json");
+  const locRaw = JSON.stringify({
+    data: locData,
+    checksum: createHash("sha256").update(JSON.stringify(locData)).digest("hex"),
+  });
+  await fsp.writeFile(locPath, locRaw, { mode: 0o600 });
+  const libJsonBefore = await fsp.readFile(path.join(lib.root, "library.json"), "utf8");
+
+  // 预埋 Phase 1 历史残留 + 真实 a5f6ebf9 SHA-256 分区公式旧明文库（当前根 + 迁址历史根 + 旁路他库）
   await fsp.writeFile(path.join(profile, "authority.sqlite"), "legacy-authority-stub");
   await fsp.writeFile(path.join(profile, "v1.seal"), "legacy-seal-stub");
-  await fsp.mkdir(path.join(profile, "local.shiye.desktop.order"), { recursive: true });
-  index = new ContentIndex(profile);
-  const { dir, cache } = index.paths(lib);
-  await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
-  {
-    const oldDb = new DatabaseSync(cache);
-    oldDb.exec(`
-      PRAGMA journal_mode = DELETE;
-      CREATE TABLE pending(key TEXT PRIMARY KEY, stamp TEXT NOT NULL, attempt TEXT NOT NULL, evidence TEXT NOT NULL);
-      CREATE TABLE files(key TEXT PRIMARY KEY, stamp TEXT, error TEXT, attempt TEXT NOT NULL);
-      CREATE TABLE chunks(key TEXT, loc TEXT, body TEXT, meta TEXT, attempt TEXT NOT NULL);
-      CREATE INDEX owner ON chunks(key);
-      CREATE VIRTUAL TABLE search USING fts5(body, tokenize='trigram');
-      PRAGMA user_version = 704;
-    `);
-    oldDb.close();
-  }
+  const mainLegacyPid = legacyPartId(lib.root, lib.db.id, null);
+  const priorLegacyPid = legacyPartId(priorRoot, lib.db.id, null);
+  const sibLegacyPid = legacyPartId(sibling.root, sibling.db.id, null);
+  const mainLegacyCache = path.join(profile, "index-" + mainLegacyPid, "content.sqlite");
+  const priorLegacyCache = path.join(profile, "index-" + priorLegacyPid, "content.sqlite");
+  const sibLegacyCache = path.join(profile, "index-" + sibLegacyPid, "content.sqlite");
+  writeLegacyDeleteDb(mainLegacyCache, "MAIN_LEGACY_PLAINTEXT_SECRET_111");
+  writeLegacyDeleteDb(priorLegacyCache, "PRIOR_LEGACY_PLAINTEXT_SECRET_222");
+  writeLegacyDeleteDb(sibLegacyCache, "SIBLING_LEGACY_PLAINTEXT_KEEP_333");
 
-  assert.equal(await index.sync(lib), true);
+  // 1) 验证 P1-1：main.js openRegisteredLibrary 读取仅有 data.id + roots 的真实 location-v2.json 自动打开旧库
+  const channel = require("./channel.cjs");
+  index = new ContentIndex(profile);
+  const bridge = channel({ i: index, lib: null }, async () => true, false);
+  const autoOpened = await bridge.ctx.openRegisteredLibrary(profile);
+  assert.ok(autoOpened, "仅有 data.id + roots 的 location-v2.json 必须自动打开旧库，不能返回 null");
+  assert.equal(autoOpened.db.id, lib.db.id);
+  assert.equal(autoOpened.root, lib.root);
+  assert.equal(fs.existsSync(path.join(profile, "library-registry.json")), true, "首次打开应平滑写入 library-registry.json");
+  assert.equal(await fsp.readFile(locPath, "utf8"), locRaw, "不得损坏原 location-v2.json");
+  assert.equal(await fsp.readFile(path.join(lib.root, "library.json"), "utf8"), libJsonBefore, "不得损坏原 library.json");
+
+  // 也为旁路他库建立新 WAL 分区
+  siblingIndex = new ContentIndex(profile);
+  assert.equal(await siblingIndex.sync(sibling), true);
+  const sibRes = await waitConverged(siblingIndex, "SiblingIntactToken789");
+  assert.equal(sibRes.hits.length, 1);
+  // 重新放一份他库旧分区，确认本库任何操作都不触碰他库旧分区
+  writeLegacyDeleteDb(sibLegacyCache, "SIBLING_LEGACY_PLAINTEXT_KEEP_333");
+
+  // 2) 验证 P1-2(a)：旧库升级进入新 WAL 分区后，本库新分区可用且本库旧分区陈旧明文自动清理，他库完好
+  assert.equal(await index.sync(autoOpened), true);
   const res = await waitConverged(index, "LegacyWalToken99");
   assert.equal(res.hits.length, 1);
   assert.equal(res.done, 1);
   assert.equal(res.total, 1);
   assert.equal(res.errors.length, 0);
-  await index.close();
+  assert.equal(fs.existsSync(mainLegacyCache), false, "升级至新 WAL 分区后，本库旧分区明文副本应已清理");
+  assert.equal(fs.existsSync(priorLegacyCache), false, "升级至新 WAL 分区后，本库迁址历史旧分区明文副本应已清理");
+  assert.equal(fs.existsSync(sibLegacyCache), true, "旁路独立他库的旧分区绝不可被误删");
 
+  const { cache } = index.paths(autoOpened);
+  await index.close();
   const checkDb = new DatabaseSync(cache);
   try {
     assert.equal(checkDb.prepare("PRAGMA journal_mode").get().journal_mode.toLowerCase(), "wal");
@@ -129,6 +228,17 @@ test("LW-1：旧用户历史配置目录（含 authority.sqlite / v1.seal / DELE
   } finally {
     checkDb.close();
   }
+
+  // 3) 验证 P1-2(b)：若清缓存前同时存在新分区与本库旧分区明文，clearIndex 必须清空全部同库新旧分区明文，且他库新旧索引 100% 完好
+  writeLegacyDeleteDb(mainLegacyCache, "MAIN_LEGACY_PLAINTEXT_AGAIN");
+  writeLegacyDeleteDb(priorLegacyCache, "PRIOR_LEGACY_PLAINTEXT_AGAIN");
+  await index.clearIndex(autoOpened);
+  assert.equal(fs.existsSync(cache), false, "清空后新分区 content.sqlite 必须删除");
+  assert.equal(fs.existsSync(mainLegacyCache), false, "清空后本库当前根旧分区明文必须彻底删除");
+  assert.equal(fs.existsSync(priorLegacyCache), false, "清空后本库迁址历史根旧分区明文必须彻底删除");
+  assert.equal(fs.existsSync(sibLegacyCache), true, "清空本库后他库旧分区仍须完好无损");
+  const sibStillOk = await waitConverged(siblingIndex, "SiblingIntactToken789");
+  assert.equal(sibStillOk.hits.length, 1, "清空本库后他库新 WAL 索引仍须 100% 可检索");
 });
 
 test("LW-2：clearIndex 删除缓存文件并原子落盘 index-state.json，冷重启严格保持暂停直至显式重建", async (t) => {
@@ -475,4 +585,422 @@ test("LW-7：设置页实时渲染「当前正在处理：某文件名（已用 
   assert.equal(timers.size, 1, "只允许 1 个受控轮询定时器");
   ctx.settingsView.clear();
   assert.equal(timers.size, 0, "view.clear() 后待执行计时器必须为 0");
+});
+
+test("LW-8（P1-3）：clearIndex 遇 EACCES 不吞错、强制持久化 paused=true，恢复权限后重试清空干净转成功", async (t) => {
+  if (process.getuid?.() === 0) return;
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), "shiye-lw8-"));
+  const profile = path.join(root, "profile");
+  await fsp.mkdir(profile, { mode: 0o700 });
+  let index;
+  let lockedDir = null;
+  t.after(async () => {
+    if (lockedDir) {
+      try { await fsp.chmod(lockedDir, 0o700); } catch {}
+    }
+    await index?.close();
+    await fsp.rm(root, { recursive: true, force: true });
+  });
+
+  const lib = await Library.create(path.join(root, "lib"), "sec");
+  const f = path.join(root, "secret.txt");
+  await fsp.writeFile(f, "清理失败不吞错验证词 FailClearToken42");
+  await lib.save({
+    transfer: "copy",
+    title: "secret",
+    text: "",
+    note: "",
+    src: "",
+    p: -1,
+    dir: 0,
+    files: [await lib.describe(f)],
+  });
+
+  index = new ContentIndex(profile);
+  assert.equal(await index.sync(lib), true);
+  assert.equal((await waitConverged(index, "FailClearToken42")).hits.length, 1);
+
+  const { dir, cache } = index.paths(lib);
+  await index.close();
+  // 将索引目录置为只读（0500），模拟 POSIX unlinkSync EACCES
+  lockedDir = dir;
+  await fsp.chmod(dir, 0o500);
+
+  // 通过 main.js IPC 路径验证：绝不可报 data: true，必须返回中文报错 + disabled + partialClear
+  const channel = require("./channel.cjs");
+  const bridge = channel({ i: index, lib }, async () => true, false);
+  const ipcReply = await bridge.call("clearIndex");
+  assert.equal(ipcReply.data, undefined, "清理失败绝不可返回成功");
+  assert.equal(ipcReply.partialClear, true);
+  assert.match(ipcReply.error, /索引已停建.*缓存残留|EACCES/);
+  assert.equal(fs.existsSync(cache), true, "EACCES 时原缓存文件仍在磁盘上");
+  assert.equal(index.isPaused(lib), true, "即使删除失败也必须先持久化停建状态");
+
+  // 冷重启全新 ContentIndex 实例：仍保持停建且如实上报 residualCache=true 与 size>0
+  const cold = new ContentIndex(profile);
+  cold.lib = lib;
+  assert.equal(cold.isPaused(lib), true);
+  assert.equal(await cold.sync(lib), false);
+  const coldStatus = await cold.query("");
+  assert.equal(coldStatus.paused, true);
+  assert.equal(coldStatus.residualCache, true);
+  assert.ok(coldStatus.size > 0);
+
+  // 恢复目录权限后重试清空：必须成功并彻底清除残留明文
+  await fsp.chmod(dir, 0o700);
+  lockedDir = null;
+  const retryReply = await bridge.call("clearIndex");
+  assert.equal(retryReply.error, undefined);
+  assert.equal(retryReply.data, true);
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    assert.equal(fs.existsSync(cache + suffix), false);
+  }
+  const finalStatus = await cold.query("");
+  assert.equal(finalStatus.paused, true);
+  assert.equal(finalStatus.residualCache, false);
+  assert.equal(finalStatus.size, 0);
+});
+
+test("LW-9（P1-4）：统一窗口 close 与应用 before-quit 决策流，保护未保存草稿与忙态且无草稿时优雅退出", async () => {
+  const channel = require("./channel.cjs");
+  let closeCalls = 0;
+  let dialogResponses = [0, 1];
+  let dialogCount = 0;
+  const fakeIndex = {
+    profile: "/tmp/lw9-prof",
+    lib: null,
+    generation: 1,
+    isPaused: () => false,
+    blocked: () => false,
+    close: async () => {
+      closeCalls++;
+    },
+  };
+  const owner = { root: "/tmp/lw9-lib", secret: "s", db: { id: "lib-lw9", rev: 1, items: [] } };
+  const bridge = channel({ i: fakeIndex, lib: owner }, async () => true, false);
+  bridge.ctx.dialog.showMessageBox = async () => {
+    const response = dialogResponses[dialogCount++] ?? 0;
+    return { response };
+  };
+
+  // 1) dirty=true + before-quit -> 选「继续编辑」（response=0）：必须 preventDefault、保活、不关库、可再次触发
+  bridge.ctx.dirty = true;
+  let prevented1 = false;
+  bridge.ctx.closeWithIntent({ preventDefault: () => { prevented1 = true; } }, "app");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(prevented1, true);
+  assert.equal(dialogCount, 1);
+  assert.equal(bridge.ctx.allowClose, false);
+  assert.equal(bridge.ctx.closing, false);
+  assert.equal(closeCalls, 0);
+  assert.equal(bridge.ctx._appQuitCalls || 0, 0);
+
+  // 2) busy=true + before-quit：必须置 cancelled=true 且拒绝退出
+  bridge.ctx.busy = true;
+  let preventedBusy = false;
+  bridge.ctx.closeWithIntent({ preventDefault: () => { preventedBusy = true; } }, "app");
+  assert.equal(preventedBusy, true);
+  assert.equal(bridge.ctx.cancelled, true);
+  assert.equal(dialogCount, 1);
+  assert.equal(bridge.ctx.allowClose, false);
+  bridge.ctx.busy = false;
+  bridge.ctx.cancelled = false;
+
+  // 3) 再次触发 before-quit -> 选「放弃更改」（response=1）：必须执行 gracefulClose 并调用 win.close + app.quit
+  let prevented2 = false;
+  bridge.ctx.closeWithIntent({ preventDefault: () => { prevented2 = true; } }, "app");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(prevented2, true);
+  assert.equal(dialogCount, 2);
+  assert.equal(closeCalls, 1);
+  assert.equal(bridge.ctx.allowClose, true);
+  assert.equal(bridge.ctx._winCloseCalls, 1);
+  assert.equal(bridge.ctx._appQuitCalls, 1);
+
+  // 4) 另一干净实例：无草稿（dirty=false, busy=false）直接优雅退出
+  const bridge2 = channel({ i: fakeIndex, lib: owner }, async () => true, false);
+  bridge2.ctx.dirty = false;
+  bridge2.ctx.busy = false;
+  let preventedClean = false;
+  bridge2.ctx.closeWithIntent({ preventDefault: () => { preventedClean = true; } }, "app");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(preventedClean, true);
+  assert.equal(bridge2.ctx.allowClose, true);
+  assert.equal(bridge2.ctx._appQuitCalls, 1);
+});
+
+test("LW-10（P1-5）：短转曲文字（8pt/14pt/24pt PAID 与 14pt/24pt CONTRACT）整词召回 + 6 类 30 页办公 PDF 极速与全量召回", async (t) => {
+  const bin = findRecognizeBin();
+  if (!bin || process.platform !== "darwin") return;
+
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "shiye-lw10-"));
+  t.after(() => fsp.rm(tmp, { recursive: true, force: true }));
+
+  // 使用 macOS CoreText 构造与独立盲审完全一致的 600x800pt + Helvetica 18pt HEADER TITLE + Arial Bold 逐字转曲样本
+  const genSwift = path.join(tmp, "gen.swift");
+  await fsp.writeFile(
+    genSwift,
+    `import Foundation
+import CoreGraphics
+import CoreText
+
+let outDir = CommandLine.arguments[1]
+
+func drawOutlined(_ ctx: CGContext, word: String, fontSize: CGFloat, x: CGFloat, y: CGFloat) {
+    let wordFont = CTFontCreateWithName("Arial-BoldMT" as CFString, fontSize, nil)
+    let wordAttr = NSAttributedString(
+        string: word,
+        attributes: [NSAttributedString.Key(kCTFontAttributeName as String): wordFont]
+    )
+    let wordLine = CTLineCreateWithAttributedString(wordAttr)
+    let runs = CTLineGetGlyphRuns(wordLine) as! [CTRun]
+    for run in runs {
+        let count = CTRunGetGlyphCount(run)
+        var glyphs = [CGGlyph](repeating: 0, count: count)
+        var positions = [CGPoint](repeating: .zero, count: count)
+        CTRunGetGlyphs(run, CFRangeMake(0, count), &glyphs)
+        CTRunGetPositions(run, CFRangeMake(0, count), &positions)
+        for i in 0..<count {
+            var transform = CGAffineTransform(translationX: x + positions[i].x, y: y + positions[i].y)
+            if let path = CTFontCreatePathForGlyph(wordFont, glyphs[i], &transform) {
+                ctx.addPath(path)
+                ctx.fillPath()
+            }
+        }
+    }
+}
+
+func makeShortOutlined(filename: String, word: String, fontSize: CGFloat) {
+    let url = URL(fileURLWithPath: outDir).appendingPathComponent(filename) as CFURL
+    var mediaBox = CGRect(x: 0, y: 0, width: 600, height: 800)
+    guard let ctx = CGContext(url, mediaBox: &mediaBox, nil) else { fatalError("ctx") }
+    ctx.beginPDFPage(nil)
+    ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+    ctx.fill(mediaBox)
+    let headerFont = CTFontCreateWithName("Helvetica" as CFString, 18, nil)
+    let headerAttr = NSAttributedString(
+        string: "HEADER TITLE",
+        attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): headerFont,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1),
+        ]
+    )
+    ctx.textPosition = CGPoint(x: 72, y: 720)
+    CTLineDraw(CTLineCreateWithAttributedString(headerAttr), ctx)
+    ctx.setFillColor(CGColor(gray: 0.05, alpha: 1))
+    drawOutlined(ctx, word: word, fontSize: fontSize, x: 120, y: 500)
+    ctx.endPDFPage()
+    ctx.closePDF()
+}
+
+func make30pWithOutlined(filename: String, kind: String) {
+    let url = URL(fileURLWithPath: outDir).appendingPathComponent(filename) as CFURL
+    var mediaBox = CGRect(x: 0, y: 0, width: 595, height: 842)
+    guard let ctx = CGContext(url, mediaBox: &mediaBox, nil) else { fatalError("ctx") }
+    let bodyFont = CTFontCreateWithName("Helvetica" as CFString, 12, nil)
+    for pageIdx in 0..<30 {
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+        ctx.fill(mediaBox)
+        let attr = NSAttributedString(
+            string: "Office Page \\(pageIdx + 1) Electronic Body",
+            attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): bodyFont,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(gray: 0, alpha: 1),
+            ]
+        )
+        ctx.textPosition = CGPoint(x: 56, y: 750)
+        CTLineDraw(CTLineCreateWithAttributedString(attr), ctx)
+        if kind == "seal" {
+            ctx.setStrokeColor(CGColor(red: 0.85, green: 0.1, blue: 0.1, alpha: 1))
+            ctx.setLineWidth(2)
+            ctx.strokeEllipse(in: CGRect(x: 455, y: 720, width: 72, height: 72))
+            ctx.setFillColor(CGColor(red: 0.85, green: 0.1, blue: 0.1, alpha: 1))
+            drawOutlined(ctx, word: "PAID", fontSize: 16, x: 472, y: 750)
+        } else if kind == "logo" {
+            ctx.setStrokeColor(CGColor(red: 0.1, green: 0.35, blue: 0.8, alpha: 1))
+            ctx.setLineWidth(2)
+            ctx.strokeEllipse(in: CGRect(x: 440, y: 740, width: 96, height: 48))
+            ctx.setFillColor(CGColor(red: 0.1, green: 0.35, blue: 0.8, alpha: 1))
+            drawOutlined(ctx, word: "LOGO", fontSize: 16, x: 463, y: 758)
+        } else if kind == "esign" && pageIdx == 29 {
+            ctx.setFillColor(CGColor(red: 0.05, green: 0.05, blue: 0.35, alpha: 1))
+            drawOutlined(ctx, word: "SIGNED", fontSize: 18, x: 380, y: 120)
+        }
+        ctx.endPDFPage()
+    }
+    ctx.closePDF()
+}
+
+makeShortOutlined(filename: "paid-8pt.pdf", word: "PAID", fontSize: 8)
+makeShortOutlined(filename: "paid-14pt.pdf", word: "PAID", fontSize: 14)
+makeShortOutlined(filename: "paid-24pt.pdf", word: "PAID", fontSize: 24)
+makeShortOutlined(filename: "contract-14pt.pdf", word: "CONTRACT", fontSize: 14)
+makeShortOutlined(filename: "contract-24pt.pdf", word: "CONTRACT", fontSize: 24)
+make30pWithOutlined(filename: "30p-seal-paid.pdf", kind: "seal")
+make30pWithOutlined(filename: "30p-logo-word.pdf", kind: "logo")
+make30pWithOutlined(filename: "30p-esign-signed.pdf", kind: "esign")
+`,
+  );
+
+  await new Promise((res, rej) =>
+    cp.execFile("swift", [genSwift, tmp], { timeout: 15000 }, (err) => (err ? rej(err) : res())),
+  );
+
+  const runRec = (file) =>
+    new Promise((res, rej) => {
+      const t0 = performance.now();
+      cp.execFile(
+        bin,
+        [file],
+        { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, timeout: 4500, killSignal: "SIGKILL" },
+        (err, stdout) => (err ? rej(err) : res({ ms: performance.now() - t0, parts: JSON.parse(stdout) })),
+      );
+    });
+
+  // 1) Codex 5 份短转曲样本逐一整词命中
+  const shortCases = [
+    ["paid-8pt.pdf", "PAID"],
+    ["paid-14pt.pdf", "PAID"],
+    ["paid-24pt.pdf", "PAID"],
+    ["contract-14pt.pdf", "CONTRACT"],
+    ["contract-24pt.pdf", "CONTRACT"],
+  ];
+  for (const [name, expectedWord] of shortCases) {
+    const { parts } = await runRec(path.join(tmp, name));
+    const joined = parts.map((p) => p.text).join("\n").toUpperCase();
+    assert.ok(joined.includes("HEADER TITLE"), `${name} 必须保留电子页眉 HEADER TITLE`);
+    assert.ok(joined.includes(expectedWord), `${name} 必须完整命中转曲整词 ${expectedWord}，实际：${joined}`);
+  }
+
+  // 2) 30 页办公矢量章/徽标/末页签章：全量召回 + <1000ms
+  const sealRes = await runRec(path.join(tmp, "30p-seal-paid.pdf"));
+  assert.ok(sealRes.ms < 1000, `30p-seal-paid 应 <1000ms，实际 ${Math.round(sealRes.ms)}ms`);
+  assert.equal(sealRes.parts.filter((x) => x.source === "text").length, 30);
+  assert.equal(sealRes.parts.filter((x) => x.source === "ocr" && /PAID/i.test(x.text)).length, 30);
+
+  const logoRes = await runRec(path.join(tmp, "30p-logo-word.pdf"));
+  assert.ok(logoRes.ms < 1000, `30p-logo-word 应 <1000ms，实际 ${Math.round(logoRes.ms)}ms`);
+  assert.equal(logoRes.parts.filter((x) => x.source === "text").length, 30);
+  assert.equal(logoRes.parts.filter((x) => x.source === "ocr" && /LOGO/i.test(x.text)).length, 30);
+
+  const signRes = await runRec(path.join(tmp, "30p-esign-signed.pdf"));
+  assert.ok(signRes.ms < 1000, `30p-esign-signed 应 <1000ms，实际 ${Math.round(signRes.ms)}ms`);
+  assert.equal(signRes.parts.filter((x) => x.source === "text").length, 30);
+  assert.equal(signRes.parts.filter((x) => x.source === "ocr" && /SIGNED/i.test(x.text)).length, 1);
+});
+
+test("LW-11（P2-2）：IPC 双向对齐、contentQuery/indexStatus 来源与参数校验、rebuild rev/TTL 校验与异常目录边界", async (t) => {
+  const preloadSrc = fs.readFileSync(path.join(ROOT, "preload.js"), "utf8");
+  const actionsSrc = fs.readFileSync(path.join(ROOT, "actions.js"), "utf8");
+  assert.equal(/\bmigration\s*:|cancelMigration/.test(preloadSrc), false, "preload.js 不应残留死 IPC migration/cancelMigration");
+  assert.equal(/desktop\.migration|cancelMigration/.test(actionsSrc), false, "actions.js 不应残留死 IPC migration/cancelMigration");
+
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), "shiye-lw11-"));
+  const profile = path.join(root, "profile");
+  await fsp.mkdir(profile, { mode: 0o700 });
+  let index;
+  t.after(async () => {
+    await index?.close();
+    await fsp.rm(root, { recursive: true, force: true });
+  });
+
+  const lib = await Library.create(path.join(root, "lib"), "sec");
+  index = new ContentIndex(profile);
+  index.lib = lib;
+  const channel = require("./channel.cjs");
+  const bridge = channel({ i: index, lib }, async () => true, false);
+
+  // 1) contentQuery / indexStatus 严格拒绝非主帧来源
+  await assert.rejects(
+    () =>
+      bridge.ctx.libraryRequest(
+        { sender: bridge.ctx.win.webContents, senderFrame: { frameToken: "subframe" } },
+        "contentQuery",
+        "hello",
+        bridge.ctx.accessToken,
+      ),
+    /窗口无效/,
+  );
+  await assert.rejects(
+    () =>
+      bridge.ctx.libraryRequest(
+        { sender: {}, senderFrame: bridge.ctx.win.webContents.mainFrame },
+        "indexStatus",
+        undefined,
+        bridge.ctx.accessToken,
+      ),
+    /窗口无效/,
+  );
+
+  // 2) contentQuery / indexStatus 严格拒绝恶意对象与非法参数类型
+  const badQ1 = await bridge.call("contentQuery", { toString: () => "evil" });
+  assert.match(badQ1.error, /检索参数无效/);
+  const badQ2 = await bridge.call("contentQuery", 12345);
+  assert.match(badQ2.error, /检索参数无效/);
+  const badS1 = await bridge.call("indexStatus", "not-an-object");
+  assert.match(badS1.error, /索引状态参数无效/);
+  const badS2 = await bridge.call("indexStatus", { recover: "yes" });
+  assert.match(badS2.error, /索引状态参数无效/);
+
+  // 3) local-rebuild-activate 严格校验 rev 变化与 createdAt 过期
+  const req1 = await bridge.raw("local-rebuild-prepare", "settingsRebuild", bridge.ctx.accessToken, "rebuild");
+  assert.ok(typeof req1 === "string" && req1.length > 0);
+  lib.db.rev += 1;
+  const staleRev = await bridge.raw("local-rebuild-activate", "settingsRebuild", bridge.ctx.accessToken, req1, "n", "rebuild");
+  assert.match(staleRev.error, /重建入口已失效/);
+
+  const req2 = await bridge.raw("local-rebuild-prepare", "settingsRebuild", bridge.ctx.accessToken, "rebuild");
+  assert.ok(typeof req2 === "string");
+  const rec2 = bridge.ctx.rebuildTokens.get(req2);
+  rec2.createdAt = Date.now() - 180000; // 3 分钟前（超过 120s TTL）
+  const expired = await bridge.raw("local-rebuild-activate", "settingsRebuild", bridge.ctx.accessToken, req2, "n", "rebuild");
+  assert.match(expired.error, /重建入口已失效/);
+
+  // 4) 原库路径失效时 start 干净回退提示（不崩溃）；手动迁址重新打开后，旧根纳入 priorRoots 并在清空时清理旧分区
+  const movedFrom = lib.root;
+  const movedTo = path.join(root, "lib-moved");
+  bridge.ctx.saveLibraryRecord(profile, lib);
+  const oldPid = legacyPartId(movedFrom, lib.db.id, null);
+  const oldCache = path.join(profile, "index-" + oldPid, "content.sqlite");
+  writeLegacyDeleteDb(oldCache, "RELOCATED_OLD_ROOT_PLAINTEXT");
+
+  await fsp.rename(movedFrom, movedTo);
+  const bootBridge = channel({ i: index, lib: null }, async () => true, false);
+  const startRes = await bootBridge.raw("library", "start", undefined, undefined);
+  assert.ok(startRes.data && typeof startRes.data.error === "string" && startRes.data.error.includes("无法载入上次的资料库"));
+
+  const reopened = await bootBridge.ctx.openRegisteredLibrary(profile, movedTo);
+  assert.equal(reopened.db.id, lib.db.id);
+  const regAfter = bootBridge.ctx.readRegistrySync(profile);
+  assert.ok(regAfter.roots[lib.db.id].priorRoots.includes(movedFrom), "迁址重开后应记录旧根到 priorRoots");
+  await index.clearIndex(reopened);
+  assert.equal(fs.existsSync(oldCache), false, "迁址后清空缓存应同步清理旧根历史分区明文");
+
+  // 5) 索引目录不可写时（模拟磁盘故障）不崩溃且原件 100% 完好
+  if (process.getuid?.() !== 0) {
+    const sample = path.join(root, "keep.txt");
+    await fsp.writeFile(sample, "原件保留验证 OriginalKeep55");
+    await reopened.save({
+      transfer: "copy",
+      title: "keep",
+      text: "",
+      note: "",
+      src: "",
+      p: -1,
+      dir: 0,
+      files: [await reopened.describe(sample)],
+    });
+    const { dir } = index.paths(reopened);
+    await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+    await fsp.chmod(dir, 0o500);
+    try {
+      await index.sync(reopened, "rebuild").catch(() => false);
+      const savedFile = reopened.db.items[0].files[0];
+      const origPath = path.join(reopened.root, "files", savedFile.key, savedFile.name);
+      assert.equal(await fsp.readFile(origPath, "utf8"), "原件保留验证 OriginalKeep55", "索引写入异常绝不可损坏原件");
+    } finally {
+      await fsp.chmod(dir, 0o700);
+    }
+  }
 });

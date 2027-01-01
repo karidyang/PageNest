@@ -40,7 +40,7 @@ const fs = require("node:fs/promises"),
     });
     const profile = root + "/profile";
     await fs.mkdir(profile);
-    await require(pkg + "/protection").bind(profile, lib);
+    await require("./registry-helper.cjs").bindRegistry(profile, lib);
     const executablePath = exe,
       started = Date.now();
     console.log(

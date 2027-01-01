@@ -138,23 +138,6 @@ function showLibraryError(text) {
   }
   msg(libraryActionError);
 }
-let migrationToken;
-desktop.migration((token, state) => {
-  if (state === "running") {
-    migrationToken = token;
-    $("guard").innerHTML =
-      '<div class="cover"><section class="dialog"><h2>正在核验迁移</h2><p>取消后保留现场，不自动回滚。</p><button class="outline" id="stopMigration">取消迁移</button></section></div>';
-    $("stopMigration").onclick = () => desktop.cancelMigration(token);
-  } else if (token === migrationToken) {
-    if (state === "stopping") {
-      $("stopMigration").disabled = true;
-      $("stopMigration").textContent = "正在停止，请等待助手退出";
-    } else {
-      migrationToken = undefined;
-      $("guard").innerHTML = "";
-    }
-  }
-});
 window.addEventListener("unhandledrejection", (e) => {
   msg(e.reason.message);
   e.preventDefault();
