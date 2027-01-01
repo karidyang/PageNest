@@ -47,6 +47,36 @@ function safeLibId(lib) {
   return hash([lib?.root || "", raw]).slice(0, 32);
 }
 
+function probePath(filePath) {
+  try {
+    const stat = fs.lstatSync(filePath);
+    return { status: "present", stat, code: null };
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      return { status: "absent", stat: null, code: err.code };
+    }
+    return { status: "unverifiable", stat: null, code: err?.code || "EIO" };
+  }
+}
+
+function readStateFileProbe(filePath) {
+  const probe = probePath(filePath);
+  if (probe.status === "absent") return { status: "absent", data: null, code: probe.code };
+  if (probe.status === "unverifiable") return { status: "unverifiable", data: null, code: probe.code };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    if (parsed && typeof parsed === "object" && typeof parsed.paused === "boolean") {
+      return { status: "present", data: parsed, code: null };
+    }
+    return { status: "unverifiable", data: null, code: "EINVAL" };
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      return { status: "absent", data: null, code: err.code };
+    }
+    return { status: "unverifiable", data: null, code: err?.code || "EIO" };
+  }
+}
+
 function readJsonSafe(file) {
   try {
     return JSON.parse(fs.readFileSync(file, "utf8"));
@@ -69,15 +99,18 @@ function writeJsonAtomic(file, data) {
   }
 }
 
-function computeCacheSize(cachePath) {
-  let total = 0;
+function inspectCacheFiles(cachePath) {
+  let bytes = 0;
+  let unverifiable = false;
   for (const suffix of CACHE_SUFFIXES) {
-    try {
-      const st = fs.lstatSync(cachePath + suffix);
-      if (st.isFile() && !st.isSymbolicLink()) total += st.size;
-    } catch {}
+    const probe = probePath(cachePath + suffix);
+    if (probe.status === "unverifiable") {
+      unverifiable = true;
+    } else if (probe.status === "present" && probe.stat.isFile() && !probe.stat.isSymbolicLink()) {
+      bytes += probe.stat.size;
+    }
   }
-  return total;
+  return { bytes, unverifiable };
 }
 
 class ContentIndex {
@@ -182,14 +215,56 @@ class ContentIndex {
     return out;
   }
 
-  computeLibraryCacheSize(lib) {
-    if (!lib) return 0;
-    let total = computeCacheSize(this.paths(lib).cache);
+  inspectLegacyPartitions(lib) {
+    let hasPauseOrPending = false;
+    let hasUnverifiable = false;
+    let legacyBytes = 0;
     for (const lp of this.legacyPartitions(lib)) {
-      total += computeCacheSize(lp.cache);
-      total += computeCacheSize(lp.v1);
+      const stopProbe = probePath(lp.stop);
+      if (stopProbe.status === "present") hasPauseOrPending = true;
+      else if (stopProbe.status === "unverifiable") hasUnverifiable = true;
+
+      const v1Info = inspectCacheFiles(lp.v1);
+      legacyBytes += v1Info.bytes;
+      if (v1Info.unverifiable) hasUnverifiable = true;
+
+      const dirProbe = probePath(lp.dir);
+      if (dirProbe.status === "unverifiable") {
+        hasUnverifiable = true;
+        continue;
+      }
+      if (dirProbe.status === "absent") continue;
+
+      for (const name of LEGACY_PENDING_FILES) {
+        const p = probePath(join(lp.dir, name));
+        if (p.status === "present") hasPauseOrPending = true;
+        else if (p.status === "unverifiable") hasUnverifiable = true;
+      }
+      const cacheInfo = inspectCacheFiles(lp.cache);
+      legacyBytes += cacheInfo.bytes;
+      if (cacheInfo.unverifiable) hasUnverifiable = true;
     }
-    return total;
+    return { hasPauseOrPending, hasUnverifiable, legacyBytes };
+  }
+
+  inspectLibraryCache(lib) {
+    if (!lib) return { size: 0, unverifiable: false, hasPendingMarker: false };
+    const { cache, stateFile, fallbackStateFile } = this.paths(lib);
+    const newInfo = inspectCacheFiles(cache);
+    const statePrimary = readStateFileProbe(stateFile);
+    const stateFallback = readStateFileProbe(fallbackStateFile);
+    const stateUnverifiable =
+      statePrimary.status === "unverifiable" || stateFallback.status === "unverifiable";
+    const legacyInfo = this.inspectLegacyPartitions(lib);
+    return {
+      size: newInfo.bytes + legacyInfo.legacyBytes,
+      unverifiable: newInfo.unverifiable || stateUnverifiable || legacyInfo.hasUnverifiable,
+      hasPendingMarker: legacyInfo.hasPauseOrPending,
+    };
+  }
+
+  computeLibraryCacheSize(lib) {
+    return this.inspectLibraryCache(lib).size;
   }
 
   cleanupLegacyPartitions(lib) {
@@ -203,7 +278,7 @@ class ContentIndex {
         ...LEGACY_PENDING_FILES.map((name) => join(lp.dir, name)),
       ];
       for (const filePath of targets) {
-        const existed = fs.existsSync(filePath);
+        const existed = probePath(filePath).status === "present";
         const fail = unlinkStrict(filePath);
         if (fail) failures.push(fail);
         else if (existed) removed++;
@@ -216,28 +291,53 @@ class ContentIndex {
   }
 
   hasLegacyPauseOrPending(lib) {
-    for (const lp of this.legacyPartitions(lib)) {
-      if (fs.existsSync(lp.stop)) return true;
-      for (const name of LEGACY_PENDING_FILES) {
-        if (fs.existsSync(join(lp.dir, name))) return true;
-      }
-    }
-    return false;
+    const info = this.inspectLegacyPartitions(lib);
+    return info.hasPauseOrPending || info.hasUnverifiable;
   }
 
-  // 首次升级迁移旧停建/未完成清理意图：仅当新版主/备状态均不存在时运行，
-  // 严格先持久化新版 paused: true，再清理仅属本库的旧明文与旧标记，绝不触碰他库。
+  // 首次升级迁移旧停建/未完成清理意图：仅当新版主/备状态均确认为 absent 时运行。
+  // 若旧分区探测遇 EACCES/EPERM/EIO（如 0400 目录），必须 fail-closed 持久化停建并打标 legacyVerifyPending，
+  // 绝不写入 enabled: true、绝不触发自动同步、不破坏旧目录内未完成清理意图；
+  // 仅在可读确认命中旧标记时先持久化停建，再清理仅属本库的旧明文与旧标记，绝不触碰他库。
   inheritLegacyPauseState(lib) {
-    if (!this.hasLegacyPauseOrPending(lib)) return null;
+    const legacy = this.inspectLegacyPartitions(lib);
+    if (legacy.hasUnverifiable) {
+      try {
+        const state = this.writeState(lib, {
+          enabled: false,
+          paused: true,
+          legacyVerifyPending: true,
+        });
+        return { ...state, unverifiedLegacy: true };
+      } catch {
+        return {
+          enabled: false,
+          paused: true,
+          updatedAt: null,
+          legacyVerifyPending: true,
+          unverifiedLegacy: true,
+        };
+      }
+    }
+    if (!legacy.hasPauseOrPending) return null;
     let state;
     try {
       state = this.writeState(lib, { enabled: false, paused: true });
     } catch {
-      // 无法写入状态文件时按安全闭环保持停建，绝不静默启用后台索引。
-      return { enabled: false, paused: true, updatedAt: null };
+      return { enabled: false, paused: true, updatedAt: null, unverifiedLegacy: true };
     }
     try {
-      this.cleanupLegacyPartitions(lib);
+      const cleaned = this.cleanupLegacyPartitions(lib);
+      if (cleaned.failures.length > 0) {
+        try {
+          state = this.writeState(lib, {
+            enabled: false,
+            paused: true,
+            legacyVerifyPending: true,
+          });
+        } catch {}
+        return { ...state, legacyVerifyPending: true, unverifiedLegacy: false };
+      }
     } catch {}
     return state;
   }
@@ -245,26 +345,57 @@ class ContentIndex {
   readState(lib) {
     if (!lib) return { enabled: false, paused: true, updatedAt: null };
     const { stateFile, fallbackStateFile } = this.paths(lib);
-    const primary = readJsonSafe(stateFile);
-    const fallback = readJsonSafe(fallbackStateFile);
-    const valid = (obj) => obj && typeof obj === "object" && typeof obj.paused === "boolean";
-    let chosen = null;
-    if (valid(primary) && valid(fallback)) {
-      const pt = Date.parse(primary.updatedAt || "") || 0;
-      const ft = Date.parse(fallback.updatedAt || "") || 0;
-      chosen = ft >= pt ? fallback : primary;
-    } else if (valid(fallback)) {
-      chosen = fallback;
-    } else if (valid(primary)) {
-      chosen = primary;
-    }
-    if (chosen) {
+    const primaryProbe = readStateFileProbe(stateFile);
+    const fallbackProbe = readStateFileProbe(fallbackStateFile);
+
+    // 若读取主/备状态文件本身遇 EACCES/EPERM/EIO 或损坏，fail-closed 视为停建 + 残留待核查，绝不默认启用。
+    if (primaryProbe.status === "unverifiable" || fallbackProbe.status === "unverifiable") {
       return {
+        enabled: false,
+        paused: true,
+        updatedAt: null,
+        unverifiedLegacy: true,
+        stateUnverifiable: true,
+      };
+    }
+
+    let chosen = null;
+    if (primaryProbe.status === "present" && fallbackProbe.status === "present") {
+      const pt = Date.parse(primaryProbe.data.updatedAt || "") || 0;
+      const ft = Date.parse(fallbackProbe.data.updatedAt || "") || 0;
+      chosen = ft >= pt ? fallbackProbe.data : primaryProbe.data;
+    } else if (fallbackProbe.status === "present") {
+      chosen = fallbackProbe.data;
+    } else if (primaryProbe.status === "present") {
+      chosen = primaryProbe.data;
+    }
+
+    if (chosen) {
+      const state = {
         enabled: chosen.enabled !== false && !chosen.paused,
         paused: chosen.paused === true,
         updatedAt: typeof chosen.updatedAt === "string" ? chosen.updatedAt : null,
+        legacyVerifyPending: chosen.legacyVerifyPending === true,
+        unverifiedLegacy: false,
       };
+      // 若此前因旧分区不可读（如 0400）进入 fail-closed 停建，权限恢复后在冷启时重新核查并清理同库残留，仍严格保持停建。
+      if (state.paused && state.legacyVerifyPending) {
+        const legacy = this.inspectLegacyPartitions(lib);
+        if (legacy.hasUnverifiable) {
+          return { ...state, unverifiedLegacy: true };
+        }
+        try {
+          const cleaned = this.cleanupLegacyPartitions(lib);
+          if (cleaned.failures.length === 0) {
+            const settled = this.writeState(lib, { enabled: false, paused: true });
+            return { ...settled, legacyVerifyPending: false, unverifiedLegacy: false };
+          }
+        } catch {}
+        return { ...state, unverifiedLegacy: false };
+      }
+      return state;
     }
+
     const inherited = this.inheritLegacyPauseState(lib);
     if (inherited) return inherited;
     return { enabled: true, paused: false, updatedAt: null };
@@ -275,6 +406,7 @@ class ContentIndex {
     const state = {
       enabled: !!next.enabled,
       paused: !!next.paused,
+      ...(next.legacyVerifyPending ? { legacyVerifyPending: true } : {}),
       updatedAt: new Date().toISOString(),
     };
     try {
@@ -469,15 +601,24 @@ class ContentIndex {
       return { ...OFFLINE, paused: false, awaiting: false, size: 0, cache: "" };
     }
     const { cache } = this.paths(this.lib);
-    const size = this.computeLibraryCacheSize(this.lib);
-    if (this.isPaused(this.lib)) {
+    const st = this.readState(this.lib);
+    const cacheInfo = this.inspectLibraryCache(this.lib);
+    const paused = st.paused === true || st.enabled === false;
+    const residualCache =
+      cacheInfo.size > 0 ||
+      cacheInfo.unverifiable ||
+      cacheInfo.hasPendingMarker ||
+      st.unverifiedLegacy === true ||
+      st.legacyVerifyPending === true ||
+      st.stateUnverifiable === true;
+    if (paused) {
       return {
         ...OFFLINE,
         paused: true,
         awaiting: false,
-        residualCache: size > 0,
+        residualCache,
         cache,
-        size,
+        size: cacheInfo.size,
       };
     }
     if (!this.worker) {
@@ -487,22 +628,31 @@ class ContentIndex {
         paused: false,
         awaiting: false,
         cache,
-        size,
+        size: cacheInfo.size,
       };
     }
     const gen = this.generation;
     const lib = this.lib;
     const result = await this.#send({ q: String(q || "").trim().slice(0, 256) }, 10000);
     if (!result || result.failed || this.lib !== lib || this.generation !== gen || this.isPaused(lib)) {
-      const curSize = this.computeLibraryCacheSize(lib);
-      const paused = this.isPaused(lib);
+      const curState = this.readState(lib);
+      const curInfo = this.inspectLibraryCache(lib);
+      const curPaused = curState.paused === true || curState.enabled === false;
+      const curResidual =
+        curPaused &&
+        (curInfo.size > 0 ||
+          curInfo.unverifiable ||
+          curInfo.hasPendingMarker ||
+          curState.unverifiedLegacy === true ||
+          curState.legacyVerifyPending === true ||
+          curState.stateUnverifiable === true);
       return {
         ...OFFLINE,
-        paused,
+        paused: curPaused,
         awaiting: false,
-        residualCache: paused && curSize > 0,
+        residualCache: curResidual,
         cache,
-        size: curSize,
+        size: curInfo.size,
       };
     }
     const out = {
@@ -631,6 +781,11 @@ class ContentIndex {
       }
       const legacy = this.cleanupLegacyPartitions(lib);
       failures.push(...legacy.failures);
+      if (legacy.failures.length > 0) {
+        try {
+          this.writeState(lib, { enabled: false, paused: true, legacyVerifyPending: true });
+        } catch {}
+      }
       if (failures.length > 0) {
         const names = [...new Set(failures.map((f) => path.basename(f.path)))].slice(0, 4).join("、");
         const err = Error(

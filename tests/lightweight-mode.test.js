@@ -1247,3 +1247,176 @@ test("LW-13（R2 P2-1）：closeWithIntent 退出确认绑定草稿/库/会话/r
     assert.equal(bridge.ctx._appQuitCalls || 0, 0);
   }
 });
+
+test("LW-14（R3 P1）：0400 不可遍历旧分区（有/无旧明文）、0500 对照、恢复 0700 清理与主状态文件 EACCES 均严格 fail-closed", async (t) => {
+  if (process.getuid?.() === 0) return;
+
+  const chmodCleanup = [];
+  t.after(async () => {
+    for (const p of chmodCleanup) {
+      try { await fsp.chmod(p, 0o700); } catch {}
+    }
+  });
+
+  // 场景 (a) + (c) + (d)：0400 旧分区含 clear.pending (clearing:<hash> 无换行 0600) + 旧 DELETE content.sqlite -> 恢复 0700 -> 显式重建 6/6 -> 冷启 6/6
+  {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "shiye-lw14-a-"));
+    const profile = path.join(root, "profile");
+    await fsp.mkdir(profile, { mode: 0o700 });
+    let index;
+    t.after(async () => {
+      await index?.close();
+      await fsp.rm(root, { recursive: true, force: true });
+    });
+
+    const lib = await Library.create(path.join(root, "lib-a"), "sec-a");
+    for (let i = 1; i <= 6; i++) {
+      const f = path.join(root, `doc-${i}.txt`);
+      await fsp.writeFile(f, `R3FailClosedToken${i} 合同条款`);
+      await lib.save({
+        transfer: "copy",
+        title: `doc-${i}`,
+        text: "",
+        note: "",
+        src: "",
+        p: -1,
+        dir: 0,
+        files: [await lib.describe(f)],
+      });
+    }
+    const sibling = await Library.create(path.join(root, "lib-sib"), "sec-s");
+    const pidA = legacyPartId(lib.root, lib.db.id, null);
+    const pidSib = legacyPartId(sibling.root, sibling.db.id, null);
+    const legacyDirA = path.join(profile, "index-" + pidA);
+    const legacyCacheA = path.join(legacyDirA, "content.sqlite");
+    const legacyPendingA = path.join(legacyDirA, "clear.pending");
+    const sibStop = path.join(profile, "paused-" + pidSib);
+    const sibCache = path.join(profile, "index-" + pidSib, "content.sqlite");
+
+    writeLegacyDeleteDb(legacyCacheA, "LEGACY_0400_PLAINTEXT");
+    await fsp.writeFile(legacyPendingA, "clearing:" + pidA, { mode: 0o600 });
+    await fsp.writeFile(sibStop, "paused", { mode: 0o600 });
+    writeLegacyDeleteDb(sibCache, "SIBLING_0400_KEEP");
+
+    // 关键：chmod 0400 使旧分区目录不可遍历（lstatSync(clear.pending) 触发 EACCES）
+    chmodCleanup.push(legacyDirA);
+    await fsp.chmod(legacyDirA, 0o400);
+
+    index = new ContentIndex(profile);
+    index.lib = lib;
+    assert.equal(await index.sync(lib), false, "0400 旧分区不可核验时首次 sync 必须 fail-closed 拒绝建索引");
+    assert.equal(await index.sync(lib), false, "连续二次 sync 仍必须保持停建且 0 写入");
+
+    const { cache, stateFile } = index.paths(lib);
+    assert.equal(fs.existsSync(cache), false, "0400 停建期间新分区必须 0 明文");
+    const persisted = JSON.parse(await fsp.readFile(stateFile, "utf8"));
+    assert.equal(persisted.enabled, false);
+    assert.equal(persisted.paused, true);
+    assert.equal(persisted.legacyVerifyPending, true);
+
+    const qLocked = await index.query("");
+    assert.equal(qLocked.paused, true);
+    assert.equal(qLocked.residualCache, true, "0400 不可核验旧分区必须暴露 residualCache=true");
+    await index.close();
+
+    // (c) 恢复 0400 -> 0700 并冷重启：仍严格保持停建、0 新明文，且自动清理旧 clear.pending 与旧明文（旁路他库完好）
+    await fsp.chmod(legacyDirA, 0o700);
+    index = new ContentIndex(profile);
+    index.lib = lib;
+    assert.equal(index.isPaused(lib), true, "0400 恢复 0700 后冷启绝不可偷偷启用索引");
+    assert.equal(await index.sync(lib), false);
+    assert.equal(fs.existsSync(cache), false, "恢复权限冷启后仍须 0 新明文");
+    assert.equal(fs.existsSync(legacyPendingA), false, "权限恢复后应清理旧 clear.pending");
+    assert.equal(fs.existsSync(legacyCacheA), false, "权限恢复后应清理旧 DELETE 明文");
+    assert.equal(fs.existsSync(sibStop), true, "旁路他库 paused-* 完好");
+    assert.equal(fs.existsSync(sibCache), true, "旁路他库旧明文完好");
+    const settledState = JSON.parse(await fsp.readFile(stateFile, "utf8"));
+    assert.equal(settledState.paused, true);
+    assert.equal(settledState.legacyVerifyPending, undefined);
+    const qClean = await index.query("");
+    assert.equal(qClean.paused, true);
+    assert.equal(qClean.residualCache, false, "旧残留清理完毕后 residualCache 应转为 false");
+    assert.equal(qClean.size, 0);
+
+    // (d) 用户显式点击重建 -> 恢复 enabled=true 6/6，再次冷启保持 6/6
+    assert.equal(await index.sync(lib, "rebuild"), true);
+    const rebuilt = await waitConverged(index, "R3FailClosedToken1");
+    assert.equal(rebuilt.paused, false);
+    assert.equal(rebuilt.done, 6);
+    assert.equal(rebuilt.hits.length, 1);
+    for (let i = 1; i <= 6; i++) {
+      assert.equal((await index.query(`R3FailClosedToken${i}`)).hits.length, 1);
+    }
+    await index.close();
+
+    index = new ContentIndex(profile);
+    assert.equal(index.isPaused(lib), false);
+    assert.equal(await index.sync(lib), true);
+    const coldOk = await waitConverged(index, "R3FailClosedToken6");
+    assert.equal(coldOk.paused, false);
+    assert.equal(coldOk.done, 6);
+    assert.equal(coldOk.hits.length, 1);
+  }
+
+  // 场景 (b)：0400 旧分区无旧明文、仅有 clear.pending -> 即使可读字节数为 0，仍必须 paused=true 且 residualCache=true
+  {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "shiye-lw14-b-"));
+    const profile = path.join(root, "profile");
+    await fsp.mkdir(profile, { mode: 0o700 });
+    let index;
+    t.after(async () => {
+      await index?.close();
+      await fsp.rm(root, { recursive: true, force: true });
+    });
+
+    const lib = await Library.create(path.join(root, "lib-b"), "sec-b");
+    const pid = legacyPartId(lib.root, lib.db.id, null);
+    const legacyDir = path.join(profile, "index-" + pid);
+    await fsp.mkdir(legacyDir, { recursive: true, mode: 0o700 });
+    await fsp.writeFile(path.join(legacyDir, "clear.pending"), "clearing:" + pid, { mode: 0o600 });
+    chmodCleanup.push(legacyDir);
+    await fsp.chmod(legacyDir, 0o400);
+
+    index = new ContentIndex(profile);
+    index.lib = lib;
+    assert.equal(await index.sync(lib), false);
+    const st = await index.query("");
+    assert.equal(st.paused, true);
+    assert.equal(st.size, 0);
+    assert.equal(st.residualCache, true, "无旧明文仅有 0400 不可核验目录时，即使 size=0 也必须返回 residualCache=true");
+    assert.equal(fs.existsSync(index.paths(lib).cache), false);
+    await fsp.chmod(legacyDir, 0o700);
+  }
+
+  // 场景 (e)：0500 对照 + 主状态文件 index-state.json 自身 EACCES 必须 fail-closed
+  {
+    const root = await fsp.mkdtemp(path.join(os.tmpdir(), "shiye-lw14-e-"));
+    const profile = path.join(root, "profile");
+    await fsp.mkdir(profile, { mode: 0o700 });
+    let index;
+    t.after(async () => {
+      await index?.close();
+      await fsp.rm(root, { recursive: true, force: true });
+    });
+
+    const lib = await Library.create(path.join(root, "lib-e"), "sec-e");
+    index = new ContentIndex(profile);
+    index.lib = lib;
+    const { dir, stateFile } = index.paths(lib);
+    await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+    await fsp.writeFile(stateFile, JSON.stringify({ enabled: true, paused: false, updatedAt: new Date().toISOString() }), { mode: 0o600 });
+    chmodCleanup.push(stateFile);
+    await fsp.chmod(stateFile, 0o000);
+
+    assert.equal(index.isPaused(lib), true, "主状态文件 EACCES 时必须 fail-closed 视为停建");
+    assert.equal(await index.sync(lib), false);
+    const st = await index.query("");
+    assert.equal(st.paused, true);
+    assert.equal(st.residualCache, true, "主状态文件不可读时必须暴露 residualCache=true");
+    await fsp.chmod(stateFile, 0o600);
+  }
+
+  // 确认 content.js 全文零 existsSync 探测残留
+  const contentSrc = fs.readFileSync(path.join(ROOT, "content.js"), "utf8");
+  assert.equal(/existsSync/.test(contentSrc), false, "content.js 不应残留任何 existsSync 探测");
+});
