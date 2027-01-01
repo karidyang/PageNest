@@ -2995,6 +2995,16 @@ summary::-webkit-details-marker {
   background: #005fb8;
   transition: width 0.25s ease;
 }
+.privacy-progress-current {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: #1f3b5c;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
 .privacy-progress-tip {
   margin: 6px 0 0;
   font-size: 12px;

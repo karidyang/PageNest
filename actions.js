@@ -2230,11 +2230,34 @@ function formatIndexElapsed(ms) {
 }
 function formatIndexProgress(r, elapsedMs) {
   if (!r || r.working !== true || r.failed || r.paused || r.awaiting || r.residual) return "";
+  const safeEsc =
+    typeof esc === "function"
+      ? esc
+      : (v) =>
+          String(v ?? "").replace(
+            /[&<>"']/g,
+            (c) =>
+              ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
+          );
   const total = Number.isSafeInteger(r.total) && r.total >= 0 ? r.total : 0;
   const rawDone = Number.isSafeInteger(r.done) && r.done >= 0 ? r.done : 0;
   const done = total > 0 ? Math.min(rawDone, total) : 0;
   const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((done * 100) / total))) : 0;
   const elapsed = Number.isFinite(elapsedMs) && elapsedMs >= 0 ? formatIndexElapsed(elapsedMs) : "";
+  const curName =
+    r.current && typeof r.current.name === "string" && r.current.name.trim()
+      ? r.current.name.trim()
+      : "";
+  const curElapsed =
+    curName && Number.isFinite(r.current?.elapsedMs) && r.current.elapsedMs >= 0
+      ? formatIndexElapsed(r.current.elapsedMs)
+      : "";
+  const curHtml = curName
+    ? '<div class="privacy-progress-current" id="privacyProgressCurrent">当前正在处理：' +
+      safeEsc(curName) +
+      (curElapsed ? "（" + curElapsed + "）" : "") +
+      "</div>"
+    : "";
   return (
     '<div class="privacy-progress" id="privacyProgress">' +
     '<div class="privacy-progress-meta">' +
@@ -2244,6 +2267,7 @@ function formatIndexProgress(r, elapsedMs) {
     '<div class="privacy-progress-track" role="progressbar" aria-label="全文索引建立进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '">' +
     '<div class="privacy-progress-fill" style="width:' + pct + '%"></div>' +
     '</div>' +
+    curHtml +
     '<p class="small privacy-progress-tip">纯文本与文档会快速完成，扫描件与图片识别耗时较长，可继续正常使用应用</p>' +
     '</div>'
   );

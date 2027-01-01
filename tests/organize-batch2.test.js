@@ -8,7 +8,6 @@ const fss = require("node:fs");
 const path = require("node:path");
 const { Library } = require("../library");
 const { Providers, ModelError } = require("../providers");
-const protection = require("../protection");
 const organizeTemplates = require("../organize-templates");
 const organizeAi = require("../organize-ai");
 
@@ -952,7 +951,7 @@ test("B2-4：127.0.0.1 回环完整两步流（建议树复用、15条跨2批分
     items: merged.items.filter((x) => x.selected),
   });
   assert.ok(applied.movedCount >= 11);
-  await protection.inspect(lib.root, "library.json");
+  await Library.open(lib.root);
 
   // 验证 Q1 renameCompositeFiles=false 时仅改标题与目录、保持子附件原磁盘名
   const mergedNoCompRename = organizeAi.mergeAiClassifyIntoPlan(

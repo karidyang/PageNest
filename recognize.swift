@@ -88,12 +88,17 @@ private final class PDFDrawings {
     var complex = false
     var clipping = false
     var pathHasCurve = false
+    var pathCurveCount = 0
     var pathHasDiagonal = false
     var pathLineSegments = 0
     var pathSubpaths = 0
+    var pathBounds = CGRect.null
     var currentPoint: CGPoint?
-    // 持久页级标记：记录页面是否出现过复杂绘制/填充轮廓路径（如转曲文字 text_as_path），路径结束绝不清零。
+    var glyphFilledPaths = 0
+    // 持久页级标记：仅在出现密集转曲文字（text_as_path）或超量复杂矢量轮廓时触发整页 OCR；
+    // 独立局部矢量图形（圆章/徽标/电子签名）记入 vectorRegions 走局部裁剪 + SHA-256 缓存，避免 30 页办公 PDF 退化。
     var hasComplexVectorPath = false
+    var vectorRegions = [CGRect]()
     var regions = [CGRect]()
     var imageDraws = [ImageDraw]()
     typealias Placement = (origin: CGPoint, advance: CGFloat, after: Int?, spaced: Bool)
@@ -154,28 +159,64 @@ private final class PDFDrawings {
         }
         return b
     }
+    func recordPoint(_ pt: CGPoint) {
+        let p = pt.applying(state.transform)
+        guard p.x.isFinite, p.y.isFinite else { return }
+        let r = CGRect(x: p.x, y: p.y, width: 0, height: 0)
+        pathBounds = pathBounds.isNull ? r : pathBounds.union(r)
+    }
     func endPath(painted: Bool, filled: Bool) {
         if clipping {
             if let r = rectangle, !complex { state.clip = state.clip.intersection(r) } else { state.exact = false }
         }
         if painted {
-            // 区分普通办公表格横竖线/矩形底纹与转曲文字/多段轮廓填充路径：
-            // 含贝塞尔曲线绘制、多段/斜线填充轮廓，或多段斜线描边路径均置位持久页级标记。
-            if pathHasCurve {
-                hasComplexVectorPath = true
-            } else if filled && (pathHasDiagonal || pathLineSegments > 4 || pathSubpaths > 1) {
-                hasComplexVectorPath = true
-            } else if pathHasDiagonal && pathLineSegments >= 3 {
-                hasComplexVectorPath = true
+            let isComplex = pathHasCurve
+                || (filled && (pathHasDiagonal || pathLineSegments > 4 || pathSubpaths > 1))
+                || (pathHasDiagonal && pathLineSegments >= 3)
+            if isComplex {
+                let rawBox = pathBounds.isNull ? (rectangle ?? .null) : pathBounds
+                let pb = rawBox.isNull ? CGRect.null : rawBox.intersection(state.clip)
+                if !pb.isNull && !pb.isEmpty {
+                    // 1) 普通圆角矩形卡片/表格边框（单子路径、<=4 条圆角弧 + >=2 条直边、无斜线）：直接跳过。
+                    let isRoundedRectFrame = pathSubpaths <= 1 && pathHasCurve && pathCurveCount <= 4
+                        && !pathHasDiagonal && pathLineSegments >= 2
+                        && (!filled || pb.width > 60 || pb.height > 30)
+                    // 2) 简单单段/折线描边箭头或流程图连线：直接跳过。
+                    let isSimpleStrokedArrow = !filled && !pathHasCurve && pathSubpaths <= 1 && pathLineSegments <= 4
+                    if !isRoundedRectFrame && !isSimpleStrokedArrow {
+                        if filled && max(pb.width, pb.height) <= 48 && pb.width >= 0.5 && pb.height >= 0.5 {
+                            glyphFilledPaths += 1
+                            if glyphFilledPaths >= 12 {
+                                hasComplexVectorPath = true
+                            } else if pb.width >= 6 && pb.height >= 6 && vectorRegions.count < 64 {
+                                vectorRegions.append(pb)
+                            }
+                        } else if filled && (pathSubpaths >= 6 || pathCurveCount >= 16 || pathLineSegments >= 24) {
+                            // 复合多子路径填充轮廓（整词转曲文字）
+                            hasComplexVectorPath = true
+                        } else if pb.width >= 8 && pb.height >= 8 && pb.width <= 320 && pb.height <= 320 {
+                            // 局部有界矢量图（圆章、徽标、电子签名等）交由局部裁剪 + SHA-256 缓存处理
+                            if vectorRegions.count < 64 {
+                                vectorRegions.append(pb)
+                            } else {
+                                hasComplexVectorPath = true
+                            }
+                        } else if (pathSubpaths >= 4 || pathCurveCount >= 12) && (pb.width > 320 || pb.height > 320) {
+                            hasComplexVectorPath = true
+                        }
+                    }
+                }
             }
         }
         rectangle = nil
         complex = false
         clipping = false
         pathHasCurve = false
+        pathCurveCount = 0
         pathHasDiagonal = false
         pathLineSegments = 0
         pathSubpaths = 0
+        pathBounds = .null
         currentPoint = nil
     }
     func draw(_ scanner: CGPDFScannerRef) {
@@ -220,16 +261,18 @@ private final class PDFDrawings {
             return
         }
         forms -= 1
-        let saved = (state, stack, rectangle, complex, clipping, pathHasCurve, pathHasDiagonal, pathLineSegments, pathSubpaths, currentPoint)
-        defer { (state, stack, rectangle, complex, clipping, pathHasCurve, pathHasDiagonal, pathLineSegments, pathSubpaths, currentPoint) = saved }
+        let saved = (state, stack, rectangle, complex, clipping, pathHasCurve, pathCurveCount, pathHasDiagonal, pathLineSegments, pathSubpaths, pathBounds, currentPoint)
+        defer { (state, stack, rectangle, complex, clipping, pathHasCurve, pathCurveCount, pathHasDiagonal, pathLineSegments, pathSubpaths, pathBounds, currentPoint) = saved }
         stack = []
         rectangle = nil
         complex = false
         clipping = false
         pathHasCurve = false
+        pathCurveCount = 0
         pathHasDiagonal = false
         pathLineSegments = 0
         pathSubpaths = 0
+        pathBounds = .null
         currentPoint = nil
         func array(_ key: String, _ count: Int) -> [CGFloat]? {
             var a: CGPDFArrayRef?
@@ -464,14 +507,20 @@ private final class PDFDrawings {
         CGPDFOperatorTableSetCallback(table, "re") { s, p in
             let d = PDFDrawings.owner(p)
             if d.rectangle != nil { d.complex = true }
-            if let v = d.numbers(s, 4) { d.rectangle = d.bounds(CGRect(x: v[0], y: v[1], width: v[2], height: v[3])) }
+            if let v = d.numbers(s, 4) {
+                let r = d.bounds(CGRect(x: v[0], y: v[1], width: v[2], height: v[3]))
+                d.rectangle = r
+                if !r.isNull { d.pathBounds = d.pathBounds.isNull ? r : d.pathBounds.union(r) }
+            }
         }
         CGPDFOperatorTableSetCallback(table, "m") { s, p in
             let d = PDFDrawings.owner(p)
             d.complex = true
             d.pathSubpaths += 1
             if let v = d.numbers(s, 2) {
-                d.currentPoint = CGPoint(x: v[0], y: v[1])
+                let pt = CGPoint(x: v[0], y: v[1])
+                d.recordPoint(pt)
+                d.currentPoint = pt
             }
         }
         CGPDFOperatorTableSetCallback(table, "l") { s, p in
@@ -480,6 +529,7 @@ private final class PDFDrawings {
             d.pathLineSegments += 1
             if let v = d.numbers(s, 2) {
                 let next = CGPoint(x: v[0], y: v[1])
+                d.recordPoint(next)
                 if let prev = d.currentPoint, abs(next.x - prev.x) > 0.01 && abs(next.y - prev.y) > 0.01 {
                     d.pathHasDiagonal = true
                 }
@@ -490,8 +540,13 @@ private final class PDFDrawings {
             let d = PDFDrawings.owner(p)
             d.complex = true
             d.pathHasCurve = true
+            d.pathCurveCount += 1
             if let v = d.numbers(s, 6) {
-                d.currentPoint = CGPoint(x: v[4], y: v[5])
+                d.recordPoint(CGPoint(x: v[0], y: v[1]))
+                d.recordPoint(CGPoint(x: v[2], y: v[3]))
+                let next = CGPoint(x: v[4], y: v[5])
+                d.recordPoint(next)
+                d.currentPoint = next
             }
         }
         for op in ["v", "y"] {
@@ -499,8 +554,12 @@ private final class PDFDrawings {
                 let d = PDFDrawings.owner(p)
                 d.complex = true
                 d.pathHasCurve = true
+                d.pathCurveCount += 1
                 if let v = d.numbers(s, 4) {
-                    d.currentPoint = CGPoint(x: v[2], y: v[3])
+                    d.recordPoint(CGPoint(x: v[0], y: v[1]))
+                    let next = CGPoint(x: v[2], y: v[3])
+                    d.recordPoint(next)
+                    d.currentPoint = next
                 }
             }
         }
@@ -1028,6 +1087,7 @@ private struct CandidateRegion {
     let rect: CGRect
     let sourceScale: CGFloat
     let maxPixelDim: Int
+    let isVector: Bool
 }
 
 // 仅在必要时对 PDF 单个嵌入图像区域裁剪渲染；对窄条高分辨率嵌入图按源图密度与短边下限放大，确保 Vision 清晰可辨。
@@ -1060,6 +1120,7 @@ private func mergeCandidateRegions(_ items: [CandidateRegion]) -> [CandidateRegi
         var curRect = item.rect
         var curScale = item.sourceScale
         var curMaxPx = item.maxPixelDim
+        var curIsVector = item.isVector
         var changed = true
         while changed {
             changed = false
@@ -1073,6 +1134,7 @@ private func mergeCandidateRegions(_ items: [CandidateRegion]) -> [CandidateRegi
                         curRect = u
                         curScale = max(curScale, other.sourceScale)
                         curMaxPx = max(curMaxPx, other.maxPixelDim)
+                        curIsVector = curIsVector && other.isVector
                         merged.remove(at: idx)
                         changed = true
                         break
@@ -1080,7 +1142,7 @@ private func mergeCandidateRegions(_ items: [CandidateRegion]) -> [CandidateRegi
                 }
             }
         }
-        merged.append(CandidateRegion(rect: curRect, sourceScale: curScale, maxPixelDim: curMaxPx))
+        merged.append(CandidateRegion(rect: curRect, sourceScale: curScale, maxPixelDim: curMaxPx, isVector: curIsVector))
     }
     return merged
 }
@@ -1351,7 +1413,7 @@ if url.pathExtension.lowercased() == "pdf" {
             let cropArea = crop.width * crop.height
             let imageDraws = drawings.imageDraws
 
-            if electronicHealthy && imageDraws.isEmpty && !drawings.unknown && !drawings.hasComplexVectorPath {
+            if electronicHealthy && imageDraws.isEmpty && !drawings.unknown && !drawings.hasComplexVectorPath && drawings.vectorRegions.isEmpty {
                 flushScanBatch()
                 for line in electronic {
                     add(loc, line.text, "text", index+1, line.box, line.box == nil)
@@ -1360,7 +1422,7 @@ if url.pathExtension.lowercased() == "pdf" {
                 return
             }
 
-            let rawCandidates: [CandidateRegion] = imageDraws.compactMap { draw in
+            var rawCandidates: [CandidateRegion] = imageDraws.compactMap { draw in
                 let r = draw.rect.intersection(crop)
                 guard !r.isEmpty, r.width > 1.0, r.height > 1.0 else { return nil }
                 // 仅在页面尺寸与源像素尺寸同时极小无法承载可读文字时跳过，严禁仅凭短边 <10pt 丢弃高分窄条图。
@@ -1370,7 +1432,12 @@ if url.pathExtension.lowercased() == "pdf" {
                     CGFloat(draw.pixelWidth) / max(1.0, draw.rect.width),
                     CGFloat(draw.pixelHeight) / max(1.0, draw.rect.height)
                 )
-                return CandidateRegion(rect: r, sourceScale: srcScale, maxPixelDim: max(draw.pixelWidth, draw.pixelHeight))
+                return CandidateRegion(rect: r, sourceScale: srcScale, maxPixelDim: max(draw.pixelWidth, draw.pixelHeight), isVector: false)
+            }
+            for vr in drawings.vectorRegions {
+                let r = vr.intersection(crop)
+                guard !r.isEmpty, r.width >= 6.0, r.height >= 6.0 else { continue }
+                rawCandidates.append(CandidateRegion(rect: r, sourceScale: 4.0, maxPixelDim: 200, isVector: true))
             }
             let candidateRegions = mergeCandidateRegions(rawCandidates)
             let regionAreaSum = candidateRegions.reduce(CGFloat(0)) { $0 + $1.rect.width * $1.rect.height }
@@ -1401,8 +1468,8 @@ if url.pathExtension.lowercased() == "pdf" {
                         continue
                     }
                     if !hasVisibleInk(cropImg) { continue }
-                    // 仅对页面与源像素都小的简单页眉小徽标豁免无字缺区，高分窄条图与大尺寸无字图均纳入缺区核验。
-                    let smallDecorCandidate = rect.width <= 48 && rect.height <= 48 && cand.maxPixelDim <= 160
+                    // 仅对页面与源像素都小的简单页眉小徽标或纯矢量图形豁免无字缺区，高分窄条图与大尺寸无字位图均纳入缺区核验。
+                    let smallDecorCandidate = cand.isVector || (rect.width <= 48 && rect.height <= 48 && cand.maxPixelDim <= 160)
                     let cacheKey = sha256ImagePixels(cropImg)
                     var cropLines: [Line]?
                     var inkCount = 0

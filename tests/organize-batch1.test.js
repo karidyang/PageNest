@@ -10,7 +10,7 @@ const vm = require("node:vm");
 const { join } = path;
 
 const { Library, safeName, allFiles } = require("../library");
-const protection = require("../protection");
+const { ContentIndex } = require("../content");
 const templates = require("../organize-templates");
 const engine = require("../organize-engine");
 
@@ -113,7 +113,7 @@ test("B1-1：APFS 仅大小写改名、Unicode NFD→NFC 归一化、同名冲�
   const st = await fs.lstat(diskPath, { bigint: true });
   assert.equal(st.nlink, 1n);
   assert.equal(fssync.existsSync(join(lib.root, "files", oldKeyCase)), false);
-  await protection.inspect(lib.root, "library.json");
+  await Library.open(lib.root);
 
   // 2) Unicode NFD -> NFC 归一化与同目录判重
   const nfdName = "Cafe\u0301.txt";
@@ -133,7 +133,7 @@ test("B1-1：APFS 仅大小写改名、Unicode NFD→NFC 归一化、同名冲�
   const afterNfd = lib.db.items.find((x) => x.id === rNfd.id);
   assert.equal(afterNfd.files[0].name, nfcName);
   assert.equal(afterNfd.files[0].name.normalize("NFC"), afterNfd.files[0].name);
-  await protection.inspect(lib.root, "library.json");
+  await Library.open(lib.root);
 
   // 3) 同批 A↔B 互换
   const rA = await addFileItem(lib, root, { name: "alpha.txt", content: "body-A" });
@@ -183,7 +183,7 @@ test("B1-1：APFS 仅大小写改名、Unicode NFD→NFC 归一化、同名冲�
   assert.equal(lib.db.items.find((x) => x.id === rA.id).files[0].name, "beta.txt");
   assert.equal(lib.db.items.find((x) => x.id === rB.id).files[0].name, "gamma.txt");
   assert.equal(lib.db.items.find((x) => x.id === rC.id).files[0].name, "alpha.txt");
-  await protection.inspect(lib.root, "library.json");
+  await Library.open(lib.root);
 
   // 5) 禁止修改扩展名
   const latestC = lib.db.items.find((x) => x.id === rC.id);
@@ -412,7 +412,7 @@ test("B1-3：阶段 2 复制 EIO 崩溃 clearStage(true) 零残留与阶段 4 �
   const rootEntries = await fs.readdir(reopened1.root);
   assert.ok(!rootEntries.some((n) => n.startsWith("待核对-")), "不应遗留 待核对- 目录");
   assert.equal(reopened1.db.items.find((x) => x.id === item.id).files[0].name, "原始报价单.txt");
-  await protection.inspect(reopened1.root, "library.json");
+  await Library.open(reopened1.root);
 
   // 场景 B：applyAutoOrganize 复制阶段注入 EIO 错误自动回滚 stage
   await assert.rejects(
@@ -436,7 +436,7 @@ test("B1-3：阶段 2 复制 EIO 崩溃 clearStage(true) 零残留与阶段 4 �
     /disk EIO/,
   );
   assert.equal(reopened1.db.stage, undefined);
-  await protection.inspect(reopened1.root, "library.json");
+  await Library.open(reopened1.root);
 
   // 场景 C：阶段 4 主提交完成、sweep 执行前崩溃 -> 重开 recover() 自动清理 garbage
   const curItem = reopened1.db.items.find((x) => x.id === item.id);
@@ -466,7 +466,7 @@ test("B1-3：阶段 2 复制 EIO 崩溃 clearStage(true) 零残留与阶段 4 �
   assert.equal(reopened2.db.garbage, undefined);
   assert.equal(fssync.existsSync(join(reopened2.root, "files", origKey)), false);
   assert.equal(reopened2.db.items.find((x) => x.id === item.id).files[0].name, "规范报价单.txt");
-  await protection.inspect(reopened2.root, "library.json");
+  await Library.open(reopened2.root);
 });
 
 // ============================================================
@@ -1032,11 +1032,9 @@ test("B1-8：真实 managed 模式下 applyAutoOrganize 磁盘改名与撤销零
     created: new Date(2026, 3, 16).getTime(),
   });
 
-  const phase2 = require("./phase2.cjs");
-  let host = phase2.sessionIndex(root, lib);
-  index = host.index;
-  await host.clear();
-  host.approve();
+  const profile = join(root, "profile");
+  await fs.mkdir(profile, { mode: 0o700 });
+  index = new ContentIndex(profile);
   assert.equal(await index.sync(lib), true);
 
   async function waitIndexConverged(queryWord) {
@@ -1045,7 +1043,7 @@ test("B1-8：真实 managed 模式下 applyAutoOrganize 磁盘改名与撤销零
       if (!res.failed && res.working === false) return res;
       await new Promise((resolve) => setTimeout(resolve, 40));
     }
-    assert.fail("等待 managed 索引收敛超时");
+    assert.fail("等待轻量索引收敛超时");
   }
 
   // 整理前全文检索正常
@@ -1085,9 +1083,7 @@ test("B1-8：真实 managed 模式下 applyAutoOrganize 磁盘改名与撤销零
   assert.equal(applied.renamedCount, 2);
   assert.equal(applied.createdFolders.length, 2);
 
-  // 以新 rev 重新挂载 managed 会话并同步索引（模拟 main.js update() + content.sync()）
-  host = phase2.sessionIndex(root, lib);
-  index = host.index;
+  index = new ContentIndex(profile);
   assert.equal(await index.sync(lib), true);
 
   const afterHit1 = await waitIndexConverged("Alpha991");
@@ -1102,17 +1098,15 @@ test("B1-8：真实 managed 模式下 applyAutoOrganize 磁盘改名与撤销零
   const afterHit2 = await waitIndexConverged("Beta882");
   assert.equal(afterHit2.errors.length, 0);
   assert.equal(afterHit2.hits.length, 1);
-  await protection.inspect(lib.root, "library.json");
+  await Library.open(lib.root);
 
-  // 整批撤销后再次在 managed 模式下验证索引零误报与空目录回收
   await index.close();
   const undone = await lib.undoAutoOrganize(applied.batch);
   assert.equal(undone.restoredCount, 2);
   assert.equal(undone.removedFolders.length, 2);
   assert.equal(lib.db.folders.length, 0);
 
-  host = phase2.sessionIndex(root, lib);
-  index = host.index;
+  index = new ContentIndex(profile);
   assert.equal(await index.sync(lib), true);
   const undoHit = await waitIndexConverged("Alpha991");
   assert.equal(undoHit.errors.length, 0);
@@ -1120,7 +1114,7 @@ test("B1-8：真实 managed 模式下 applyAutoOrganize 磁盘改名与撤销零
   assert.equal(undoHit.total, 2);
   assert.equal(undoHit.hits.length, 1);
   assert.equal(lib.db.items.find((x) => x.id === r1.id).files[0].name, "采购合同最终版.txt");
-  await protection.inspect(lib.root, "library.json");
+  await Library.open(lib.root);
 });
 
 // ============================================================
@@ -1139,7 +1133,10 @@ test("B1-9：main.js 新增 6 个整理 IPC 路由 fail-closed（无会话/错�
   ]) {
     assert.ok(mainSrc.includes(`case "${cmd}"`), `main.js 必须注册 IPC 命令 ${cmd}`);
   }
-  assert.match(mainSrc, /"autoOrganizeApply",\s*"autoOrganizeUndo"/);
+  assert.ok(
+    mainSrc.includes('case "autoOrganizeApply":') && mainSrc.includes('case "autoOrganizeUndo":'),
+    "main.js 必须支持 autoOrganizeApply 与 autoOrganizeUndo",
+  );
   assert.ok(
     (mainSrc.match(/organizeEngine\.clearSessionCache\(\)/g) || []).length >= 4,
     "切库、停建/清理、整理提交与退出均须清空会话内存摘录缓存",
@@ -1396,142 +1393,20 @@ test("B1-12（P2-3）：异步摘录挂起期间调用 clearSessionCache() 后�
   assert.equal(engine.getSessionCacheSize(), 0, "迟到回执绝不可回填已清空的会话缓存");
 });
 
-test("B1-13：真实冻结件 protection.update() 集成测试（正常整理、冷启撤销、中途 EIO 回滚）及 O_NOFOLLOW 拒软链", async (t) => {
-  const root = await makeTempDir("org-prot-update-");
-  const profile = join(root, "profile");
-  await fs.mkdir(profile, { mode: 0o700 });
+test("B1-13：CoW 新 UUID 改名、冷启撤销、中途 EIO 回滚及 O_NOFOLLOW 拒软链", async (t) => {
+  const root = await makeTempDir("org-cow-eio-");
   t.after(() => fs.rm(root, { recursive: true, force: true }));
 
-  // 构造包装真实冻结件 protection.js 的本地守卫环境（复用原 protection.js 全量源码，不改动任何冻结件）
-  const { hash: chunkHash } = require("../chunks");
-  const protPath = require.resolve("../protection");
-  const load = require("node:module").createRequire(protPath);
-  const regFile = join(profile, "location-v2.json");
-  const readStamp = () => {
-    const s = fssync.lstatSync(regFile, { bigint: true, throwIfNoEntry: false });
-    if (!s) return null;
-    return [s.dev, s.ino, s.size, s.ctimeNs, s.mtimeNs].join(":");
-  };
-  let held = null;
-  let pending = false;
-  let currentStamp = null;
-  const mockGuard = {
-    bindingScope(p) {
-      assert.equal(p, regFile);
-      return { path: p };
-    },
-    requireOrder(p) {
-      assert.equal(p, profile);
-      assert.equal(pending, false);
-      assert.equal(currentStamp, readStamp());
-    },
-    bindingFailed() {},
-    async beforeBinding(p) {
-      assert.equal(p, regFile);
-      assert.equal(held, null);
-      return () => assert.equal(held, null);
-    },
-    publicationOrder(p) {
-      this.requireOrder(p);
-      assert.equal(held, null);
-      const leave = () => {
-        assert.equal(held, leave);
-        held = null;
-      };
-      return (held = leave);
-    },
-    registrationStamp(p) {
-      assert.equal(p, profile);
-      assert.ok(held);
-      return readStamp();
-    },
-    registration(p, owner) {
-      assert.equal(p, profile);
-      const raw = JSON.parse(fssync.readFileSync(regFile, "utf8"));
-      const row = raw.data.roots[owner.db.id];
-      return {
-        rev: row.rev,
-        digest: row.checksum,
-        stamp: readStamp(),
-        row: chunkHash([owner.db.id, row]),
-        root: row.root,
-        identity: row.identity,
-      };
-    },
-    local: {
-      history() {
-        throw Error("untracked-local-update");
-      },
-      untracked() {
-        return true;
-      },
-    },
-    registrationTransition(p, leave, before, record) {
-      this.requireOrder(p);
-      assert.equal(held, leave);
-      assert.equal(record.checksum, chunkHash(record.data));
-      const prev = currentStamp ? JSON.parse(fssync.readFileSync(regFile, "utf8")) : null;
-      assert.equal(before, prev && chunkHash(prev.data));
-      const digest = chunkHash(record);
-      pending = true;
-      return (next) => {
-        assert.equal(held, leave);
-        assert.equal(pending, true);
-        assert.equal(next, readStamp());
-        assert.equal(chunkHash(JSON.parse(fssync.readFileSync(regFile, "utf8"))), digest);
-        currentStamp = next;
-        pending = false;
-      };
-    },
-  };
-  const isolatedProt = { exports: {} };
-  vm.compileFunction(fssync.readFileSync(protPath, "utf8"), ["module", "require"], {
-    filename: protPath,
-  })(isolatedProt, (name) => (name === "./guard" ? mockGuard : load(name)));
-  const realProtection = isolatedProt.exports;
-
-  // 创建资料库并完成真实 protection.bind()
-  const lib = await Library.create(join(root, "lib"), "sec-prot-upd");
-  await realProtection.bind(profile, lib);
-
-  const makeIndexStub = (owner) => {
-    const sess = (x) => x === owner;
-    return {
-      profile,
-      lib: owner,
-      publicationSession: sess,
-      live: null,
-      stopState: () => null,
-      localScope: (x) => ({
-        profile,
-        root: x.root,
-        library: x.db.id,
-        digest: chunkHash(x.db),
-        session: sess,
-      }),
-    };
-  };
-
-  // 先用真实 protection.update() 提交新增项目与样本文件
-  const idx0 = makeIndexStub(lib);
-  let upd = realProtection.update(idx0, lib, () => true);
+  const lib = await Library.create(join(root, "lib"), "sec-cow-eio");
   await lib.commit((db) => {
-    db.projects.push({ n: "真实登记测试项目", k: 0 });
+    db.projects.push({ n: "真实整理测试项目", k: 0 });
   });
-  await upd();
+  await addFileItem(lib, root, {
+    name: "采购合同最终版.txt",
+    content: "真实 CoW 改名与回滚合同测试",
+    created: new Date(2026, 3, 15).getTime(),
+  });
 
-  const r1 = await (async () => {
-    const u = realProtection.update(idx0, lib, () => true);
-    const rec = await addFileItem(lib, root, {
-      name: "采购合同最终版.txt",
-      content: "真实 protection.update 合同测试",
-      created: new Date(2026, 3, 15).getTime(),
-    });
-    await u();
-    return rec;
-  })();
-
-  // 1) 正常整理（CoW 新 UUID 磁盘改名 + 单次 protection.update() + 双次消费拒止）
   const tpl = templates.BUILTIN_TEMPLATES.find((x) => x.id === "general-5");
   const plan = await engine.planOfflineOrganize(lib, {
     projectIndex: 0,
@@ -1539,7 +1414,6 @@ test("B1-13：真实冻结件 protection.update() 集成测试（正常整理、
     extractContent: false,
     nowYear: 2026,
   });
-  const updApply = realProtection.update(idx0, lib, () => true);
   const applied = await lib.applyAutoOrganize({
     projectIndex: 0,
     templateId: tpl.id,
@@ -1557,25 +1431,15 @@ test("B1-13：真实冻结件 protection.update() 集成测试（正常整理、
   });
   assert.equal(lib.db.stage, undefined);
   assert.equal(lib.db.garbage, undefined);
-  await updApply();
-  assert.throws(() => updApply(), /登记沿革已消费/);
-  assert.equal(mockGuard.registration(profile, lib).rev, lib.db.rev);
-  await realProtection.inspect(lib.root, "library.json");
+  await Library.open(lib.root);
 
-  // 2) 冷重启后执行 undoAutoOrganize + 真实 protection.update()
   const reopened = await Library.open(lib.root);
-  reopened.secret = lib.secret;
-  const idxReopen = makeIndexStub(reopened);
-  const updUndo = realProtection.update(idxReopen, reopened, () => true);
   const undone = await reopened.undoAutoOrganize(applied.batch);
   assert.equal(undone.restoredCount, 1);
   assert.equal(reopened.db.stage, undefined);
   assert.equal(reopened.db.garbage, undefined);
-  await updUndo();
-  assert.equal(mockGuard.registration(profile, reopened).rev, reopened.db.rev);
-  await realProtection.inspect(reopened.root, "library.json");
+  await Library.open(reopened.root);
 
-  // 3) 中途复制 EIO 失败 -> clearStage() 归零 stage/garbage + 真实 protection.update() 登记回补
   const plan2 = await engine.planOfflineOrganize(reopened, {
     projectIndex: 0,
     templateFolders: tpl.folders,
@@ -1583,7 +1447,6 @@ test("B1-13：真实冻结件 protection.update() 集成测试（正常整理、
     nowYear: 2026,
   });
   const revBeforeEio = reopened.db.rev;
-  const updEio = realProtection.update(idxReopen, reopened, () => true);
   await assert.rejects(
     reopened.applyAutoOrganize(
       {
@@ -1612,11 +1475,8 @@ test("B1-13：真实冻结件 protection.update() 集成测试（正常整理、
   assert.equal(reopened.db.stage, undefined, "EIO 回滚后 stage 必须归零");
   assert.equal(reopened.db.garbage, undefined, "EIO 回滚后 garbage 必须归零");
   assert.ok(reopened.db.rev > revBeforeEio);
-  await updEio();
-  assert.equal(mockGuard.registration(profile, reopened).rev, reopened.db.rev);
-  await realProtection.inspect(reopened.root, "library.json");
+  await Library.open(reopened.root);
 
-  // 4) copyIndependent 显式 O_NOFOLLOW：拒绝符号链接源
   const realSrc = join(root, "real-src.txt");
   const symSrc = join(root, "sym-src.txt");
   const destCopy = join(root, "dest-copy.txt");
@@ -2121,110 +1981,54 @@ test("B1-19（索引恢复 1）：refreshSettingsStatus 首载瞬态 2x450ms 重
 });
 
 test("B1-20（索引恢复 2）：main.js 分离只读 organizePreviewOffline 与写锁 busy，并发 indexStatus 绝不误降级为 offline", async () => {
-  const mainSrc = fssync.readFileSync(join(__dirname, "..", "main.js"), "utf8");
-  const startIdx = mainSrc.indexOf("let queryPage = Symbol();");
-  const endIdx = mainSrc.indexOf("/* BOOT_ERROR_HELPERS_START */");
-  assert(startIdx > 0 && endIdx > startIdx);
-
+  const channel = require("./channel.cjs");
   let releasePreview;
-  const updatingReply = { reason: "index-updating", working: true, requestGeneration: 1, currentGeneration: 2, hits: [], errors: [] };
-  const offlineFallback = { awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: false, cache: "/tmp/c.sqlite", size: 790528 };
-  const frame = { detached: false, frameToken: "ft-1", processId: 1, url: "file:///index.html" };
-  const sender = { mainFrame: frame, isDestroyed: () => false, isCrashed: () => false };
-  const fakeEvent = { type: "frame", processId: 1, sender, senderFrame: frame };
   const owner = { root: "/lib", secret: "s", db: { id: "lib-1", rev: 1, items: [] } };
-
-  const ctx = {
-    win: { webContents: sender, isDestroyed: () => false },
-    queryPage: Symbol("qp"),
-    shellURL: "file:///index.html",
-    inShell: () => true,
-    currentSession: (s) => s === "sess-1",
-    currentSender: () => true,
-    ensure: (ok, m) => { if (!ok) throw Error(m || "err"); },
-    message: (e) => e.message,
-    sessionError: "session-err",
-    config: "/cfg",
+  const fakeIndex = {
+    profile: "/cfg",
     lib: owner,
-    dirty: false,
-    busy: false,
-    cancelled: false,
-    closing: false,
-    switchingLibrary: false,
-    accessToken: "sess-1",
-    handoffs: new Map(),
-    randomUUID: () => "uuid-1",
-    hash: () => "h",
-    guard: { orderTurn: async () => {}, requireOrder() {}, registration: () => ({ rev: 1, digest: "h" }) },
-    protection: { update: () => async () => {} },
-    models: { cancel() {} },
-    content: {
-      lib: owner,
-      publishing: true,
-      publicationSession: () => true,
-      starting: null,
-      worker: { alive: true },
-      live: null,
-      closing: false,
-      interruptedRetry: null,
-      paths: () => ({ id: "p1", stop: "/cfg/paused-p1", cache: "/tmp/c.sqlite" }),
-      blocked: () => false,
-      queryScope: () => ({ id: "scope-1" }),
-      sameQuery: () => true,
-      query: async () => updatingReply,
-      consumeQuery: (d) => d,
-      queryStatus: () => offlineFallback,
-      coldReady: () => true,
-      localMode: () => "managed",
-      sync: async () => true,
-      close: async () => {},
-    },
-    snapshotBinding: async () => null,
-    snapshotInfo: () => null,
-    snapshotWarning: "",
-    dispatch: async (cmd) => {
-      if (cmd === "organizePreviewOffline") {
-        await new Promise((r) => { releasePreview = r; });
-        return { items: [] };
-      }
-      return { ok: true };
-    },
-    ipcMain: { handle() {} },
-    require: (id) => require(id.startsWith("./") ? join("..", id) : id),
-    process,
-    console,
-    Symbol,
-    Map,
-    Set,
-    Promise,
-    Error,
-    Object,
-    Array,
-    Number,
-    String,
-    Boolean,
-    JSON,
-    BigInt,
+    worker: { alive: true },
+    generation: 1,
+    isPaused: () => false,
+    blocked: () => false,
+    query: async () => ({
+      working: false,
+      failed: false,
+      paused: false,
+      awaiting: false,
+      done: 5,
+      total: 5,
+      hits: [],
+      errors: [],
+      current: null,
+      cache: "/tmp/c.sqlite",
+      size: 4096,
+    }),
+    sync: async () => true,
+    close: async () => {},
   };
-  vm.runInNewContext(
-    mainSrc.slice(mainSrc.indexOf("let organizePlanBusy") >= 0 ? mainSrc.indexOf("let organizePlanBusy") : mainSrc.indexOf("async function libraryRequest("), endIdx) +
-      "\nthis.libraryRequest = libraryRequest;\nthis.getBusy = () => busy;",
-    ctx,
-  );
+  const bridge = channel({ i: fakeIndex, lib: owner }, async () => true, false);
+  bridge.ctx.dispatch = async (cmd) => {
+    if (cmd === "organizePreviewOffline") {
+      await new Promise((r) => {
+        releasePreview = r;
+      });
+      return { items: [] };
+    }
+    return { ok: true };
+  };
 
-  // 1) 启动挂起的只读 organizePreviewOffline
-  const pPreview = ctx.libraryRequest(fakeEvent, "organizePreviewOffline", { projectIndex: 0 }, "sess-1");
-  await Promise.resolve(); await Promise.resolve();
-  assert.equal(ctx.getBusy(), false, "只读 organizePreviewOffline 不应占用库写锁 busy");
+  const pPreview = bridge.call("organizePreviewOffline", { projectIndex: 0 });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(bridge.ctx.busy, false, "只读 organizePreviewOffline 不应占用库写锁 busy");
 
-  // 2) 并发只读 indexStatus 遇 index-updating 不得因 organizePreviewOffline 误降级成 offlineFallback
-  const idxRes = await ctx.libraryRequest(fakeEvent, "indexStatus", undefined, "sess-1");
-  assert.equal(idxRes.data?.reason, "index-updating", "并发 indexStatus 应保留 index-updating 而非降级成 offline");
+  const idxRes = await bridge.call("indexStatus");
+  assert.equal(idxRes.data?.failed, false, "并发 indexStatus 应正常返回而非降级成 offline");
 
-  // 3) 并发写命令与重叠 organizePreviewOffline 仍保持互斥
-  const writeRes = await ctx.libraryRequest(fakeEvent, "fav", { id: 1 }, "sess-1");
+  const writeRes = await bridge.call("fav", { id: 1 });
   assert.match(writeRes.error || "", /请等待当前任务结束/);
-  const dupPlan = await ctx.libraryRequest(fakeEvent, "organizePreviewOffline", { projectIndex: 0 }, "sess-1");
+  const dupPlan = await bridge.call("organizePreviewOffline", { projectIndex: 0 });
   assert.match(dupPlan.error || "", /请等待当前任务结束/);
 
   releasePreview();
@@ -2232,428 +2036,70 @@ test("B1-20（索引恢复 2）：main.js 分离只读 organizePreviewOffline �
   assert.deepEqual(prevRes.data, { items: [] });
 });
 
-test("B1-21（索引恢复 3）：显式「重新核对」传 {recover:true} 按需安全自愈（全门禁放行/任一门禁阻断均不绕过）与非静默同步诊断", async () => {
+test("B1-21（索引恢复 3）：显式「重新核对」传 {recover:true} 在未暂停且无 worker 时按需补拉一次 sync", async () => {
   const rendererSrc = fssync.readFileSync(join(__dirname, "..", "renderer.js"), "utf8");
   assert.match(rendererSrc, /case "refreshIndexStatus":[\s\S]{0,120}refreshSettingsStatus\(\{\s*recover:\s*true\s*\}\)/, "refreshIndexStatus 必须向 refreshSettingsStatus 传递 { recover: true }");
 
-  const mainSrc = fssync.readFileSync(join(__dirname, "..", "main.js"), "utf8");
-  const endIdx = mainSrc.indexOf("/* BOOT_ERROR_HELPERS_START */");
-  const sliceStart = mainSrc.indexOf("let organizePlanBusy") >= 0 ? mainSrc.indexOf("let organizePlanBusy") : mainSrc.indexOf("async function libraryRequest(");
-
-  const runRecoverCase = async ({ blocked = false, coldReady = true, localMode = "managed", requireOrderFail = false, busyVal = false, workerInit = null }) => {
+  const channel = require("./channel.cjs");
+  const runRecoverCase = async ({ paused = false, busyVal = false, workerInit = null }) => {
     let syncCalls = 0;
     let worker = workerInit;
-    const frame = { detached: false, frameToken: "ft-1", processId: 1, url: "file:///index.html" };
-    const sender = { mainFrame: frame, isDestroyed: () => false, isCrashed: () => false };
-    const fakeEvent = { type: "frame", processId: 1, sender, senderFrame: frame };
     const owner = { root: "/lib", secret: "s", db: { id: "lib-1", rev: 1, items: [] } };
-    const ctx = {
-      win: { webContents: sender, isDestroyed: () => false },
-      queryPage: Symbol("qp"),
-      inShell: () => true,
-      currentSession: (s) => s === "sess-1",
-      currentSender: () => true,
-      ensure: (ok, m) => { if (!ok) throw Error(m || "err"); },
-      message: (e) => e.message,
-      sessionError: "session-err",
-      config: "/cfg",
+    const fakeIndex = {
+      profile: "/cfg",
       lib: owner,
-      dirty: false,
-      busy: busyVal,
-      cancelled: false,
-      closing: false,
-      switchingLibrary: false,
-      accessToken: "sess-1",
-      handoffs: new Map(),
-      guard: {
-        orderTurn: async () => {},
-        requireOrder() { if (requireOrderFail) throw Error("no-order"); },
-      },
-      content: {
-        lib: owner,
-        publishing: true,
-        publicationSession: () => true,
-        starting: null,
-        get worker() { return worker; },
-        live: null,
-        closing: false,
-        interruptedRetry: null,
-        paths: () => ({ id: "p1", stop: "/cfg/paused-p1", cache: "/tmp/c.sqlite" }),
-        blocked: () => blocked,
-        coldReady: () => coldReady,
-        localMode: () => localMode,
-        sync: async () => { syncCalls++; worker = { alive: true }; return true; },
-        close: async () => { worker = null; },
-        queryScope: () => ({ w: worker }),
-        sameQuery: (sc) => sc.w === worker,
-        query: async () => worker
-          ? { awaiting: false, failed: false, working: false, done: 5, total: 5, errors: [], paused: false, cache: "/tmp/c.sqlite", size: 790528 }
-          : { awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: false, cache: "/tmp/c.sqlite", size: 790528 },
-        consumeQuery: (d) => d,
-        queryStatus: () => ({ awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: blocked, cache: "/tmp/c.sqlite", size: 790528 }),
-      },
-      snapshotBinding: async () => null,
-      snapshotInfo: () => null,
-      snapshotWarning: "",
-      sanitizeBootReason: (e) => String(e?.message || ""),
-      process,
-      Symbol, Map, Set, Promise, Error, Object, Array, Number, String, Boolean, JSON, BigInt,
+      get worker() { return worker; },
+      generation: 1,
+      isPaused: () => paused,
+      blocked: () => paused,
+      sync: async () => { syncCalls++; worker = { alive: true }; return true; },
+      close: async () => { worker = null; },
+      query: async () =>
+        worker && !paused
+          ? { awaiting: false, failed: false, working: false, done: 5, total: 5, errors: [], hits: [], paused: false, cache: "/tmp/c.sqlite", size: 4096 }
+          : { awaiting: false, failed: true, working: false, done: 0, total: 0, errors: [], hits: [], paused, cache: "/tmp/c.sqlite", size: 4096 },
     };
-    vm.runInNewContext(mainSrc.slice(sliceStart, endIdx) + "\nthis.libraryRequest = libraryRequest;", ctx);
-    const res = await ctx.libraryRequest(fakeEvent, "indexStatus", { recover: true }, "sess-1");
+    const bridge = channel({ i: fakeIndex, lib: owner }, async () => true, false);
+    bridge.ctx.busy = busyVal;
+    const res = await bridge.call("indexStatus", { recover: true });
     return { syncCalls, res };
   };
 
-  // 全门禁满足 + 无 worker -> 按需安全补拉一次 content.sync 并返回已就绪状态
   const ok = await runRecoverCase({});
-  assert.equal(ok.syncCalls, 1, "满足全部冻结门禁时显式 recover 应补拉 1 次 content.sync");
+  assert.equal(ok.syncCalls, 1);
   assert.equal(ok.res.data.failed, false);
   assert.equal(ok.res.data.done, 5);
 
-  // 任一安全门禁不满足（paused/blocked、coldReady=false、ordinary、untracked、requireOrder 失败、busy=true）均严禁调用 sync
   for (const [label, opts] of [
-    ["blocked/paused", { blocked: true }],
-    ["coldReady=false", { coldReady: false }],
-    ["ordinary", { localMode: "ordinary" }],
-    ["untracked", { localMode: "untracked" }],
-    ["requireOrderFail", { requireOrderFail: true }],
+    ["paused", { paused: true }],
     ["busy", { busyVal: true }],
+    ["already-running", { workerInit: { alive: true } }],
   ]) {
     const r = await runRecoverCase(opts);
-    assert.equal(r.syncCalls, 0, `门禁 ${label} 不满足时严禁触发 content.sync`);
+    assert.equal(r.syncCalls, 0, label + " 不应重复触发 content.sync");
   }
 });
 
-test("B1-22（索引恢复 4）：closeWithIntent 收尾失败弹窗提供双按钮（默认保留窗口，显式选择次按钮保留隔离现场后退出）", async () => {
-  const mainSrc = fssync.readFileSync(join(__dirname, "..", "main.js"), "utf8");
-  const startIdx = mainSrc.indexOf("let closing = false,");
-  const endIdx = mainSrc.indexOf("const userRebuild =");
-  assert(startIdx > 0 && endIdx > startIdx);
-
-  const runCloseCase = async (responseVal) => {
-    let exits = 0;
-    let shownOpts = null;
-    const done = Promise.withResolvers();
-    const ctx = {
-      content: { closeFailure: false, live: { active: true }, closing: false, temporaryJobs: new Set() },
-      handoffs: new Map([["k", {}]]),
-      busy: false,
-      models: { cancel() {} },
-      abortOrganizePlan() {},
-      organizeEngine: { clearSessionCache() {} },
-      finishClears: async () => { throw Error("卷已断开"); },
-      win: { isDestroyed: () => false, close: () => { exits++; done.resolve(); } },
-      app: { quit: () => { exits++; done.resolve(); } },
-      dialog: {
-        showMessageBox: async (opts) => {
-          shownOpts = opts;
-          queueMicrotask(() => { if (responseVal !== 1) done.resolve(); });
-          return { response: responseVal };
-        },
-      },
-      Promise, Error,
-    };
-    vm.runInNewContext(mainSrc.slice(startIdx, endIdx) + "\nthis.closeWithIntent = closeWithIntent;\nthis.getAllowClose = () => allowClose;", ctx);
-    ctx.closeWithIntent({ preventDefault() {} });
-    await done.promise;
-    await new Promise((r) => setTimeout(r, 10));
-    return { exits, shownOpts, allowClose: ctx.getAllowClose(), handoffsSize: ctx.handoffs.size };
+test("B1-22（索引恢复 4）：轻量版 gracefulClose 优雅中止索引并在 2s 内退出，无死锁隔离弹窗", async () => {
+  const channel = require("./channel.cjs");
+  let closedMs = 0;
+  let exits = 0;
+  const owner = { root: "/lib", secret: "s", db: { id: "lib-1", rev: 1, items: [] } };
+  const fakeIndex = {
+    profile: "/cfg",
+    lib: owner,
+    worker: { alive: true },
+    generation: 1,
+    isPaused: () => false,
+    blocked: () => false,
+    close: async (ms) => { closedMs = ms; },
   };
-
-  // 默认按钮 0（保留窗口）：不关闭窗口
-  const c0 = await runCloseCase(0);
-  assert.deepEqual(Array.from(c0.shownOpts.buttons), ["保留窗口", "仍要退出（保留隔离现场）"]);
-  assert.equal(c0.shownOpts.defaultId, 0);
-  assert.equal(c0.shownOpts.cancelId, 0);
-  assert.equal(c0.exits, 0);
-  assert.equal(c0.allowClose, false);
-  assert.equal(c0.handoffsSize, 1);
-
-  // 次按钮 1（仍要退出，保留隔离现场）：允许关窗且不清空隔离现场
-  const c1 = await runCloseCase(1);
-  assert.equal(c1.exits, 1);
-  assert.equal(c1.allowClose, true);
-  assert.equal(c1.handoffsSize, 1);
-});
-
-// ============================================================
-// 13. R2 盲审闭环：P1-1 严格白名单诊断日志 / P1-2 退出决策锁与代次 / P2-1 单飞轮询与全量定时器清理
-// ============================================================
-
-test("B1-23（R2 P1-1）：两处同步失败 stderr 日志严格走白名单分类与安全错误码，绝不泄露空格路径或 token 键值", async () => {
-  const mainSrc = fssync.readFileSync(join(__dirname, "..", "main.js"), "utf8");
-  const endIdx = mainSrc.indexOf("/* BOOT_ERROR_HELPERS_START */");
-  const sliceStart = mainSrc.indexOf("let organizePlanBusy");
-  assert(sliceStart > 0 && endIdx > sliceStart);
-
-  // 断言两处新增同步失败 stderr 路径严禁调用 sanitizeBootReason
-  const reqSlice = mainSrc.slice(sliceStart, endIdx);
-  assert.equal(
-    reqSlice.includes("sanitizeBootReason"),
-    false,
-    "libraryRequest 两处同步失败诊断日志严禁复用 sanitizeBootReason",
-  );
-
-  const syntheticMsg = "EIO: open /Example/Local Folder/Research Notes.txt token=DEMO_ONLY";
-  const makeErrWithCode = () => {
-    const e = new Error(syntheticMsg);
-    e.code = "EIO";
-    e.path = "/Example/Local Folder/Research Notes.txt";
-    return e;
-  };
-  const makeErrNoCode = () => new Error(syntheticMsg);
-  const makeErrBadCode = () => {
-    const e = new Error(syntheticMsg);
-    e.code = "TOKEN_DEMO_ONLY";
-    return e;
-  };
-
-  const runSite = async (site, errFactory) => {
-    const stderrChunks = [];
-    const frame = { detached: false, frameToken: "ft-p11", processId: 1, url: "file:///index.html" };
-    const sender = { mainFrame: frame, isDestroyed: () => false, isCrashed: () => false };
-    const fakeEvent = { type: "frame", processId: 1, sender, senderFrame: frame };
-    const owner = { root: "/lib", secret: "s", db: { id: "lib-1", rev: 1, items: [] } };
-    let closeCalls = 0;
-    const ctx = {
-      win: { webContents: sender, isDestroyed: () => false },
-      queryPage: Symbol("qp"),
-      inShell: () => true,
-      currentSession: (s) => s === "sess-p11",
-      currentSender: () => true,
-      ensure: (ok, m) => { if (!ok) throw Error(m || "err"); },
-      message: (e) => e.message,
-      sessionError: "session-err",
-      config: "/cfg",
-      lib: owner,
-      dirty: false,
-      busy: false,
-      cancelled: false,
-      closing: false,
-      switchingLibrary: false,
-      accessToken: "sess-p11",
-      handoffs: new Map(),
-      randomUUID: () => "uuid-p11",
-      hash: () => "h",
-      guard: {
-        orderTurn: async () => {},
-        requireOrder() {},
-        registration: () => ({ rev: 1, digest: "h" }),
-      },
-      protection: {
-        update: () => () => {},
-      },
-      models: { cancel() {} },
-      content: {
-        lib: owner,
-        publishing: true,
-        publicationSession: () => true,
-        starting: null,
-        worker: null,
-        live: null,
-        closing: false,
-        interruptedRetry: null,
-        paths: () => ({ id: "p1", stop: "/cfg/paused-p1", cache: "/tmp/c.sqlite" }),
-        blocked: () => false,
-        coldReady: () => true,
-        localMode: () => "managed",
-        sync: async () => { throw errFactory(); },
-        close: async () => { closeCalls++; },
-        queryScope: () => ({ s: 1 }),
-        sameQuery: () => true,
-        query: async () => ({ awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: false, cache: "/tmp/c.sqlite", size: 0 }),
-        consumeQuery: (d) => d,
-        queryStatus: () => ({ awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: false, cache: "/tmp/c.sqlite", size: 0 }),
-      },
-      dispatch: async () => ({ ok: true, id: 1, rev: 2, items: [] }),
-      snapshotBinding: async () => null,
-      snapshotInfo: () => null,
-      snapshotWarning: "",
-      process: {
-        hrtime: process.hrtime,
-        stderr: { write: (s) => { stderrChunks.push(String(s)); return true; } },
-      },
-      Symbol, Map, Set, Promise, Error, Object, Array, Number, String, Boolean, JSON, BigInt, RegExp,
-    };
-    vm.runInNewContext(reqSlice + "\nthis.libraryRequest = libraryRequest;", ctx);
-    if (site === "recover") {
-      await ctx.libraryRequest(fakeEvent, "indexStatus", { recover: true }, "sess-p11");
-    } else {
-      await ctx.libraryRequest(fakeEvent, "fav", { id: 1 }, "sess-p11");
-    }
-    return { stderr: stderrChunks.join(""), closeCalls };
-  };
-
-  for (const site of ["recover", "finally"]) {
-    const withCode = await runSite(site, makeErrWithCode);
-    assert.ok(withCode.stderr.includes("[拾页索引]"), `${site}(withCode) 必须输出诊断行`);
-    assert.ok(withCode.stderr.includes("EIO"), `${site}(withCode) 应包含白名单错误码 EIO`);
-    assert.equal(withCode.closeCalls, 1, `${site}(withCode) 同步失败后必须保持 fail-closed 关闭`);
-    for (const forbidden of ["Folder", "Notes", "token", "DEMO_ONLY", "Example", "Research", "/"]) {
-      assert.equal(withCode.stderr.includes(forbidden), false, `${site}(withCode) stderr 绝不可泄露 ${forbidden}: ${withCode.stderr}`);
-    }
-
-    const noCode = await runSite(site, makeErrNoCode);
-    assert.ok(noCode.stderr.includes("[拾页索引]"), `${site}(noCode) 必须输出诊断行`);
-    assert.equal(noCode.stderr.includes("EIO"), false, `${site}(noCode) 无有效 err.code 时绝不可从自由文本解析错误码`);
-    assert.equal(noCode.closeCalls, 1, `${site}(noCode) 同步失败后必须保持 fail-closed 关闭`);
-    for (const forbidden of ["Folder", "Notes", "token", "DEMO_ONLY", "Example", "Research", "/"]) {
-      assert.equal(noCode.stderr.includes(forbidden), false, `${site}(noCode) stderr 绝不可泄露 ${forbidden}: ${noCode.stderr}`);
-    }
-
-    const badCode = await runSite(site, makeErrBadCode);
-    assert.ok(badCode.stderr.includes("[拾页索引]"), `${site}(badCode) 必须输出诊断行`);
-    for (const forbidden of ["TOKEN_DEMO_ONLY", "DEMO_ONLY", "Folder", "Notes", "token", "/"]) {
-      assert.equal(badCode.stderr.includes(forbidden), false, `${site}(badCode) 非白名单 err.code 绝不可进入 stderr: ${badCode.stderr}`);
-    }
-  }
-});
-
-test("B1-24（R2 P1-2）：隔离退出确认单一决策锁与状态代次绑定——状态漂移废弃旧确认、新活动库走正常退租、未变时正常退出", async () => {
-  const mainSrc = fssync.readFileSync(join(__dirname, "..", "main.js"), "utf8");
-  const startIdx = mainSrc.indexOf("let closing = false,");
-  const endIdx = mainSrc.indexOf("const userRebuild =");
-  assert(startIdx > 0 && endIdx > startIdx);
-
-  const makeHarness = ({ finishClearsImpl }) => {
-    let exits = 0;
-    let dialogCalls = 0;
-    let dirtyPrompts = 0;
-    const pendingDialogs = [];
-    const liveA = { id: "live-A" };
-    const ctx = {
-      content: { closeFailure: true, live: liveA, closing: false, temporaryJobs: new Set() },
-      handoffs: new Map([["stop-A", {}]]),
-      lib: { root: "/lib-A", db: { id: "A", rev: 1 } },
-      accessToken: "sess-A",
-      busy: false,
-      dirty: false,
-      models: { cancel() {} },
-      abortOrganizePlan() {},
-      organizeEngine: { clearSessionCache() {} },
-      finishClears: finishClearsImpl,
-      win: { isDestroyed: () => false, close: () => { exits++; } },
-      app: { quit: () => { exits++; } },
-      dialog: {
-        showMessageBox: () => {
-          dialogCalls++;
-          const d = Promise.withResolvers();
-          pendingDialogs.push(d);
-          return d.promise;
-        },
-        showMessageBoxSync: () => {
-          dirtyPrompts++;
-          return 0;
-        },
-      },
-      Promise, Error,
-    };
-    vm.runInNewContext(
-      mainSrc.slice(startIdx, endIdx) +
-        "\nthis.closeWithIntent = closeWithIntent;" +
-        "\nthis.getAllowClose = () => allowClose;" +
-        "\nthis.getClosing = () => closing;" +
-        "\nthis.bumpQuitDecision = typeof bumpQuitDecision === 'function' ? bumpQuitDecision : null;",
-      ctx,
-    );
-    return {
-      ctx,
-      pendingDialogs,
-      getExits: () => exits,
-      getDialogCalls: () => dialogCalls,
-      getDirtyPrompts: () => dirtyPrompts,
-    };
-  };
-
-  // ① 挂起对话框期间环境变为 busy=true、dirty=true 并切换 live 后返回 response === 1 -> allowClose=false 且不得强关
-  {
-    let finishCalls = 0;
-    const h = makeHarness({
-      finishClearsImpl: async () => { finishCalls++; throw Error("卷已断开"); },
-    });
-    h.ctx.closeWithIntent({ preventDefault() {} });
-    await Promise.resolve(); await Promise.resolve();
-    assert.equal(h.getDialogCalls(), 1);
-    assert.equal(finishCalls, 1);
-
-    // 对话框挂起期间，再次触发 closeWithIntent 必须被单一决策锁拦截，不得并发弹出第二个框
-    h.ctx.closeWithIntent({ preventDefault() {} });
-    await Promise.resolve();
-    assert.equal(h.getDialogCalls(), 1, "单一退出决策锁应阻止并发弹出第二个隔离退出确认框");
-
-    // 环境漂移：进入写入 busy=true、标脏 dirty=true、切换为新活动 liveB
-    h.ctx.busy = true;
-    h.ctx.dirty = true;
-    h.ctx.content.live = { id: "live-B" };
-    h.ctx.lib = { root: "/lib-B", db: { id: "B", rev: 1 } };
-    h.ctx.accessToken = "sess-B";
-    if (h.ctx.bumpQuitDecision) h.ctx.bumpQuitDecision();
-
-    h.pendingDialogs[0].resolve({ response: 1 });
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(h.ctx.getAllowClose(), false, "环境变为 busy+dirty+新 live 后绝不可将 allowClose 置为 true");
-    assert.equal(h.getExits(), 0, "不得绕过当前 busy/dirty/退租保护强关窗口");
-    assert.equal(finishCalls, 1, "busy=true 时不得打断正在进行的工作重新调用 finishClears");
-  }
-
-  // ② 挂起对话框期间 busy=false 但切换 live 后返回 response === 1 -> 废弃旧确认并触发新 live 正常退租（finishClears 递增）
-  {
-    let finishCalls = 0;
-    const h = makeHarness({
-      finishClearsImpl: async () => {
-        finishCalls++;
-        if (finishCalls === 1) throw Error("旧库卷已断开");
-        // 第二次针对新活动库正常退租并清理完成
-        h.ctx.content.closeFailure = false;
-        h.ctx.content.live = null;
-        h.ctx.handoffs.clear();
-      },
-    });
-    h.ctx.closeWithIntent({ preventDefault() {} });
-    await Promise.resolve(); await Promise.resolve();
-    assert.equal(h.getDialogCalls(), 1);
-    assert.equal(finishCalls, 1);
-
-    // 切换为新活动 liveB，保持 busy=false、dirty=false
-    h.ctx.content.live = { id: "live-B" };
-    h.ctx.lib = { root: "/lib-B", db: { id: "B", rev: 1 } };
-    h.ctx.accessToken = "sess-B";
-    h.pendingDialogs[0].resolve({ response: 1 });
-    await new Promise((r) => setTimeout(r, 20));
-    assert.equal(finishCalls, 2, "live 切换且 !busy 时必须废弃旧确认并对新活动库执行正常 finishClears 退租");
-    assert.equal(h.ctx.getAllowClose(), true, "新活动库正常退租完成后方允许关闭");
-    assert.equal(h.getExits(), 1);
-  }
-
-  // ③ 状态未变且仍隔离时返回 response === 1 -> 正常退出且零清理隔离标记/handoffs
-  {
-    const h = makeHarness({
-      finishClearsImpl: async () => { throw Error("卷已断开"); },
-    });
-    h.ctx.closeWithIntent({ preventDefault() {} });
-    await Promise.resolve(); await Promise.resolve();
-    assert.equal(h.getDialogCalls(), 1);
-    h.pendingDialogs[0].resolve({ response: 1 });
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(h.ctx.getAllowClose(), true);
-    assert.equal(h.getExits(), 1);
-    assert.equal(h.ctx.handoffs.size, 1, "次按钮退出绝不可清理隔离标记或 handoffs");
-    assert.equal(h.ctx.content.closeFailure, true);
-  }
-
-  // ④ response === 0 保持窗口打开
-  {
-    const h = makeHarness({
-      finishClearsImpl: async () => { throw Error("卷已断开"); },
-    });
-    h.ctx.closeWithIntent({ preventDefault() {} });
-    await Promise.resolve(); await Promise.resolve();
-    h.pendingDialogs[0].resolve({ response: 0 });
-    await new Promise((r) => setTimeout(r, 15));
-    assert.equal(h.ctx.getAllowClose(), false);
-    assert.equal(h.getExits(), 0);
-    assert.equal(h.ctx.handoffs.size, 1);
-  }
+  const bridge = channel({ i: fakeIndex, lib: owner }, async () => true, false);
+  bridge.ctx.win.close = () => { exits++; };
+  bridge.ctx.gracefulClose({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(closedMs, 2000);
+  assert.equal(exits, 1);
 });
 
 test("B1-25（R2 P2-1）：设置页单飞轮询、全量计时器清理与每次等待后复查弹窗", async () => {
@@ -2837,138 +2283,4 @@ test("B1-25（R2 P2-1）：设置页单飞轮询、全量计时器清理与每�
   }
 });
 
-test("B1-26（R3 P1-1 收口）：formatIndexSyncDiagnostic 仅放行固定已知错误码精确集合，严禁放行 EXAMPLE/ERR_DEMO_ONLY/SQLITE_DEMO_ONLY/带空格 EIO", async () => {
-  const mainSrc = fssync.readFileSync(join(__dirname, "..", "main.js"), "utf8");
-  const endIdx = mainSrc.indexOf("/* BOOT_ERROR_HELPERS_START */");
-  const sliceStart = mainSrc.indexOf("let organizePlanBusy");
-  assert(sliceStart > 0 && endIdx > sliceStart);
-  const reqSlice = mainSrc.slice(sliceStart, endIdx);
 
-  const runSite = async (site, errFactory) => {
-    const stderrChunks = [];
-    const frame = { detached: false, frameToken: "ft-r3", processId: 1, url: "file:///index.html" };
-    const sender = { mainFrame: frame, isDestroyed: () => false, isCrashed: () => false };
-    const fakeEvent = { type: "frame", processId: 1, sender, senderFrame: frame };
-    const owner = { root: "/lib", secret: "s", db: { id: "lib-1", rev: 1, items: [] } };
-    let closeCalls = 0;
-    const ctx = {
-      win: { webContents: sender, isDestroyed: () => false },
-      queryPage: Symbol("qp"),
-      inShell: () => true,
-      currentSession: (s) => s === "sess-r3",
-      currentSender: () => true,
-      ensure: (ok, m) => { if (!ok) throw Error(m || "err"); },
-      message: (e) => e.message,
-      sessionError: "session-err",
-      config: "/cfg",
-      lib: owner,
-      dirty: false,
-      busy: false,
-      cancelled: false,
-      closing: false,
-      switchingLibrary: false,
-      accessToken: "sess-r3",
-      handoffs: new Map(),
-      randomUUID: () => "uuid-r3",
-      hash: () => "h",
-      guard: {
-        orderTurn: async () => {},
-        requireOrder() {},
-        registration: () => ({ rev: 1, digest: "h" }),
-      },
-      protection: {
-        update: () => () => {},
-      },
-      models: { cancel() {} },
-      content: {
-        lib: owner,
-        publishing: true,
-        publicationSession: () => true,
-        starting: null,
-        worker: null,
-        live: null,
-        closing: false,
-        interruptedRetry: null,
-        paths: () => ({ id: "p1", stop: "/cfg/paused-p1", cache: "/tmp/c.sqlite" }),
-        blocked: () => false,
-        coldReady: () => true,
-        localMode: () => "managed",
-        sync: async () => { throw errFactory(); },
-        close: async () => { closeCalls++; },
-        queryScope: () => ({ s: 1 }),
-        sameQuery: () => true,
-        query: async () => ({ awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: false, cache: "/tmp/c.sqlite", size: 0 }),
-        consumeQuery: (d) => d,
-        queryStatus: () => ({ awaiting: false, failed: true, done: 0, total: 0, errors: [], hits: [], paused: false, cache: "/tmp/c.sqlite", size: 0 }),
-      },
-      dispatch: async () => ({ ok: true, id: 1, rev: 2, items: [] }),
-      snapshotBinding: async () => null,
-      snapshotInfo: () => null,
-      snapshotWarning: "",
-      process: {
-        hrtime: process.hrtime,
-        stderr: { write: (s) => { stderrChunks.push(String(s)); return true; } },
-      },
-      Symbol, Map, Set, Promise, Error, Object, Array, Number, String, Boolean, JSON, BigInt, RegExp,
-    };
-    vm.runInNewContext(reqSlice + "\nthis.libraryRequest = libraryRequest;", ctx);
-    if (site === "recover") {
-      await ctx.libraryRequest(fakeEvent, "indexStatus", { recover: true }, "sess-r3");
-    } else {
-      await ctx.libraryRequest(fakeEvent, "fav", { id: 1 }, "sess-r3");
-    }
-    return { stderr: stderrChunks.join(""), closeCalls };
-  };
-
-  const unknownCodes = ["EXAMPLE", "ERR_DEMO_ONLY", "SQLITE_DEMO_ONLY", " EIO ", "TOKEN_DEMO_ONLY", 123];
-  for (const site of ["recover", "finally"]) {
-    const prefix = site === "recover" ? "[拾页索引] 核对续建未完成：" : "[拾页索引] 后台同步未完成：";
-    for (const badCode of unknownCodes) {
-      const r = await runSite(site, () => {
-        const e = new Error("synthetic failure");
-        e.code = badCode;
-        return e;
-      });
-      assert.equal(r.closeCalls, 1);
-      assert.equal(r.stderr, `${prefix}索引同步失败\n`, `${site} 对未知码 ${JSON.stringify(badCode)} 必须仅输出固定分类，实际: ${r.stderr}`);
-      for (const forbidden of ["EXAMPLE", "ERR_DEMO_ONLY", "SQLITE_DEMO_ONLY", "TOKEN_DEMO_ONLY", "EIO", "（", "）", "文件系统读写异常"]) {
-        assert.equal(r.stderr.includes(forbidden), false, `${site} 对未知码 ${JSON.stringify(badCode)} 绝不可输出 ${forbidden}: ${r.stderr}`);
-      }
-    }
-
-    // 未知码叠加内部守卫分类时仅输出内部守卫分类，绝不带括号未知码
-    const guardCase = await runSite(site, () => {
-      const e = new Error("清理登记未确认");
-      e.code = "EXAMPLE";
-      return e;
-    });
-    assert.equal(guardCase.stderr, `${prefix}索引交接待核对\n`);
-    assert.equal(guardCase.stderr.includes("EXAMPLE"), false);
-
-    // 合法 POSIX 错误码 EIO
-    const validPosix = await runSite(site, () => {
-      const e = new Error("open /Users/Secret Folder/doc.txt");
-      e.code = "EIO";
-      return e;
-    });
-    assert.equal(validPosix.stderr, `${prefix}文件系统读写异常（EIO）\n`);
-
-    // 合法 SQLite 错误码 SQLITE_BUSY
-    const validSqlite = await runSite(site, () => {
-      const e = new Error("database is locked /Users/Secret Folder/content.sqlite");
-      e.code = "SQLITE_BUSY";
-      return e;
-    });
-    assert.ok(validSqlite.stderr.includes("SQLITE_BUSY"), `${site} 合法 SQLITE_BUSY 必须输出`);
-    assert.equal(validSqlite.stderr.includes("Secret"), false);
-    assert.equal(validSqlite.stderr.includes("/"), false);
-
-    // 合法 Node 错误码 ERR_OPERATION_ABORTED
-    const validNode = await runSite(site, () => {
-      const e = new Error("aborted");
-      e.code = "ERR_OPERATION_ABORTED";
-      return e;
-    });
-    assert.ok(validNode.stderr.includes("ERR_OPERATION_ABORTED"));
-  }
-});

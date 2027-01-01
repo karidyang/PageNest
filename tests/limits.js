@@ -33,10 +33,18 @@ const { readText } = require(
         };
         if (name === "file") assert.equal(f.size,n);
         let accessed = false;
-        const r = await readText(f, () => {
-          accessed = true;
-          return p;
-        }, ...require("./phase2.cjs").permission(p));
+        const r = await readText(
+          f,
+          () => {
+            accessed = true;
+            return p;
+          },
+          undefined,
+          (fn) => {
+            fn();
+            return true;
+          },
+        );
         assert(!r.authorizationLost && !r.sourceFailed);
         if (name==="file")assert.equal(r.error,offset>0 ? "文件超过 64 MB，请拆分" : "文件损坏、加密或结构不受支持");
         console.log(

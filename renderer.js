@@ -2164,6 +2164,26 @@ function buildPrivacyState(r, migration, elapsedMs) {
           const pct = safeTotal > 0 ? Math.min(100, Math.max(0, Math.round((safeDone * 100) / safeTotal))) : 0;
           const sec = Number.isFinite(elapsedMs) && elapsedMs >= 0 ? Math.max(0, Math.floor(elapsedMs / 1000)) : -1;
           const elStr = sec < 0 ? "" : (sec < 60 ? "已用 " + sec + " 秒" : "已用 " + Math.floor(sec / 60) + " 分 " + (sec % 60 < 10 ? "0" : "") + (sec % 60) + " 秒");
+          const curName =
+            r.current && typeof r.current.name === "string" && r.current.name.trim()
+              ? r.current.name.trim()
+              : "";
+          const curSec =
+            curName && Number.isFinite(r.current?.elapsedMs) && r.current.elapsedMs >= 0
+              ? Math.max(0, Math.floor(r.current.elapsedMs / 1000))
+              : -1;
+          const curElStr =
+            curSec < 0
+              ? ""
+              : curSec < 60
+                ? "已用 " + curSec + " 秒"
+                : "已用 " + Math.floor(curSec / 60) + " 分 " + (curSec % 60 < 10 ? "0" : "") + (curSec % 60) + " 秒";
+          const curHtml = curName
+            ? '<div class="privacy-progress-current" id="privacyProgressCurrent">当前正在处理：' +
+              esc(curName) +
+              (curElStr ? "（" + curElStr + "）" : "") +
+              "</div>"
+            : "";
           progressHtml =
             '<div class="privacy-progress" id="privacyProgress">' +
             '<div class="privacy-progress-meta">' +
@@ -2173,6 +2193,7 @@ function buildPrivacyState(r, migration, elapsedMs) {
             '<div class="privacy-progress-track" role="progressbar" aria-label="全文索引建立进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + pct + '">' +
             '<div class="privacy-progress-fill" style="width:' + pct + '%"></div>' +
             '</div>' +
+            curHtml +
             '<p class="small privacy-progress-tip">纯文本与文档会快速完成，扫描件与图片识别耗时较长，可继续正常使用应用</p>' +
             '</div>';
         }

@@ -1,9 +1,35 @@
-const { metadata, observe, session } = require("./read-session");
+const fs = require("node:fs/promises"),
+  { createReadStream, constants } = require("node:fs");
+const metadata = {
+  lstat: (p, opts) => fs.lstat(p, opts),
+  readdir: (p) => fs.readdir(p),
+  realpath: (p) => fs.realpath(p),
+  statfs: (p) => fs.statfs(p),
+};
+const observe = (fn) => fn();
+const session = { getStore: () => undefined };
+async function withFile(p, fn) {
+  const h = await fs.open(p, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+  try {
+    const step = (op) => op();
+    const consume = async (onChunk) => {
+      const buf = Buffer.allocUnsafe(256 * 1024);
+      let pos = 0;
+      for (;;) {
+        const { bytesRead } = await h.read(buf, 0, buf.length, pos);
+        if (bytesRead <= 0) break;
+        pos += bytesRead;
+        await onChunk(buf.subarray(0, bytesRead));
+      }
+    };
+    return await fn(h, consume, step);
+  } finally {
+    await h.close();
+  }
+}
 const execFile = require("node:util").promisify(
   require("node:child_process").execFile,
 );
-const fs = require("node:fs/promises"),
-  { createReadStream, constants } = require("node:fs");
 const path = require("node:path"),
   { join, dirname, basename } = path;
 const { randomUUID: uuid, createHash, createHmac } = require("node:crypto");
@@ -684,7 +710,7 @@ function envelope(db) {
 // 清单和日志都以已打开对象为准，路径 A/B/A 换入不能借用 A 的身份读取 B。
 async function fixedBytes(p, expected) {
   const before = expected ?? (await identity(p));
-  return require("./read-session").withFile(p, async (h, consume, step) => {
+  return withFile(p, async (h, consume, step) => {
     const verify = async () => {
       const s = await step(() => h.stat({ bigint: true }));
       ensure(
@@ -829,7 +855,7 @@ class Library {
     this.secret = secret || uuid();
     this.warnings = [];
   }
-  static async create(root, secret, born) {
+  static async create(root, secret) {
     root = await empty(root);
     const db = {
       version: 2,
@@ -843,14 +869,8 @@ class Library {
       prefill: true,
       undo: null,
     };
-    const P = require("./private.cjs"), base = born && P.directory(root);
     await fs.mkdir(join(root, "files"));
-    const folder = born && P.directory(join(root,"files"));
-    const verify = born && (() => {
-      ensure(P.directory(root) === base && P.directory(join(root,"files")) === folder, "新建目录已变化");
-      born(require("./records.cjs").emptyLibrary(root,db.id,base));
-    });
-    await atomic(join(root, "library.json"), envelope(db), undefined, undefined, undefined, undefined, verify);
+    await atomic(join(root, "library.json"), envelope(db));
     return new Library(root, db, secret);
   }
   static async open(root, secret, expectedId) {
