@@ -1,123 +1,137 @@
-const vm=require("node:vm"), assert=require("node:assert/strict");
-const {join}=require("node:path"), {readFileSync}=require("node:fs");
-module.exports=function channel(t, answer = async () => true, seed = true) {
+"use strict";
+
+const vm = require("node:vm");
+const fsSync = require("node:fs");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const { join, dirname, sep } = path;
+const { randomUUID, createHash } = require("node:crypto");
+
+module.exports = function channel(t, answer = async () => true, seed = true) {
   const { i, lib } = t;
-  if(seed)lib.secret = "synthetic";
-  if(seed)lib.db.items = [{ id: 1, files: [{ key: "k", name: "doc.txt" }] }];
-  const code = readFileSync(join(__dirname, "..", "main.js"), "utf8");
+  if (seed) lib.secret = "synthetic";
+  if (seed) lib.db.items = [{ id: 1, files: [{ key: "k", name: "doc.txt" }] }];
+  const code = fsSync.readFileSync(join(__dirname, "..", "main.js"), "utf8");
   const sender = {
-      mainFrame: { processId: 51, frameToken: "frame-a", url: "file:///app/index.html",
-        isDestroyed: () => false, detached: false },
-      send() {},
-      isCrashed: () => false,
+    mainFrame: {
+      processId: 51,
+      frameToken: "frame-a",
+      url: "file:///app/index.html",
       isDestroyed: () => false,
+      detached: false,
     },
-    event = { sender, senderFrame: sender.mainFrame, processId: 51, type: "frame" },
-    handlers = {},
-    listeners = {};
-  const row = {
-    root: lib.root,
-    secret: lib.secret,
-    identity: "3:4:5",
-    checksum: require("../chunks").hash(lib.db),
-    rev: lib.db.rev,
+    send() {},
+    isCrashed: () => false,
+    isDestroyed: () => false,
   };
-  // 主侧切片启动时会绑定本模块，不能让另一窗口借用本案的持有。
-  const owner = {}, bound = new Set();
-  function binder(kind) {
-    return (m, functions) => {
-      assert(m === owner && !bound.has(kind) && Object.isFrozen(functions));
-      bound.add(kind);
-    };
-  }
+  const event = { sender, senderFrame: sender.mainFrame, processId: 51, type: "frame" };
+  const handlers = {};
+  const listeners = {};
+  const libraryMod = require("../library");
   const ctx = {
-    module: owner, join, __dirname: "/app", process: { hrtime: process.hrtime },
-    Buffer, structuredClone, randomUUID: require("node:crypto").randomUUID,
+    __dirname: "/app",
+    path,
+    join,
+    dirname,
+    sep,
+    fsSync,
+    fs,
+    randomUUID,
+    createHash,
+    hash: require("../chunks").hash,
+    ...libraryMod,
+    organizeTemplates: require("../organize-templates"),
+    organizeEngine: require("../organize-engine"),
+    organizeAi: require("../organize-ai"),
+    organizeAiTokens: new (require("../organize-ai").OrganizeAiTokenStore)(),
+    abortOrganizePlan() {},
+    prepareAttachments: require("../ai-content").prepareAttachments,
+    detect: async () => ({}),
+    validate: () => ({}),
+    ModelError: require("../providers").ModelError,
     require(id) {
-      if (id === "./order-install.cjs") return { bindMain: binder("order") };
-      if (id === "./cleanup-inventory.cjs") return Object.freeze({});
-      if (id === "./rebuild-action.cjs") return require("../rebuild-action.cjs");
       if (id === "node:url") return require(id);
-      throw Error(id);
+      return require(id.startsWith("./") ? join("..", id) : id);
+    },
+    app: { getPath: () => join(i.profile, "tmp"), quit() { ctx._appQuitCalls = (ctx._appQuitCalls || 0) + 1; } },
+    dialog: {
+      showOpenDialog: async () => ({ filePaths: [] }),
+      showSaveDialog: async () => ({}),
+      showMessageBox: async () => ({ response: (await answer()) ? 1 : 0 }),
+    },
+    shell: { showItemInFolder() {}, openPath: async () => "" },
+    win: {
+      webContents: sender,
+      isDestroyed: () => false,
+      close() { ctx._winCloseCalls = (ctx._winCloseCalls || 0) + 1; },
     },
     lib,
     content: i,
     config: i.profile,
-    busy: false,
-    dirty: false,
-    cancelled: false,
+    models: { config: { mode: "off", cli: {} }, view: () => ({}), cancel() {}, run: async () => true, save: async () => ({}) },
+    selectedCLI: null,
     accessToken: "t",
+    dirty: false,
+    draftGeneration: 0,
+    busy: false,
+    organizePlanBusy: false,
+    cancelled: false,
+    closing: false,
+    allowClose: false,
+    quitDecision: null,
+    quitGeneration: 0,
+    pendingQuitIntent: false,
+    switchingLibrary: false,
+    chosen: null,
+    defaultPath: join(i.profile, "default-lib"),
     tickets: new Map(),
-    hash: require("../chunks").hash,
-    win: { webContents: sender, isDestroyed: () => false },
-    ensure: (ok, m) => {
-      if (!ok) throw Error(m);
-    },
-    message: (e) => e.message,
-    protection: {
-      load: async () => ({ roots: { A: row } }),
-      rootId: async () => "3:4:5",
-      update(index, owner, current) {
-        const before = owner.db, secret = owner.secret, root = owner.root;
-        assert(current() && index.lib === owner);
-        let used = false;
-        return () => {
-          assert(!used && current() && owner.db !== before && owner.db.id === before.id &&
-            owner.db.rev === before.rev + 1 && owner.root === root && owner.secret === secret);
-          used = true;
-          row.rev = owner.db.rev;
-          row.checksum = ctx.hash(owner.db);
-        };
-      }, firstClear() {}, takeRelocation: () => false, takeUpgrade: () => false,
-    },
-    guard: {
-      orderTurn: require("../guard").orderTurn,
-      requireOrder(p) { assert.equal(p, i.profile); }, bindMain: binder("guard"), manifest: () => true, bytes: () => Buffer.from("old"),
-      prepareStop(scope, intent) {
-        assert(intent.early && intent.current());
-        return () => t.guard.block(scope, intent);
-      },
-      registration(p, owner) {
-        assert(p === i.profile && owner === ctx.lib && owner.root === row.root && owner.db.rev === row.rev && owner.secret === row.secret && ctx.hash(owner.db)===row.checksum);
-        return { rev: row.rev, digest:ctx.hash(owner.db) };
-      },
-      local: t.guard.local,
-    },
+    rebuildTokens: new Map(),
     confirm: answer,
-    models: { cancel() {}, run: async () => true },
-    ModelError: Error,
     ipcMain: {
       handle: (k, f) => (handlers[k] = f),
       on: (k, f) => (listeners[k] = f),
     },
+    Buffer,
+    process,
+    console,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Error,
+    Map,
+    Set,
+    Symbol,
+    URL,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    BigInt,
+    Date,
+    Math,
+    RegExp,
+    Uint8Array,
+    AbortController,
   };
-  // 当前预览由 ContentIndex 在最后一次持有中读取，故两侧应看到同一读取故障。
-  const priorBytes = t.guard.bytes;
-  if (priorBytes) {
-    ctx.guard.bytes = priorBytes;
-    t.guard.bytes = (...args) => ctx.guard.bytes(...args);
-  }
-  vm.runInNewContext(
-    code.slice(
-      code.indexOf("function activeFile("),
-      code.indexOf("app.commandLine.appendSwitch"),
-    ),
-    ctx,
-  );
+
+  const startIdx = code.indexOf('const sessionError =');
+  const endIdx = code.indexOf("app.commandLine.appendSwitch");
+  vm.runInNewContext(code.slice(startIdx, endIdx), ctx);
+
   return {
     ctx,
-    async rebuild(session = ctx.accessToken) {
+    async rebuild(session = ctx.accessToken, intent = "rebuild") {
       const entry = "settingsRebuild";
-      const request = await handlers["local-rebuild-prepare"](event,entry,session);
-      if (!request) return {error:"重建准备失败"};
-      return handlers["local-rebuild-activate"](event,entry,session,request,"338/e5175");
+      const request = await handlers["local-rebuild-prepare"](event, entry, session, intent);
+      if (!request) return { error: "重建准备失败" };
+      return handlers["local-rebuild-activate"](event, entry, session, request, "338/e5175", intent);
     },
-    row,
     raw: (name, cmd, arg, session) => handlers[name](event, cmd, arg, session),
     signal: (name, ...args) => listeners[name](event, ...args),
     call: (cmd, arg) => handlers.library(event, cmd, arg, ctx.accessToken),
     model: (cmd, arg) => handlers.models(event, cmd, arg, ctx.accessToken),
-    suggest: () =>
-      handlers.models(event, "suggest", { includeText: true }, ctx.accessToken),
+    suggest: () => handlers.models(event, "suggest", { includeText: true }, ctx.accessToken),
   };
-}
+};

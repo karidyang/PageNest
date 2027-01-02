@@ -59,7 +59,7 @@ const fs = require("node:fs/promises"),
       files: paths,
     });
     await fs.mkdir(profile);
-    await require("../protection").bind(profile, lib);
+    await require("./registry-helper.cjs").bindRegistry(profile, lib);
     await atomic(join(profile, "models.json"), {
       mode: "api",
       api: {

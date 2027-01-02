@@ -1,6 +1,12 @@
 const { cli, ModelError, check } = require("./model-cli");
 const { redact } = require("./ai-content");
 const { cliNetwork, proxyConfig } = require("./cli-proxy");
+const {
+  TREE_SYSTEM_PROMPT,
+  CLASSIFY_SYSTEM_PROMPT,
+  validateOrganizeTreeResponse,
+  validateOrganizeClassifyResponse,
+} = require("./organize-ai");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { atomic } = require("./library");
@@ -235,6 +241,50 @@ async function generate(mode, c, key, input, signal, authorize) {
     summary: v.summary,
   };
 }
+async function generateStructured(
+  mode,
+  c,
+  key,
+  systemPrompt,
+  input,
+  validator,
+  signal,
+  authorize,
+) {
+  const messages = [
+    { role: "system", content: systemPrompt },
+    { role: "user", content: JSON.stringify(input) },
+  ];
+  let output;
+  if (mode === "cli") {
+    output = await cli(
+      c,
+      systemPrompt + "\n" + messages[1].content,
+      signal,
+      authorize,
+    );
+  } else {
+    const local = mode === "ollama";
+    const r = await request(
+      c.url + (local ? "/api/chat" : "/chat/completions"),
+      {
+        model: c.model,
+        messages,
+        stream: false,
+        ...(local ? { format: "json" } : {}),
+      },
+      key,
+      signal,
+      authorize,
+    );
+    output = local ? r?.message?.content : r?.choices?.[0]?.message?.content;
+  }
+  check(
+    typeof output === "string" && (!key || !output.includes(key)),
+    "模型响应内容异常",
+  );
+  return validator(output, { secretKey: key });
+}
 class Providers {
   constructor(
     file,
@@ -430,6 +480,128 @@ class Providers {
       clearTimeout(timer);
       if (this.active === ctl) this.active = null;
     }
+  }
+  async _runOrganize(systemPrompt, payloadObj, validator, opts = {}) {
+    check(!this.writing, "正在保存设置");
+    // 硬守卫：关闭模型或缺少显式单次授权时 fail-closed，0 HTTP / 0 CLI。
+    check(opts && opts.authorized === true, "缺少单次外发授权，本次未发送");
+    const { mode, cipher } = this.config;
+    check(mode !== "off", "模型已关闭");
+    if (opts.signal?.aborted) throw new ModelError("已取消");
+
+    this.cancel();
+    const ctl = (this.active = new AbortController());
+    let expired = false,
+      network,
+      onExternalAbort;
+    if (opts.signal) {
+      onExternalAbort = () => ctl.abort();
+      opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const timeoutMs =
+      Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+        ? opts.timeoutMs
+        : this.timeout;
+    const timer = setTimeout(() => {
+      expired = true;
+      ctl.abort();
+    }, timeoutMs);
+    try {
+      let key = "";
+      if (mode === "api") {
+        try {
+          key = cipher
+            ? this.storage.decryptString(Buffer.from(cipher, "base64"))
+            : this.key;
+        } catch {
+          throw new ModelError("系统无法解密，请重新填写密钥");
+        }
+      }
+      check(
+        !key || !JSON.stringify(payloadObj).includes(key),
+        "资料包含当前接口密钥，已停止发送",
+      );
+      const c = this.config[mode];
+      if (mode === "cli" && c.adapter !== "custom") {
+        network = await cliNetwork(c, this.resolveProxy, ctl.signal);
+      }
+      const authorize = () =>
+        check(
+          opts.authorized === true && !ctl.signal.aborted,
+          "外发授权已失效，本次未发送",
+        );
+      authorize();
+      ctl.signal.throwIfAborted();
+      const result = await generateStructured(
+        mode,
+        network ? { ...c, network } : c,
+        key,
+        systemPrompt,
+        payloadObj,
+        validator,
+        ctl.signal,
+        authorize,
+      );
+      ctl.signal.throwIfAborted();
+      return {
+        ...result,
+        ...(network ? { network: network.label } : {}),
+      };
+    } catch (e) {
+      if (ctl.signal.aborted) {
+        throw new ModelError(
+          expired
+            ? network
+              ? "请求超时（" + network.label + "），请检查网络和代理设置"
+              : "请求超时"
+            : "已取消",
+        );
+      }
+      if (e instanceof ModelError) throw e;
+      throw new ModelError("连接失败，请检查服务地址、网络或程序权限");
+    } finally {
+      clearTimeout(timer);
+      if (opts.signal && onExternalAbort) {
+        opts.signal.removeEventListener("abort", onExternalAbort);
+      }
+      if (this.active === ctl) this.active = null;
+    }
+  }
+  async organizeTree(preview, opts = {}) {
+    check(
+      preview &&
+        preview.payload &&
+        Array.isArray(preview.existingFolderIds),
+      "缺少整理结构预览",
+    );
+    return this._runOrganize(
+      TREE_SYSTEM_PROMPT,
+      preview.payload,
+      (raw, vOpts) =>
+        validateOrganizeTreeResponse(raw, preview.existingFolderIds, vOpts),
+      opts,
+    );
+  }
+  async organizeClassify(batchPreview, opts = {}) {
+    check(
+      batchPreview &&
+        batchPreview.payload &&
+        Array.isArray(batchPreview.itemIds) &&
+        Array.isArray(batchPreview.candidateIds),
+      "缺少整理分类批次预览",
+    );
+    return this._runOrganize(
+      CLASSIFY_SYSTEM_PROMPT,
+      batchPreview.payload,
+      (raw, vOpts) =>
+        validateOrganizeClassifyResponse(
+          raw,
+          batchPreview.itemIds,
+          batchPreview.candidateIds,
+          vOpts,
+        ),
+      opts,
+    );
   }
 }
 module.exports = { Providers, ModelError, validate };

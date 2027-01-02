@@ -1,9 +1,35 @@
-const { metadata, observe, session } = require("./read-session");
+const fs = require("node:fs/promises"),
+  { createReadStream, constants } = require("node:fs");
+const metadata = {
+  lstat: (p, opts) => fs.lstat(p, opts),
+  readdir: (p) => fs.readdir(p),
+  realpath: (p) => fs.realpath(p),
+  statfs: (p) => fs.statfs(p),
+};
+const observe = (fn) => fn();
+const session = { getStore: () => undefined };
+async function withFile(p, fn) {
+  const h = await fs.open(p, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
+  try {
+    const step = (op) => op();
+    const consume = async (onChunk) => {
+      const buf = Buffer.allocUnsafe(256 * 1024);
+      let pos = 0;
+      for (;;) {
+        const { bytesRead } = await h.read(buf, 0, buf.length, pos);
+        if (bytesRead <= 0) break;
+        pos += bytesRead;
+        await onChunk(buf.subarray(0, bytesRead));
+      }
+    };
+    return await fn(h, consume, step);
+  } finally {
+    await h.close();
+  }
+}
 const execFile = require("node:util").promisify(
   require("node:child_process").execFile,
 );
-const fs = require("node:fs/promises"),
-  { createReadStream, constants } = require("node:fs");
 const path = require("node:path"),
   { join, dirname, basename } = path;
 const { randomUUID: uuid, createHash, createHmac } = require("node:crypto");
@@ -591,20 +617,100 @@ function validate(db) {
       );
     }
   }
-  if (db.undo)
+  if (db.undo) {
     ensure(
       Number.isInteger(db.undo.count) && Array.isArray(db.undo.moves),
       "撤销记录错误",
     );
+    if (db.undo.kind === "auto-organize") {
+      const org = db.undo.organize;
+      const validCreatedFolder = (cf) =>
+        Boolean(
+          cf &&
+            typeof cf === "object" &&
+            !Array.isArray(cf) &&
+            Number.isSafeInteger(cf.id) &&
+            cf.id > 0 &&
+            safeName(cf.n) &&
+            Number.isInteger(cf.p) &&
+            cf.p >= 0 &&
+            cf.p < db.projects.length &&
+            Number.isSafeInteger(cf.parent) &&
+            cf.parent >= 0,
+        );
+      const validFileLog = (fl) =>
+        Boolean(
+          fl &&
+            typeof fl === "object" &&
+            !Array.isArray(fl) &&
+            validId(fl.beforeKey) &&
+            validId(fl.afterKey) &&
+            safeName(fl.beforeName) &&
+            safeName(fl.afterName) &&
+            typeof fl.hash === "string" &&
+            /^[0-9a-f]{64}$/.test(fl.hash) &&
+            (fl.original === undefined || safeName(fl.original)),
+        );
+      const validItemLog = (it) =>
+        Boolean(
+          it &&
+            typeof it === "object" &&
+            !Array.isArray(it) &&
+            Number.isSafeInteger(it.id) &&
+            it.id > 0 &&
+            Number.isSafeInteger(it.beforeMoveRev) &&
+            it.beforeMoveRev >= 0 &&
+            Number.isSafeInteger(it.afterMoveRev) &&
+            it.afterMoveRev >= 0 &&
+            Number.isInteger(it.beforeP) &&
+            it.beforeP >= -1 &&
+            it.beforeP < db.projects.length &&
+            Number.isSafeInteger(it.beforeDir) &&
+            it.beforeDir >= 0 &&
+            Number.isInteger(it.afterP) &&
+            it.afterP >= 0 &&
+            it.afterP < db.projects.length &&
+            Number.isSafeInteger(it.afterDir) &&
+            it.afterDir >= 0 &&
+            typeof it.beforeTitle === "string" &&
+            typeof it.afterTitle === "string" &&
+            Number.isSafeInteger(it.beforeUpdated) &&
+            Number.isSafeInteger(it.afterUpdated) &&
+            Array.isArray(it.files) &&
+            it.files.every(validFileLog),
+        );
+      ensure(
+        org &&
+          typeof org === "object" &&
+          !Array.isArray(org) &&
+          Number.isInteger(org.projectIndex) &&
+          org.projectIndex >= 0 &&
+          org.projectIndex < db.projects.length &&
+          Array.isArray(org.createdFolders) &&
+          org.createdFolders.every(validCreatedFolder) &&
+          Array.isArray(org.items) &&
+          org.items.every(validItemLog),
+        "智能整理撤销记录错误",
+      );
+    }
+  }
 }
 function envelope(db) {
+  if (
+    db?.undo?.kind === "auto-organize" &&
+    db.undo.organize &&
+    db.undo.organize.projectName !== undefined &&
+    typeof db.undo.organize.projectName !== "string"
+  ) {
+    db.undo.organize.projectName = "";
+  }
   validate(db);
   return { db, checksum: hash(JSON.stringify(db)) };
 }
 // 清单和日志都以已打开对象为准，路径 A/B/A 换入不能借用 A 的身份读取 B。
 async function fixedBytes(p, expected) {
   const before = expected ?? (await identity(p));
-  return require("./read-session").withFile(p, async (h, consume, step) => {
+  return withFile(p, async (h, consume, step) => {
     const verify = async () => {
       const s = await step(() => h.stat({ bigint: true }));
       ensure(
@@ -749,7 +855,7 @@ class Library {
     this.secret = secret || uuid();
     this.warnings = [];
   }
-  static async create(root, secret, born) {
+  static async create(root, secret) {
     root = await empty(root);
     const db = {
       version: 2,
@@ -763,14 +869,8 @@ class Library {
       prefill: true,
       undo: null,
     };
-    const P = require("./private.cjs"), base = born && P.directory(root);
     await fs.mkdir(join(root, "files"));
-    const folder = born && P.directory(join(root,"files"));
-    const verify = born && (() => {
-      ensure(P.directory(root) === base && P.directory(join(root,"files")) === folder, "新建目录已变化");
-      born(require("./records.cjs").emptyLibrary(root,db.id,base));
-    });
-    await atomic(join(root, "library.json"), envelope(db), undefined, undefined, undefined, undefined, verify);
+    await atomic(join(root, "library.json"), envelope(db));
     return new Library(root, db, secret);
   }
   static async open(root, secret, expectedId) {
@@ -1078,12 +1178,28 @@ class Library {
         const p = await this.file(f);
         if (await exists(p)) {
           // 进程外中断时来源可能已被移走，不能删除可能是唯一副本的暂存内容。
-          const origin = f.pending || f.copySource;
-          const uncertain =
-            afterCrash &&
-            (!origin ||
-              f.signature !== this.sign({ ...f, pending: origin }) ||
-              (await identity(origin.source).catch(() => null)) !== origin.id);
+          let uncertain = false;
+          if (afterCrash) {
+            if (f.copyOf && typeof f.hash === "string") {
+              // 内部 CoW 重命名暂存件：核实原件仍在当前清单且磁盘 SHA-256 完整无损，可零残留删除暂存副本。
+              const orig = allFiles(this.db).find(
+                (a) => a.key === f.copyOf && a.hash === f.hash,
+              );
+              const origIntact = orig
+                ? await this.verify(orig).then(
+                    () => true,
+                    () => false,
+                  )
+                : false;
+              uncertain = !origIntact;
+            } else {
+              const origin = f.pending || f.copySource;
+              uncertain =
+                !origin ||
+                f.signature !== this.sign({ ...f, pending: origin }) ||
+                (await identity(origin.source).catch(() => null)) !== origin.id;
+            }
+          }
           if (uncertain) {
             const dir = await fs.mkdtemp(join(this.root, "待核对-"));
             await fs.rename(p, join(dir, f.name));
@@ -1343,7 +1459,7 @@ class Library {
         anchors,
         digest: hash(JSON.stringify(merged)),
       };
-      if (db.undo) {
+      if (db.undo && db.undo.kind !== "auto-organize") {
         const moves = db.undo.moves.filter((m) => chosen.has(m.id));
         if (moves.length)
           group.archive = { batch: db.undo.batch, at: db.undo.at, moves };
@@ -1443,7 +1559,7 @@ class Library {
         digests: rows.map((x) => hash(JSON.stringify(x))),
       });
       // 原归档撤销不能只搬走拆分后的第一条。
-      if (db.undo) {
+      if (db.undo && db.undo.kind !== "auto-organize") {
         const { batch, at, moves } = db.undo;
         const index = moves.findIndex((m) => m.id === id);
         if (index !== -1)
@@ -1680,6 +1796,759 @@ class Library {
 
     await lib.backup(target, true, space);
     return Library.open(target);
+  }
+  async copyIndependent(src, dest, expectedHash, progress) {
+    // 严禁跟随符号链接或硬链接：先以 O_RDONLY | O_NOFOLLOW 打开源句柄并核验普通文件且 nlink === 1n。
+    const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+    const hSrc = await fs.open(src, constants.O_RDONLY | noFollow);
+    let cloned = false;
+    try {
+      const srcSt = await hSrc.stat({ bigint: true });
+      ensure(srcSt.isFile() && srcSt.nlink === 1n, "源附件类型或链接数异常");
+      const sameStamp = (a, b) =>
+        a.dev === b.dev &&
+        a.ino === b.ino &&
+        a.size === b.size &&
+        a.mtimeNs === b.mtimeNs &&
+        a.ctimeNs === b.ctimeNs;
+
+      if (typeof constants.COPYFILE_FICLONE === "number") {
+        try {
+          const beforeLstat = await fs.lstat(src, { bigint: true });
+          ensure(
+            beforeLstat.isFile() && beforeLstat.nlink === 1n && sameStamp(beforeLstat, srcSt),
+            "源附件在复制前发生变化",
+          );
+          await fs.copyFile(
+            src,
+            dest,
+            constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
+          );
+          const afterLstat = await fs.lstat(src, { bigint: true });
+          ensure(
+            afterLstat.isFile() && afterLstat.nlink === 1n && sameStamp(afterLstat, srcSt),
+            "源附件在克隆期间发生变化",
+          );
+          if (process.platform !== "win32") await fs.chmod(dest, 0o600);
+          const hDest = await fs.open(dest, constants.O_RDWR | noFollow);
+          try {
+            const dstSt = await hDest.stat({ bigint: true });
+            ensure(dstSt.isFile() && dstSt.nlink === 1n, "复制实体链接数异常");
+            await hDest.sync();
+          } finally {
+            await hDest.close();
+          }
+          const actualHash = await stream(dest);
+          ensure(actualHash === expectedHash, "克隆附件校验失败");
+          cloned = true;
+          progress?.(Number(srcSt.size));
+        } catch (err) {
+          if (err && err.code === "EEXIST") throw err;
+          await fs.unlink(dest).catch(() => {});
+        }
+      }
+      if (!cloned) {
+        // 回退流复制直接从已持有的 O_NOFOLLOW 源句柄读取，并独占不跟随创建目标文件。
+        const hDest = await fs.open(
+          dest,
+          constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | noFollow,
+          0o600,
+        );
+        try {
+          const h = createHash("sha256");
+          const buf = Buffer.allocUnsafe(262144);
+          let offset = 0;
+          let copied = 0;
+          for (;;) {
+            const { bytesRead } = await hSrc.read(buf, 0, buf.length, offset);
+            if (!bytesRead) break;
+            const slice = buf.subarray(0, bytesRead);
+            h.update(slice);
+            let written = 0;
+            while (written < bytesRead) {
+              const r = await hDest.write(slice, written, bytesRead - written);
+              written += r.bytesWritten;
+            }
+            offset += bytesRead;
+            copied += bytesRead;
+            progress?.(copied);
+          }
+          await hDest.sync();
+          const dstSt = await hDest.stat({ bigint: true });
+          ensure(dstSt.isFile() && dstSt.nlink === 1n, "复制实体链接数异常");
+          const actualHash = h.digest("hex");
+          ensure(actualHash === expectedHash, "复制附件校验失败");
+        } catch (err) {
+          await fs.unlink(dest).catch(() => {});
+          throw err;
+        } finally {
+          await hDest.close();
+        }
+      }
+    } finally {
+      await hSrc.close();
+    }
+  }
+  async applyAutoOrganize(plan, opts = {}) {
+    await this.check();
+    if (this.db.stage) await this.clearStage(false);
+    if (this.db.garbage) await this.sweep();
+    ensure(plan && typeof plan === "object", "整理方案无效");
+    const { projectIndex } = plan;
+    ensure(
+      Number.isInteger(projectIndex) && !!this.db.projects[projectIndex],
+      "目标项目不存在",
+    );
+    const rawItems = Array.isArray(plan.items) ? plan.items : [];
+    ensure(rawItems.length > 0, "没有可执行的整理条目");
+    const seenIds = new Set();
+    for (const entry of rawItems) {
+      ensure(
+        Number.isSafeInteger(entry?.id) && !seenIds.has(entry.id),
+        "整理条目重复或无效",
+      );
+      seenIds.add(entry.id);
+    }
+
+    const rawFolders = Array.isArray(plan.foldersToCreate)
+      ? plan.foldersToCreate
+      : [];
+    const folderSpecBySlot = new Map();
+    for (const fsSpec of rawFolders) {
+      ensure(
+        typeof fsSpec?.slotId === "string" &&
+          fsSpec.slotId &&
+          !folderSpecBySlot.has(fsSpec.slotId),
+        "新建目录槽位无效或重复",
+      );
+      const fname = String(fsSpec.name || "").normalize("NFC").trim();
+      ensure(safeName(fname) && fname.length <= 48, "新建目录名称无效：" + fname);
+      folderSpecBySlot.set(fsSpec.slotId, {
+        slotId: fsSpec.slotId,
+        name: fname,
+        parentSlotId: fsSpec.parentSlotId || null,
+        parentExistingFolderId: Number.isSafeInteger(fsSpec.parentExistingFolderId)
+          ? fsSpec.parentExistingFolderId
+          : 0,
+      });
+    }
+
+    // 仅按需创建实际有条目落入的目录（及其祖先）
+    const neededSlotIds = new Set();
+    for (const entry of rawItems) {
+      if (entry.targetSlotId) {
+        ensure(folderSpecBySlot.has(entry.targetSlotId), "目标新建目录不存在");
+        let cur = folderSpecBySlot.get(entry.targetSlotId);
+        const guardChain = new Set();
+        while (cur) {
+          ensure(!guardChain.has(cur.slotId), "新建目录存在循环父子关系");
+          guardChain.add(cur.slotId);
+          neededSlotIds.add(cur.slotId);
+          if (cur.parentSlotId) {
+            ensure(folderSpecBySlot.has(cur.parentSlotId), "父级新建目录缺失");
+            cur = folderSpecBySlot.get(cur.parentSlotId);
+          } else {
+            ensure(
+              validDest(this.db, projectIndex, cur.parentExistingFolderId),
+              "父级目录无效",
+            );
+            cur = null;
+          }
+        }
+      }
+    }
+    const orderedFoldersToCreate = [];
+    for (const spec of folderSpecBySlot.values()) {
+      if (neededSlotIds.has(spec.slotId)) orderedFoldersToCreate.push(spec);
+    }
+    // 验证拓扑顺序与同级去重
+    const createdSlotOrder = new Set();
+    const siblingNames = new Set();
+    for (const spec of orderedFoldersToCreate) {
+      if (spec.parentSlotId) {
+        ensure(createdSlotOrder.has(spec.parentSlotId), "新建目录必须父先子后");
+      }
+      const parentKey = spec.parentSlotId
+        ? "slot:" + spec.parentSlotId
+        : "dir:" + spec.parentExistingFolderId;
+      const normName = spec.name.normalize("NFC").toLowerCase();
+      ensure(
+        !siblingNames.has(parentKey + "|" + normName),
+        "同级新建目录名称冲突：" + spec.name,
+      );
+      siblingNames.add(parentKey + "|" + normName);
+      if (!spec.parentSlotId) {
+        ensure(
+          !this.db.folders.some(
+            (f) =>
+              f.p === projectIndex &&
+              f.parent === spec.parentExistingFolderId &&
+              f.n.normalize("NFC").toLowerCase() === normName,
+          ),
+          "目标位置已存在同名目录：" + spec.name,
+        );
+      }
+      createdSlotOrder.add(spec.slotId);
+    }
+
+    const byId = new Map(this.db.items.map((r) => [r.id, r]));
+    const validatedEntries = [];
+    const renames = [];
+
+    for (const entry of rawItems) {
+      const r = byId.get(entry.id);
+      ensure(r && !r.deleted, "资料不存在或已移入回收站");
+      ensure(r.p === projectIndex, "仅允许整理指定项目内的资料");
+      ensure(
+        (r.moveRev || 0) === entry.moveRev,
+        "资料位置已变化，请重新生成整理预览",
+      );
+      const targetSlotId = entry.targetSlotId || null;
+      const targetDir = targetSlotId
+        ? 0
+        : Number.isSafeInteger(entry.targetDir)
+          ? entry.targetDir
+          : r.dir || 0;
+      if (!targetSlotId) {
+        ensure(validDest(this.db, projectIndex, targetDir), "目标目录无效");
+      }
+      const afterTitle =
+        typeof entry.afterTitle === "string" && entry.afterTitle.trim()
+          ? entry.afterTitle.normalize("NFC").trim()
+          : r.title;
+      ensure(afterTitle.length >= 1 && afterTitle.length <= 100, "标题长度无效");
+
+      const renameReqByKey = new Map();
+      for (const fr of entry.files || []) {
+        if (!fr || typeof fr.key !== "string") continue;
+        ensure(!renameReqByKey.has(fr.key), "同一附件重复指定改名");
+        renameReqByKey.set(fr.key, String(fr.afterName || "").normalize("NFC"));
+      }
+
+      const fileActions = [];
+      for (const f of r.files) {
+        const reqName = renameReqByKey.has(f.key) ? renameReqByKey.get(f.key) : f.name;
+        const willRename = reqName !== f.name;
+        if (willRename) {
+          ensure(!f.pending, "存在待核对原件，禁止重命名磁盘文件：" + f.name);
+          ensure(safeName(reqName), "新文件名无效：" + reqName);
+          ensure(
+            path.extname(reqName).toLowerCase() === path.extname(f.name).toLowerCase(),
+            "禁止修改文件扩展名：" + f.name,
+          );
+          await this.verify(f);
+          const newFile = {
+            key: uuid(),
+            name: reqName,
+            original: f.original,
+            size: f.size,
+            hash: f.hash,
+            ...(f.content !== undefined ? { content: f.content } : {}),
+          };
+          const task = { itemId: r.id, oldFile: f, newFile };
+          renames.push(task);
+          fileActions.push({ oldFile: f, newFile, renamed: true });
+        } else {
+          fileActions.push({ oldFile: f, newFile: f, renamed: false });
+        }
+      }
+
+      // 校验条目内有实际变动（目录、标题或磁盘文件名至少一项变更）
+      const dirChanged = !!targetSlotId || targetDir !== (r.dir || 0);
+      const titleChanged = afterTitle !== r.title;
+      const fileChanged = fileActions.some((a) => a.renamed);
+      if (!dirChanged && !titleChanged && !fileChanged) continue;
+
+      validatedEntries.push({
+        r,
+        targetSlotId,
+        targetDir,
+        afterTitle,
+        fileActions,
+      });
+    }
+
+    ensure(validatedEntries.length > 0, "没有需要应用的目录或名称变更");
+
+    // 批后完整命名空间冲突检测（天然支持 A↔B 互换、循环轮换与仅改大小写）
+    const entryById = new Map(validatedEntries.map((v) => [v.r.id, v]));
+    const postSlots = new Set();
+    for (const r of this.db.items) {
+      if (r.deleted) continue;
+      const v = entryById.get(r.id);
+      if (!v) {
+        const dirKey = `${r.p}|dir:${r.dir || 0}`;
+        for (const f of r.files) {
+          postSlots.add(`${dirKey}|${f.name.normalize("NFC").toLowerCase()}`);
+        }
+      } else {
+        const dirKey = v.targetSlotId
+          ? `${projectIndex}|slot:${v.targetSlotId}`
+          : `${projectIndex}|dir:${v.targetDir}`;
+        const intra = new Set();
+        for (const fa of v.fileActions) {
+          const norm = fa.newFile.name.normalize("NFC").toLowerCase();
+          ensure(!intra.has(norm), "组合资料内部存在同名附件冲突：" + fa.newFile.name);
+          intra.add(norm);
+          const slot = `${dirKey}|${norm}`;
+          ensure(!postSlots.has(slot), "目标目录存在同名文件冲突：" + fa.newFile.name);
+          postSlots.add(slot);
+        }
+      }
+    }
+
+    // 仅实际保留的条目进入 renames
+    const activeItemIds = new Set(validatedEntries.map((v) => v.r.id));
+    const activeRenames = renames.filter((x) => activeItemIds.has(x.itemId));
+
+    if (activeRenames.length) {
+      const neededBytes = activeRenames.reduce((acc, x) => acc + x.oldFile.size, 0);
+      ensure(
+        (await free(this.root)) > neededBytes + 1048576,
+        "空间不足，请释放空间或更改位置",
+      );
+      await this.commit((db) => {
+        db.stage = activeRenames.map((x) => ({
+          key: x.newFile.key,
+          name: x.newFile.name,
+          copyOf: x.oldFile.key,
+          hash: x.oldFile.hash,
+        }));
+      }, savePreparation);
+      if (opts.onCommit) await opts.onCommit("stage", this.db);
+    }
+
+    const batch = uuid();
+    let createdFolders = [];
+    let movedCount = 0;
+    let renamedCount = 0;
+
+    try {
+      for (let i = 0; i < activeRenames.length; i++) {
+        const x = activeRenames[i];
+        if (opts.isCancelled?.()) throw Error("已取消整理");
+        const src = await this.verify(x.oldFile);
+        const dest = await this.file(x.newFile, true);
+        if (opts.copyFileFn) {
+          await opts.copyFileFn(src, dest, x.oldFile, x.newFile);
+        } else {
+          await this.copyIndependent(src, dest, x.oldFile.hash, (n) =>
+            opts.progress?.(x.newFile.name, n, x.oldFile.size, i + 1, activeRenames.length),
+          );
+        }
+        await this.verify(x.newFile);
+        await syncDir(dirname(dest));
+      }
+      if (activeRenames.length) {
+        await syncDir(join(this.root, "files"));
+        for (const x of activeRenames) {
+          await this.verify(x.newFile);
+          await this.verify(x.oldFile);
+        }
+      }
+
+      const now = Date.now();
+      await this.commit((db) => {
+        delete db.stage;
+        for (const group of db.splitHistory || []) delete group.archive;
+        for (const group of db.mergeHistory || []) delete group.archive;
+
+        // 按拓扑顺序（父先子后）创建按需子目录
+        const slotToFolderId = new Map();
+        createdFolders = [];
+        for (const spec of orderedFoldersToCreate) {
+          const parentId = spec.parentSlotId
+            ? slotToFolderId.get(spec.parentSlotId)
+            : spec.parentExistingFolderId;
+          db.folderSeq =
+            Math.max(
+              db.folderSeq || 0,
+              db.folders.reduce((m, f) => Math.max(m, f.id), 0),
+            ) + 1;
+          const folderObj = {
+            id: db.folderSeq,
+            n: spec.name,
+            p: projectIndex,
+            parent: parentId,
+          };
+          db.folders.push(folderObj);
+          slotToFolderId.set(spec.slotId, folderObj.id);
+          createdFolders.push(folderObj);
+        }
+
+        const logItems = [];
+        const garbage = [];
+        for (const v of validatedEntries) {
+          const r = db.items.find((x) => x.id === v.r.id);
+          ensure(r && !r.deleted, "资料状态已变化");
+          const beforeP = r.p;
+          const beforeDir = r.dir || 0;
+          const beforeTitle = r.title;
+          const beforeMoveRev = r.moveRev || 0;
+          const beforeUpdated = r.updated;
+          const afterDir = v.targetSlotId
+            ? slotToFolderId.get(v.targetSlotId)
+            : v.targetDir;
+
+          const newFiles = [];
+          const fileLogs = [];
+          for (const fa of v.fileActions) {
+            if (fa.renamed) {
+              newFiles.push(structuredClone(fa.newFile));
+              garbage.push(structuredClone(fa.oldFile));
+              renamedCount++;
+            } else {
+              const kept = r.files.find((x) => x.key === fa.oldFile.key);
+              ensure(kept, "附件关联已变化");
+              newFiles.push(kept);
+            }
+            fileLogs.push({
+              beforeKey: fa.oldFile.key,
+              afterKey: fa.newFile.key,
+              beforeName: fa.oldFile.name,
+              afterName: fa.newFile.name,
+              original: fa.oldFile.original,
+              hash: fa.oldFile.hash,
+            });
+          }
+
+          if (afterDir !== beforeDir || projectIndex !== beforeP) movedCount++;
+          r.p = projectIndex;
+          r.dir = afterDir;
+          r.title = v.afterTitle;
+          r.files = newFiles;
+          r.kind =
+            r.kind === "组合资料" && !r.files.length
+              ? "组合资料"
+              : classify(r.files, r.text, r.kind);
+          r.moveRev = beforeMoveRev + 1;
+          r.updated = now;
+
+          logItems.push({
+            id: r.id,
+            beforeMoveRev,
+            afterMoveRev: r.moveRev,
+            beforeP,
+            beforeDir,
+            afterP: projectIndex,
+            afterDir,
+            beforeTitle,
+            afterTitle: r.title,
+            beforeUpdated,
+            afterUpdated: now,
+            files: fileLogs,
+          });
+        }
+
+        if (garbage.length) db.garbage = garbage;
+        db.undo = {
+          kind: "auto-organize",
+          batch,
+          at: now,
+          count: logItems.length,
+          moves: [],
+          organize: {
+            projectIndex,
+            projectName:
+              typeof this.db.projects[projectIndex]?.n === "string"
+                ? this.db.projects[projectIndex].n
+                : "",
+            templateId: typeof plan.templateId === "string" ? plan.templateId : "",
+            templateName: typeof plan.templateName === "string" ? plan.templateName : "",
+            createdFolders,
+            items: logItems,
+          },
+        };
+      }, saveRecord);
+      if (opts.onCommit) await opts.onCommit("main", this.db);
+    } catch (err) {
+      propagateUnconfirmed(err);
+      if (this.db.stage) {
+        await this.clearStage(false, savePreparation).catch(propagateUnconfirmed);
+      }
+      throw err;
+    }
+
+    if (this.db.garbage) {
+      await this.sweep(saveFinish);
+      if (opts.onCommit) await opts.onCommit("sweep", this.db);
+    }
+
+    return {
+      batch,
+      createdFolders,
+      movedCount,
+      renamedCount,
+      count: validatedEntries.length,
+      db: this.db,
+    };
+  }
+  async undoAutoOrganize(batch, opts = {}) {
+    await this.check();
+    if (this.db.stage) await this.clearStage(false);
+    if (this.db.garbage) await this.sweep();
+    const undo = this.db.undo;
+    ensure(
+      undo &&
+        undo.kind === "auto-organize" &&
+        undo.organize &&
+        (!batch || undo.batch === batch),
+      "智能整理撤销记录已失效",
+    );
+    const { createdFolders = [], items: logItems = [] } = undo.organize;
+    const byId = new Map(this.db.items.map((r) => [r.id, r]));
+
+    const skipped = [];
+    const candidates = [];
+
+    // 第一轮检测前 6 类条目冲突与附件物理完整性
+    for (const log of logItems) {
+      const r = byId.get(log.id);
+      if (!r) {
+        skipped.push({ id: log.id, title: log.afterTitle, reason: "资料已永久删除" });
+        continue;
+      }
+      if (r.deleted) {
+        skipped.push({ id: log.id, title: r.title, reason: "资料已移入回收站" });
+        continue;
+      }
+      if (
+        r.p !== log.afterP ||
+        (r.dir || 0) !== log.afterDir ||
+        (r.moveRev || 0) !== log.afterMoveRev
+      ) {
+        skipped.push({ id: log.id, title: r.title, reason: "整理后已移动位置" });
+        continue;
+      }
+      if (r.title !== log.afterTitle || r.updated !== log.afterUpdated) {
+        skipped.push({ id: log.id, title: r.title, reason: "整理后已被编辑" });
+        continue;
+      }
+      const filesMatch =
+        r.files.length === log.files.length &&
+        r.files.every(
+          (f, i) =>
+            f.key === log.files[i].afterKey &&
+            f.name === log.files[i].afterName &&
+            f.hash === log.files[i].hash,
+        );
+      if (!filesMatch) {
+        skipped.push({ id: log.id, title: r.title, reason: "附件已变化、合并或拆分" });
+        continue;
+      }
+      if (r.files.some((f) => f.pending)) {
+        skipped.push({ id: log.id, title: r.title, reason: "存在待核对原件" });
+        continue;
+      }
+      if (!validDest(this.db, log.beforeP, log.beforeDir)) {
+        skipped.push({ id: log.id, title: r.title, reason: "原目录已不可用" });
+        continue;
+      }
+      let intact = true;
+      for (let i = 0; i < r.files.length; i++) {
+        if (log.files[i].beforeName !== log.files[i].afterName) {
+          const ok = await this.verify(r.files[i]).then(
+            () => true,
+            () => false,
+          );
+          if (!ok) {
+            intact = false;
+            break;
+          }
+        }
+      }
+      if (!intact) {
+        skipped.push({ id: log.id, title: r.title, reason: "附件缺失或内容已变化" });
+        continue;
+      }
+      candidates.push({ r, log });
+    }
+
+    // 第 7 类冲突检测：回退目标目录同名新文件冲突（先排除本批将同步回退离位的条目，支持 A↔B 互换回退）
+    const candidateIds = new Set(candidates.map((c) => c.r.id));
+    const occupied = new Set();
+    for (const r of this.db.items) {
+      if (r.deleted || candidateIds.has(r.id)) continue;
+      const dirKey = `${r.p}|dir:${r.dir || 0}`;
+      for (const f of r.files) {
+        occupied.add(`${dirKey}|${f.name.normalize("NFC").toLowerCase()}`);
+      }
+    }
+
+    const restorable = [];
+    for (const cand of candidates) {
+      const { r, log } = cand;
+      const dirKey = `${log.beforeP}|dir:${log.beforeDir}`;
+      const clash = log.files.some((lf) =>
+        occupied.has(`${dirKey}|${lf.beforeName.normalize("NFC").toLowerCase()}`),
+      );
+      if (clash) {
+        skipped.push({
+          id: log.id,
+          title: r.title,
+          reason: "原目录已存在同名新文件",
+        });
+        // 该条目留在当前位置，占住当前目录名槽
+        const stayKey = `${r.p}|dir:${r.dir || 0}`;
+        for (const f of r.files) {
+          occupied.add(`${stayKey}|${f.name.normalize("NFC").toLowerCase()}`);
+        }
+      } else {
+        restorable.push(cand);
+        for (const lf of log.files) {
+          occupied.add(`${dirKey}|${lf.beforeName.normalize("NFC").toLowerCase()}`);
+        }
+      }
+    }
+
+    // 为需要恢复磁盘文件名的附件准备 CoW 新 UUID 换入
+    const renames = [];
+    const restorePlans = restorable.map(({ r, log }) => {
+      const fileActions = r.files.map((f, i) => {
+        const lf = log.files[i];
+        if (lf.beforeName !== lf.afterName) {
+          const newFile = {
+            key: uuid(),
+            name: lf.beforeName,
+            original: f.original,
+            size: f.size,
+            hash: f.hash,
+            ...(f.content !== undefined ? { content: f.content } : {}),
+          };
+          renames.push({ itemId: r.id, oldFile: f, newFile });
+          return { oldFile: f, newFile, renamed: true };
+        }
+        return { oldFile: f, newFile: f, renamed: false };
+      });
+      return { r, log, fileActions };
+    });
+
+    if (renames.length) {
+      const neededBytes = renames.reduce((acc, x) => acc + x.oldFile.size, 0);
+      ensure(
+        (await free(this.root)) > neededBytes + 1048576,
+        "空间不足，无法完成撤销重命名",
+      );
+      await this.commit((db) => {
+        db.stage = renames.map((x) => ({
+          key: x.newFile.key,
+          name: x.newFile.name,
+          copyOf: x.oldFile.key,
+          hash: x.oldFile.hash,
+        }));
+      }, savePreparation);
+      if (opts.onCommit) await opts.onCommit("stage", this.db);
+    }
+
+    const removedFolders = [];
+    const keptFolders = [];
+
+    try {
+      for (const x of renames) {
+        const src = await this.verify(x.oldFile);
+        const dest = await this.file(x.newFile, true);
+        await this.copyIndependent(src, dest, x.oldFile.hash);
+        await this.verify(x.newFile);
+        await syncDir(dirname(dest));
+      }
+      if (renames.length) {
+        await syncDir(join(this.root, "files"));
+        for (const x of renames) {
+          await this.verify(x.newFile);
+          await this.verify(x.oldFile);
+        }
+      }
+
+      const now = Date.now();
+      await this.commit((db) => {
+        delete db.stage;
+        for (const group of db.splitHistory || []) delete group.archive;
+        for (const group of db.mergeHistory || []) delete group.archive;
+        db.undo = null;
+
+        const garbage = [];
+        for (const rp of restorePlans) {
+          const r = db.items.find((x) => x.id === rp.r.id);
+          ensure(r && !r.deleted, "撤销期间资料状态变化");
+          const newFiles = [];
+          for (const fa of rp.fileActions) {
+            if (fa.renamed) {
+              newFiles.push(structuredClone(fa.newFile));
+              garbage.push(structuredClone(fa.oldFile));
+            } else {
+              const kept = r.files.find((x) => x.key === fa.oldFile.key);
+              ensure(kept, "撤销期间附件关联变化");
+              newFiles.push(kept);
+            }
+          }
+          r.p = rp.log.beforeP;
+          r.dir = rp.log.beforeDir;
+          r.title = rp.log.beforeTitle;
+          r.files = newFiles;
+          r.kind =
+            r.kind === "组合资料" && !r.files.length
+              ? "组合资料"
+              : classify(r.files, r.text, r.kind);
+          r.moveRev = (r.moveRev || 0) + 1;
+          r.updated = now;
+        }
+        if (garbage.length) db.garbage = garbage;
+
+        // 逆序（叶先父后）安全回收本次新建且满足 5 类引用检查的空目录，绝不回退 db.folderSeq
+        for (const cf of [...createdFolders].reverse()) {
+          const existsInDb = db.folders.find(
+            (f) => f.id === cf.id && f.p === cf.p && f.parent === cf.parent,
+          );
+          if (!existsInDb) continue;
+          const reasons = [];
+          if (db.items.some((r) => r.dir === cf.id))
+            reasons.push("目录内仍有活跃或回收站资料");
+          if (db.folders.some((f) => f.parent === cf.id))
+            reasons.push("目录内仍有子文件夹");
+          if (
+            db.mergeHistory?.some((g) =>
+              g.originals.some((o) => o.dir === cf.id),
+            )
+          )
+            reasons.push("合并撤销快照仍引用该目录");
+          if (db.splitHistory?.some((g) => g.original?.dir === cf.id))
+            reasons.push("拆分撤销快照仍引用该目录");
+          if (
+            db.undo?.moves?.some(
+              (m) => m.fh === cf.id || m.th === cf.id,
+            )
+          )
+            reasons.push("撤销记录仍引用该目录");
+
+          if (reasons.length) {
+            keptFolders.push({ id: cf.id, n: existsInDb.n, reason: reasons.join("；") });
+          } else {
+            db.folders = db.folders.filter((f) => f.id !== cf.id);
+            removedFolders.push({ id: cf.id, n: existsInDb.n });
+          }
+        }
+      }, saveRecord);
+      if (opts.onCommit) await opts.onCommit("main", this.db);
+    } catch (err) {
+      propagateUnconfirmed(err);
+      if (this.db.stage) {
+        await this.clearStage(false, savePreparation).catch(propagateUnconfirmed);
+      }
+      throw err;
+    }
+
+    if (this.db.garbage) {
+      await this.sweep(saveFinish);
+      if (opts.onCommit) await opts.onCommit("sweep", this.db);
+    }
+
+    return {
+      restoredCount: restorePlans.length,
+      skipped,
+      removedFolders,
+      keptFolders,
+      db: this.db,
+    };
   }
 }
 module.exports = {

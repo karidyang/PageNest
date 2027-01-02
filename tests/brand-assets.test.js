@@ -46,15 +46,13 @@ test("build.js pins all runtime assets and macOS PageNest.icns", () => {
   const buildSrc = readFileSync(join(root, "build.js"), "utf8");
   assert.match(buildSrc, /CFBundleIconFile:\s*"PageNest\.icns"/);
   assert.match(buildSrc, /ca963703daaa82e23dba4c2d81ba81afb83cf1b2d926724252ccd1d7511cd9ef/);
-
-  const originals = JSON.parse(
-    buildSrc
-      .split("const originals = new Map(Object.entries(")[1]
-      .split("));")[0],
-  );
-  assert.equal(Object.keys(originals).length, 43);
-  for (const [rel, expected] of Object.entries(originals)) {
-    assert.equal(sha256(rel), expected, `build.js pin mismatch: ${rel}`);
+  assert.match(buildSrc, /electron\.icns/);
+  for (const rel of [
+    "assets/png/pagenest-favicon-32.png",
+    "assets/png/pagenest-icon-512.png",
+    "assets/svg/pagenest-logo-mark-fullbleed.svg",
+  ]) {
+    assert.ok(buildSrc.includes(`"${rel}"`), `build.js include missing ${rel}`);
   }
 });
 

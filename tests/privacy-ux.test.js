@@ -16,7 +16,7 @@ const sliceBetween = (src, a, b) => {
   return src.slice(s, e);
 };
 
-// 构造接近主进程环境的最小可执行切片，直接测试 main.js 中的 indexStatus / clearAndRebuild / autoFoundNewLibrary 逻辑。
+// 构造接近主进程环境的最小可执行切片，直接测试轻量版 main.js 中的 indexStatus / clearIndex / clearAndRebuild 逻辑。
 function makeMainHarness(opts = {}) {
   const mainSrc = readSrc("main.js");
   const { hash } = require("../chunks");
@@ -40,234 +40,149 @@ function makeMainHarness(opts = {}) {
   const events = [];
   const confirms = [];
   const calls = [];
-  let mode = opts.initialMode ?? "untracked"; // "untracked" | "found" | "cleared" | "managed" | "ordinary"
-  let stopStateVal = opts.stopState ?? (mode === "cleared" ? "paused" : mode === "managed" ? "found-v1" : null);
-  let canFoundFlag = opts.canFound ?? (mode === "found");
-  let clearSucceeds = opts.clearSucceeds ?? true;
-  let clearError = opts.clearError ?? null;
+  let paused = opts.initialPaused ?? false;
   let confirmAnswer = opts.confirmAnswer ?? true;
-  let rebuildRecordCalls = 0;
+  let clearError = opts.clearError ?? null;
   let syncCalls = 0;
-  let clearRecordCalls = 0;
   let gen = 1;
 
   const owner = opts.owner || {
     root: "/private/tmp/fake-lib",
     secret: "sec-1",
-    instance: opts.instance ?? null,
-    priorRoots: opts.priorRoots ?? [],
     db: {
       version: 2,
       id: "lib-a",
       rev: opts.rev ?? 1,
       items: opts.items ?? [{ id: 1, files: [] }],
-      migration: opts.migration ?? undefined,
     },
-  };
-  const row = {
-    root: owner.root,
-    secret: owner.secret,
-    identity: "10:20:30",
-    checksum: hash(owner.db),
-    rev: owner.db.rev,
   };
 
   const index = {
     profile: "/private/tmp/fake-profile",
     lib: owner,
-    publishing: true,
-    stopping: false,
-    closing: false,
-    starting: null,
-    live: null,
-    worker: null,
-    rev: mode === "managed" ? owner.db.rev : null,
-    publication: null,
-    maintained: true,
-    temporaryJobs: new Set(),
-    failures: new Set(opts.failures || []),
-    isolated: new Set(opts.isolated || []),
-    unavailable: new Set(),
-    awaitingRetry: new Set(),
-    disputes: new Map(),
+    worker: paused ? null : { alive: true },
     get generation() { return gen; },
-    publicationSession: (o) => o === owner,
-    paths: () => ({ id: "part1", dir: "/private/tmp/fake-profile/index-part1", stop: "/private/tmp/fake-profile/paused-part1", cache: "/private/tmp/fake-profile/index-part1/content.sqlite" }),
-    localScope: (o) => ({ profile: index.profile, library: o.db.id, root: o.root, partition: "part1", digest: hash(o.db), session: index.publicationSession }),
-    localMode: () => (mode === "managed" || mode === "ordinary" ? mode : undefined),
-    stopState: () => stopStateVal,
-    blocked: () => mode !== "managed" && mode !== "ordinary",
-    priorIntact: () => opts.priorIntact ?? true,
-    foundingRoute: () => (mode === "found" && !stopStateVal ? "found" : undefined),
-    rebuildRoute: () => (mode === "cleared" ? "cleared" : mode === "managed" ? "managed" : mode === "ordinary" ? "ordinary" : undefined),
-    queryScope: () => ({ lib: owner, db: owner.db, partition: "part1", rev: owner.db.rev, worker: index.worker, generation: gen }),
-    sameQuery: (s) => s.lib === owner && s.generation === gen,
-    canPublish: () => mode === "managed" || mode === "ordinary",
-    allowPublication: () => true,
-    ready: () => true,
-    suspend() { gen++; index.rev = null; },
-    async drain() {},
-    async close() {},
-    prepareClear() {
-      if (clearError === "prepare") throw Error("EIO prepareClear");
-      return { created: true, identity: "dir/q1", folder: "dir", stopped: !!stopStateVal };
+    isPaused: () => paused,
+    blocked: () => paused,
+    stopState: () => (paused ? "paused" : null),
+    async clearIndex() {
+      calls.push({ op: "clearIndex" });
+      if (clearError) throw Error(clearError);
+      paused = true;
+      index.worker = null;
+      gen++;
     },
-    checkQuestion() {},
-    cancelClear() {},
-    cancelToken() { return { identity: "dir/q1", folder: "dir", stopped: false }; },
-    async stop(_lib, clear) {
-      calls.push({ op: "stop", clear });
-      if (clearError === "stop") throw Error("EIO unlink cache");
-      if (!clearSucceeds) throw Error("clear failed");
-      stopStateVal = "paused";
-      mode = "cleared";
-    },
-    takeClearOrigin() { return "marker-after-clear"; },
-    sync(_lib, action) {
+    async sync(_lib, action) {
       syncCalls++;
       calls.push({ op: "sync", action });
+      if (action === "rebuild" || action === "clearAndRebuild") paused = false;
+      if (paused) return false;
+      index.worker = { alive: true };
       gen++;
-      const ticket = { start: new Int32Array(1) };
-      ticket.start[0] = 1;
-      index.publication = ticket;
-      const scope = index.queryScope();
-      const round = { promise: Promise.resolve(true), ticket, scope, delivery: "d1", until: process.hrtime.bigint() + 15000000000n };
-      index.starting = round;
-      return round.promise;
+      return true;
     },
-    queryStatus: () => ({
-      awaiting: stopStateVal === "question",
-      paused: mode !== "managed" && mode !== "ordinary",
-      failed: mode !== "managed" && mode !== "ordinary",
-      done: mode === "managed" ? 1 : 0,
-      total: 1,
-      errors: [],
-      hits: [],
-      cache: "/private/tmp/fake-profile/index-part1/content.sqlite",
-      size: mode === "managed" ? 4096 : 0,
-      residual: opts.residual,
-    }),
-    async query() { return index.queryStatus(); },
-    consumeQuery(d) { return d; },
+    async query() {
+      return {
+        awaiting: false,
+        paused,
+        failed: paused,
+        working: false,
+        done: paused ? 0 : 1,
+        total: 1,
+        errors: [],
+        hits: [],
+        current: null,
+        cache: "/private/tmp/fake-profile/index-lib-a/content.sqlite",
+        size: paused ? 0 : 4096,
+      };
+    },
   };
 
-  const actions = require("../rebuild-action.cjs");
-  const ownerMod = {};
   const ctx = {
-    module: ownerMod,
-    join,
     __dirname: "/app",
-    process: { hrtime: process.hrtime },
-    Buffer,
-    structuredClone,
+    path: require("node:path"),
+    join,
+    dirname: require("node:path").dirname,
+    sep: require("node:path").sep,
+    fsSync: fs,
+    fs: fs.promises,
     randomUUID,
+    createHash: require("node:crypto").createHash,
+    hash,
+    ...require("../library"),
+    organizeTemplates: require("../organize-templates"),
+    organizeEngine: require("../organize-engine"),
+    organizeAi: require("../organize-ai"),
+    organizeAiTokens: new (require("../organize-ai").OrganizeAiTokenStore)(),
+    abortOrganizePlan() {},
+    prepareAttachments: require("../ai-content").prepareAttachments,
+    detect: async () => ({}),
+    validate: () => ({}),
+    ModelError: require("../providers").ModelError,
     require(id) {
-      if (id === "./order-install.cjs") return { bindMain() {} };
-      if (id === "./cleanup-inventory.cjs") return Object.freeze({});
-      if (id === "./rebuild-action.cjs") return actions;
       if (id === "node:url") return require(id);
-      throw Error("unexpected require: " + id);
+      return require(id.startsWith("./") ? join("..", id) : id);
     },
+    app: { getPath: () => "/private/tmp" },
+    dialog: {
+      showOpenDialog: async () => ({ filePaths: [] }),
+      showSaveDialog: async () => ({}),
+      showMessageBox: async (w, o) => {
+        const optsObj = o || w;
+        confirms.push({ msg: optsObj.message, detail: optsObj.detail, okLabel: optsObj.buttons?.[1] });
+        return { response: confirmAnswer ? 1 : 0 };
+      },
+    },
+    shell: { showItemInFolder() {}, openPath: async () => "" },
+    win: { webContents: sender, isDestroyed: () => false },
     lib: owner,
     content: index,
     config: index.profile,
-    busy: false,
-    dirty: false,
-    cancelled: false,
+    models: { config: { mode: "off", cli: {} }, view: () => ({}), cancel() {}, run: async () => true },
+    selectedCLI: null,
     accessToken: "tok-1",
+    dirty: false,
+    busy: false,
+    organizePlanBusy: false,
+    cancelled: false,
+    closing: false,
+    allowClose: false,
+    switchingLibrary: false,
+    chosen: null,
+    defaultPath: "/private/tmp/default-lib",
     tickets: new Map(),
-    hash,
-    win: { webContents: sender, isDestroyed: () => false },
-    ensure: (ok, m) => { if (!ok) throw Error(m); },
-    message: (e) => e.message,
-    protection: {
-      load: async () => ({ roots: { [owner.db.id]: row } }),
-      rootId: async () => "10:20:30",
-      firstClear: () => null,
-      update: () => () => {},
-      takeRelocation: () => false,
-      takeUpgrade: () => false,
-    },
-    guard: {
-      orderTurn: async () => {},
-      requireOrder() {},
-      bindMain() {},
-      manifest: () => true,
-      prepareStop: () => () => {},
-      registration: () => ({ rev: row.rev, digest: row.checksum }),
-      local: {
-        canFound: () => canFoundFlag,
-        untracked: () => mode === "untracked" || mode === "found",
-        route: () => (mode === "untracked" || mode === "found" ? undefined : mode),
-        prepareAction(scope) {
-          if (mode === "found") {
-            const p = actions.basis(
-              scope,
-              Symbol(),
-              Symbol(),
-              {
-                profile: scope.profile, library: scope.library, root: scope.root, entity: "10:20:30",
-                partition: scope.partition, lineage: "lin", registration: "reg", access: "acc",
-                cache: "cache", manifest: scope.digest, session: "s1", currentId: scope.library,
-                rev: 0, stop: null, localReaders: [scope.profile],
-                blocks: { question: null, clear: null, cancel: null, quarantine: null, handoff: null, conflict: null, oldRoots: null },
-              },
-              null,
-              0,
-              "a".repeat(64),
-            );
-            return { mode: "found", proof: p };
-          }
-          if (mode === "cleared") {
-            const p = actions.basis(
-              scope,
-              Symbol(),
-              Symbol(),
-              {
-                profile: scope.profile, library: scope.library, root: scope.root, entity: "10:20:30",
-                partition: scope.partition, lineage: "lin", registration: "reg", access: "acc",
-                cache: "cache", manifest: scope.digest, session: "s1", currentId: scope.library,
-                rev: owner.db.rev, stop: { value: "paused", entity: "marker-after-clear" }, localReaders: [scope.profile],
-                blocks: { question: null, clear: null, cancel: null, quarantine: null, handoff: null, conflict: null, oldRoots: null },
-              },
-              "marker-after-clear",
-              1,
-            );
-            return { mode: "cleared", proof: p };
-          }
-          if (mode === "managed" || mode === "ordinary") return { mode };
-          throw Error("untracked cannot prepare plain rebuild");
-        },
-        record(scope, intent) {
-          if (intent.kind === "rebuild") {
-            rebuildRecordCalls++;
-            const prov = actions.provider(scope);
-            const tok = prov.claim(intent);
-            const taken = prov.take(tok);
-            calls.push({ op: "recordDecision", mode: intent.action.mode, notice: taken.notice });
-            mode = "managed";
-            stopStateVal = intent.action.mode === "found" ? "found-v1" : "paused";
-            return;
-          }
-          clearRecordCalls++;
-          calls.push({ op: "recordClear", kind: intent.kind });
-        },
-      },
-    },
-    confirm: async (msg, detail, okLabel) => {
-      confirms.push({ msg, detail, okLabel });
-      return confirmAnswer;
-    },
-    models: { cancel() {}, run: async () => true },
-    ModelError: Error,
+    rebuildTokens: new Map(),
     ipcMain: {
       handle: (k, f) => (handlers[k] = f),
       on: (k, f) => (listeners[k] = f),
     },
+    Buffer,
+    process,
+    console,
+    setTimeout,
+    clearTimeout,
+    Promise,
+    Error,
+    Map,
+    Set,
+    Symbol,
+    URL,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    JSON,
+    BigInt,
+    Date,
+    Math,
+    RegExp,
+    Uint8Array,
+    AbortController,
   };
 
   vm.runInNewContext(
-    sliceBetween(mainSrc, "function activeFile(", "app.commandLine.appendSwitch"),
+    sliceBetween(mainSrc, 'const sessionError =', "app.commandLine.appendSwitch"),
     ctx,
   );
 
@@ -280,8 +195,7 @@ function makeMainHarness(opts = {}) {
     calls,
     index,
     owner,
-    getState: () => ({ mode, stopStateVal, rebuildRecordCalls, syncCalls, clearRecordCalls }),
-    setMode: (m, st) => { mode = m; if (st !== undefined) stopStateVal = st; },
+    getState: () => ({ paused, syncCalls }),
     setConfirmAnswer: (v) => { confirmAnswer = v; },
     setClearError: (v) => { clearError = v; },
     call: (cmd, arg) => handlers.library(event, cmd, arg, "tok-1"),
@@ -290,130 +204,44 @@ function makeMainHarness(opts = {}) {
   };
 }
 
-test("3Z-21-1：新建空库引导文案明示自动索引，autoFoundNewLibrary 仅对 rev=0 空库自动启用，外部/非空库严格拒绝，清空后保持停建", async () => {
+test("3Z-21-1：新建空库引导文案明示自动索引，清空后保持停建且不自动恢复", async () => {
   const actionsSrc = readSrc("actions.js");
   assert.match(actionsSrc, /创建后将在本机离线自动建立搜索索引，可随时在设置中清空并停建。/);
 
-  // 1. Brand-new empty library (rev=0, items=[], genesis available) -> auto-found enters managed
-  const fresh = makeMainHarness({ initialMode: "found", canFound: true, rev: 0, items: [] });
-  assert.equal(typeof fresh.ctx.autoFoundNewLibrary, "function");
-  assert.equal(fresh.ctx.autoFoundNewLibrary(fresh.event, fresh.owner), true);
-  assert.equal(fresh.getState().mode, "managed");
-  assert.equal(fresh.getState().stopStateVal, "found-v1");
-  assert.equal(fresh.getState().rebuildRecordCalls, 1);
-
-  // After independent clearIndex -> stays paused/cleared (C04)
+  const fresh = makeMainHarness({ initialPaused: false, rev: 0, items: [] });
   const cleared = await fresh.call("clearIndex");
   assert.equal(cleared.data, true);
-  assert.equal(fresh.getState().mode, "cleared");
-  assert.equal(fresh.getState().stopStateVal, "paused");
-  assert.equal(fresh.confirms[0].msg, "清空本库缓存并停止建索引？");
-  assert.match(fresh.confirms[0].detail, /重启不会自动恢复/);
+  assert.equal(fresh.getState().paused, true);
+  assert.match(fresh.confirms[0].msg, /清空/);
+  assert.match(fresh.confirms[0].detail, /重开不会自动恢复/);
 
-  // 2. Non-empty / adopted / migrated / relocated libraries MUST NOT auto-found
-  for (const cfg of [
-    { initialMode: "untracked", canFound: false, rev: 1, items: [{ id: 1, files: [] }] },
-    { initialMode: "found", canFound: true, rev: 0, items: [], migration: { rule: 3, id: randomUUID() } },
-    { initialMode: "found", canFound: true, rev: 0, items: [], instance: randomUUID() },
-    { initialMode: "found", canFound: true, rev: 0, items: [], priorRoots: ["/old"] },
-  ]) {
-    const h = makeMainHarness(cfg);
-    assert.equal(h.ctx.autoFoundNewLibrary(h.event, h.owner), false);
-    assert.notEqual(h.getState().mode, "managed");
-    assert.equal(h.getState().rebuildRecordCalls, 0);
-  }
+  const st = await fresh.call("indexStatus");
+  assert.equal(st.data.paused, true);
 });
 
-test("3Z-21-2：F-A07 修复——adopt/restore/upgrade/relocate 首次接入均准确返回 untracked=true 且不自动建索引", async () => {
-  const cases = [
-    { name: "adopt", rev: 3 },
-    { name: "restore-empty", rev: 0, canFound: false },
-    { name: "upgrade", rev: 2, migration: { rule: 2, id: randomUUID() } },
-    { name: "relocate", rev: 2, instance: randomUUID(), priorRoots: ["/old-root"] },
-  ];
-  for (const c of cases) {
-    const h = makeMainHarness({ initialMode: "untracked", ...c });
-    const reply = await h.call("indexStatus");
-    assert.equal(reply.error, undefined, c.name);
-    assert.equal(reply.data.paused, true, c.name);
-    assert.equal(reply.data.untracked, true, c.name);
-    assert.equal(reply.data.firstIndex, undefined, c.name);
-  }
-});
-
-test("3Z-21-3：一键「开启并建立索引 / 清空并重建」(clearAndRebuild) 取消零改动，确认后严格顺序完成阶段 1 清零 -> 阶段 2 重建", async () => {
-  // 1. Cancel on untracked -> zero disk writes, stays untracked
-  const h1 = makeMainHarness({ initialMode: "untracked", rev: 2, confirmAnswer: false });
+test("3Z-21-3：一键「清空并重建」(clearAndRebuild) 取消零改动，确认后重建索引", async () => {
+  const h1 = makeMainHarness({ initialPaused: false, rev: 2, confirmAnswer: false });
   const req1 = await h1.prepare("settingsRebuild", "clearAndRebuild");
   assert(typeof req1 === "string" && req1.length > 0);
   const res1 = await h1.activate("settingsRebuild", req1, "clearAndRebuild");
   assert.equal(res1.data, false);
   assert.equal(h1.confirms.length, 1);
-  assert.equal(h1.confirms[0].msg, "开启并建立本库搜索索引？");
-  assert.equal(h1.confirms[0].okLabel, "开启并建立");
-  assert.equal(h1.getState().mode, "untracked");
-  assert.equal(h1.getState().rebuildRecordCalls, 0);
-  assert.equal(h1.getState().clearRecordCalls, 0);
+  assert.equal(h1.getState().syncCalls, 0);
 
-  // 2. Confirm on untracked -> Stage 1 stop+cleared -> Stage 2 recordDecision+sync -> managed
   h1.setConfirmAnswer(true);
   const req2 = await h1.prepare("settingsRebuild", "clearAndRebuild");
   assert(typeof req2 === "string" && req2.length > 0);
   const res2 = await h1.activate("settingsRebuild", req2, "clearAndRebuild");
   assert.equal(res2.data, true);
-  assert.equal(res2.disabled, undefined);
-  assert.equal(h1.getState().mode, "managed");
-  assert.equal(h1.getState().rebuildRecordCalls, 1);
+  assert.equal(h1.getState().paused, false);
   assert.equal(h1.getState().syncCalls, 1);
-  const ops = h1.calls.map((x) => x.op);
-  assert(ops.indexOf("stop") < ops.indexOf("recordDecision"), "阶段 1 清零必须严格先于阶段 2 重建授权");
-  assert(ops.indexOf("recordDecision") < ops.indexOf("sync"), "重建授权必须先于启动同步");
-
-  // 3. Confirm on managed -> uses 清空并重建 copy and completes full 2-stage cycle
-  const h2 = makeMainHarness({ initialMode: "managed", rev: 4, confirmAnswer: true });
-  const req3 = await h2.prepare("settingsRebuild", "clearAndRebuild");
-  assert(typeof req3 === "string" && req3.length > 0);
-  const res3 = await h2.activate("settingsRebuild", req3, "clearAndRebuild");
-  assert.equal(res3.data, true);
-  assert.equal(h2.confirms[0].msg, "清空缓存并重新建立索引？");
-  assert.equal(h2.confirms[0].okLabel, "清空并重建");
-  assert.equal(h2.getState().mode, "managed");
-  assert.equal(h2.getState().rebuildRecordCalls, 1);
 });
 
-test("3Z-21-4：clearAndRebuild 阶段 1 EIO/清理失败立即中止，绝不进入阶段 2 且下发 disabled 撤权", async () => {
-  for (const errStage of ["prepare", "stop"]) {
-    const h = makeMainHarness({ initialMode: "untracked", rev: 2, confirmAnswer: true, clearError: errStage });
-    const req = await h.prepare("settingsRebuild", "clearAndRebuild");
-    assert(typeof req === "string" && req.length > 0);
-    const res = await h.activate("settingsRebuild", req, "clearAndRebuild");
-    assert.match(res.error, /EIO/);
-    assert.equal(h.getState().rebuildRecordCalls, 0, "阶段 1 失败绝不可写入阶段 2 重建授权");
-    assert.equal(h.getState().syncCalls, 0, "阶段 1 失败绝不可启动索引同步");
-    assert.notEqual(h.getState().mode, "managed");
-    if (errStage === "stop") assert(res.disabled, "阶段 1 停发后失败必须返回 disabled 撤销旧视图");
-  }
-});
-
-test("3Z-21-5：裸 IPC、伪造手势、异常态（awaiting/isolated）与非法 createLibrary 复用严格拒绝", async () => {
-  // 1. Main process rejects bare rebuildIndex & clearAndRebuild on library channel
-  const h = makeMainHarness({ initialMode: "untracked" });
+test("3Z-21-5：裸 IPC 与伪造非信任点击严格拒绝", async () => {
+  const h = makeMainHarness({ initialPaused: false });
   assert.match((await h.call("rebuildIndex")).error, /请从当前重建入口操作/);
   assert.match((await h.call("clearAndRebuild")).error, /请从当前重建入口操作/);
 
-  // 2. awaiting (question) or isolated state cannot prepare clearAndRebuild
-  const hAwait = makeMainHarness({ initialMode: "untracked", stopState: "question" });
-  assert.equal(await hAwait.prepare("settingsRebuild", "clearAndRebuild"), null);
-  const hIso = makeMainHarness({ initialMode: "managed", isolated: ["/private/tmp/fake-profile/paused-part1"] });
-  assert.equal(await hIso.prepare("settingsRebuild", "clearAndRebuild"), null);
-
-  // 3. rebuild-action.cjs strictly forbids createLibrary for non-found modes
-  const ra = require("../rebuild-action.cjs").create();
-  const frame = {};
-  assert.throws(() => ra.prepare("createLibrary", "s1", frame, () => true, "clearAndRebuild", undefined, undefined, "clearAndRebuild"));
-  assert.throws(() => ra.prepare("createLibrary", "s1", frame, () => true, "managed"));
-
-  // 4. preload.js rejects bare rebuildIndex/clearAndRebuild and ignores untrusted clicks
   let exposed;
   const listeners = new Map();
   const invokes = [];

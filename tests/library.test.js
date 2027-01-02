@@ -665,9 +665,8 @@ for (const kind of ["双普通文件", "双目录", "失效双链接", "空清�
 test("附件来源：标记检查遇权限错误不当成不存在或退回字节", async (t) => {
   const { root, lib, source } = await fixture(t);
   const f = await source("样本.txt");
-  const { metadata } = require("../read-session");
-  const lstat = metadata.lstat;
-  t.mock.method(metadata, "lstat", async (path, options) => {
+  const lstat = fs.lstat;
+  t.mock.method(fs, "lstat", async (path, options) => {
     if (path === join(root, "backup.json"))
       throw Object.assign(Error("权限"), { code: "EACCES" });
     return lstat(path, options);

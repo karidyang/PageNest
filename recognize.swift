@@ -2,6 +2,7 @@ import Foundation
 import PDFKit
 import Vision
 import ImageIO
+import CryptoKit
 
 struct Part: Codable {
     let loc: String
@@ -76,12 +77,32 @@ private final class PDFDrawings {
         var wordSpacing: CGFloat = 0
         var characterSpacing: CGFloat = 0
     }
+    struct ImageDraw {
+        let rect: CGRect
+        let pixelWidth: Int
+        let pixelHeight: Int
+    }
     var state: State
     var stack = [State]()
     var rectangle: CGRect?
     var complex = false
     var clipping = false
+    var pathHasCurve = false
+    var pathCurveCount = 0
+    var pathHasDiagonal = false
+    var pathLineSegments = 0
+    var pathSubpaths = 0
+    var pathBounds = CGRect.null
+    var currentPoint: CGPoint?
+    var glyphFilledPaths = 0
+    // 持久页级标记：仅在出现密集转曲文字（text_as_path）或超量复杂矢量轮廓时触发整页 OCR；
+    // 独立局部矢量图形（圆章/徽标/电子签名）记入 vectorRegions 走局部裁剪 + SHA-256 缓存，避免 30 页办公 PDF 退化。
+    var hasComplexVectorPath = false
+    var vectorRegions = [CGRect]()
+    var glyphBoxes = [CGRect]()
+    var smallFilledRects = [CGRect]()
     var regions = [CGRect]()
+    var imageDraws = [ImageDraw]()
     typealias Placement = (origin: CGPoint, advance: CGFloat, after: Int?, spaced: Bool)
     // 相邻 Tj、TJ 共用文字矩阵。只在同一定位内累计，避免把前一行的调整给下一行。
     private struct Run {
@@ -105,8 +126,12 @@ private final class PDFDrawings {
     var budget = 4096
     var forms = 128
     var depth = 0
+    let fallbackResources: CGPDFDictionaryRef?
 
-    init(_ crop: CGRect) { state = State(transform: .identity, clip: crop) }
+    init(_ crop: CGRect, resources: CGPDFDictionaryRef? = nil) {
+        state = State(transform: .identity, clip: crop)
+        fallbackResources = resources
+    }
 
     static func owner(_ p: UnsafeMutableRawPointer?) -> PDFDrawings {
         Unmanaged<PDFDrawings>.fromOpaque(p!).takeUnretainedValue()
@@ -136,13 +161,71 @@ private final class PDFDrawings {
         }
         return b
     }
-    func endPath() {
+    func recordPoint(_ pt: CGPoint) {
+        let p = pt.applying(state.transform)
+        guard p.x.isFinite, p.y.isFinite else { return }
+        let r = CGRect(x: p.x, y: p.y, width: 0, height: 0)
+        pathBounds = pathBounds.isNull ? r : pathBounds.union(r)
+    }
+    func endPath(painted: Bool, filled: Bool) {
         if clipping {
             if let r = rectangle, !complex { state.clip = state.clip.intersection(r) } else { state.exact = false }
+        }
+        if painted {
+            let isComplex = pathHasCurve
+                || (filled && (pathHasDiagonal || pathLineSegments > 4 || pathSubpaths > 1))
+                || (pathHasDiagonal && pathLineSegments >= 3)
+            let rawBox = pathBounds.isNull ? (rectangle ?? .null) : pathBounds
+            let pb = rawBox.isNull ? CGRect.null : rawBox.intersection(state.clip)
+            if isComplex {
+                if !pb.isNull && !pb.isEmpty {
+                    // 1) 普通圆角矩形卡片/表格边框（单子路径、<=4 条圆角弧 + >=2 条直边、无斜线）：直接跳过。
+                    let isRoundedRectFrame = pathSubpaths <= 1 && pathHasCurve && pathCurveCount <= 4
+                        && !pathHasDiagonal && pathLineSegments >= 2
+                        && (!filled || pb.width > 60 || pb.height > 30)
+                    // 2) 简单单段/折线描边箭头或流程图连线：直接跳过。
+                    let isSimpleStrokedArrow = !filled && !pathHasCurve && pathSubpaths <= 1 && pathLineSegments <= 4
+                    if !isRoundedRectFrame && !isSimpleStrokedArrow {
+                        if filled && max(pb.width, pb.height) <= 48 && pb.width >= 0.3 && pb.height >= 0.3 {
+                            glyphFilledPaths += 1
+                            if glyphFilledPaths >= 16 {
+                                hasComplexVectorPath = true
+                            } else if glyphBoxes.count < 64 {
+                                // 不再因 width/height < 6pt 丢弃 8pt 字形或窄笔画（如 I/l/1），统一送整词聚类。
+                                glyphBoxes.append(pb)
+                            }
+                        } else if filled && (pathSubpaths >= 6 || pathCurveCount >= 16 || pathLineSegments >= 24) {
+                            // 复合多子路径填充轮廓（整词转曲文字）
+                            hasComplexVectorPath = true
+                        } else if pb.width >= 8 && pb.height >= 8 && pb.width <= 320 && pb.height <= 320 {
+                            // 局部有界矢量图（圆章、徽标、电子签名等）交由局部裁剪 + SHA-256 缓存处理
+                            if vectorRegions.count < 64 {
+                                vectorRegions.append(pb)
+                            } else {
+                                hasComplexVectorPath = true
+                            }
+                        } else if (pathSubpaths >= 4 || pathCurveCount >= 12) && (pb.width > 320 || pb.height > 320) {
+                            hasComplexVectorPath = true
+                        }
+                    }
+                }
+            } else if filled && !pb.isNull && !pb.isEmpty
+                && pb.width >= 0.4 && pb.width <= 14 && pb.height >= 2.5 && pb.height <= 48
+                && pb.height >= pb.width * 1.1 && smallFilledRects.count < 128 {
+                // 记录无曲线/无斜线的窄竖条填充轮廓（如 Arial/Helvetica 字母 I/l/1），仅在紧邻真实字形时并入整词聚类。
+                smallFilledRects.append(pb)
+            }
         }
         rectangle = nil
         complex = false
         clipping = false
+        pathHasCurve = false
+        pathCurveCount = 0
+        pathHasDiagonal = false
+        pathLineSegments = 0
+        pathSubpaths = 0
+        pathBounds = .null
+        currentPoint = nil
     }
     func draw(_ scanner: CGPDFScannerRef) {
         let parent = CGPDFScannerGetContentStream(scanner)
@@ -159,15 +242,25 @@ private final class PDFDrawings {
         }
         if strcmp(type, "Image") == 0 {
             // 缺尺寸或空流的坏图可能只渲染出白底，不能降级成装饰图。
-            for key in ["Width", "Height", "Length"] {
-                var value: CGPDFInteger = 0
-                guard CGPDFDictionaryGetInteger(dict, key, &value), value > 0 else {
-                    unknown = true
-                    return
-                }
+            var pixelW: CGPDFInteger = 0
+            var pixelH: CGPDFInteger = 0
+            var streamLen: CGPDFInteger = 0
+            guard CGPDFDictionaryGetInteger(dict, "Width", &pixelW), pixelW > 0,
+                  CGPDFDictionaryGetInteger(dict, "Height", &pixelH), pixelH > 0,
+                  CGPDFDictionaryGetInteger(dict, "Length", &streamLen), streamLen > 0 else {
+                unknown = true
+                return
             }
             let r = bounds(CGRect(x: 0, y: 0, width: 1, height: 1)).intersection(state.clip)
-            if !r.isEmpty { if !state.exact || regions.count >= 256 { unknown = true } else { regions.append(r) } }
+            if !r.isEmpty {
+                if regions.count >= 256 {
+                    unknown = true
+                } else {
+                    // 非矩形裁剪（如圆角/圆形红章）与旋转矩阵下的轴对齐包围盒仍是可见区域的超集，无需误判 unknown。
+                    regions.append(r)
+                    imageDraws.append(ImageDraw(rect: r, pixelWidth: Int(pixelW), pixelHeight: Int(pixelH)))
+                }
+            }
             return
         }
         // Form 内的矩阵和裁剪不能泄漏到外层；损坏或递归引用只允许有限展开。
@@ -176,12 +269,19 @@ private final class PDFDrawings {
             return
         }
         forms -= 1
-        let saved = (state, stack, rectangle, complex, clipping)
-        defer { (state, stack, rectangle, complex, clipping) = saved }
+        let saved = (state, stack, rectangle, complex, clipping, pathHasCurve, pathCurveCount, pathHasDiagonal, pathLineSegments, pathSubpaths, pathBounds, currentPoint)
+        defer { (state, stack, rectangle, complex, clipping, pathHasCurve, pathCurveCount, pathHasDiagonal, pathLineSegments, pathSubpaths, pathBounds, currentPoint) = saved }
         stack = []
         rectangle = nil
         complex = false
         clipping = false
+        pathHasCurve = false
+        pathCurveCount = 0
+        pathHasDiagonal = false
+        pathLineSegments = 0
+        pathSubpaths = 0
+        pathBounds = .null
+        currentPoint = nil
         func array(_ key: String, _ count: Int) -> [CGFloat]? {
             var a: CGPDFArrayRef?
             guard CGPDFDictionaryGetArray(dict, key, &a), let a = a, CGPDFArrayGetCount(a) == count else { return nil }
@@ -203,11 +303,19 @@ private final class PDFDrawings {
         let clip = bounds(CGRect(x: b[0], y: b[1], width: b[2] - b[0], height: b[3] - b[1]))
         state.clip = state.clip.intersection(clip)
         var resources: CGPDFDictionaryRef?
-        guard CGPDFDictionaryGetDictionary(dict, "Resources", &resources), let resources = resources else {
+        if CGPDFDictionaryGetObject(dict, "Resources", nil) {
+            guard CGPDFDictionaryGetDictionary(dict, "Resources", &resources), resources != nil else {
+                unknown = true
+                return
+            }
+        } else {
+            resources = fallbackResources
+        }
+        guard let effectiveResources = resources else {
             unknown = true
             return
         }
-        let child = CGPDFContentStreamCreateWithStream(stream, resources, parent)
+        let child = CGPDFContentStreamCreateWithStream(stream, effectiveResources, parent)
         defer { CGPDFContentStreamRelease(child) }
         scan(child)
     }
@@ -407,16 +515,77 @@ private final class PDFDrawings {
         CGPDFOperatorTableSetCallback(table, "re") { s, p in
             let d = PDFDrawings.owner(p)
             if d.rectangle != nil { d.complex = true }
-            if let v = d.numbers(s, 4) { d.rectangle = d.bounds(CGRect(x: v[0], y: v[1], width: v[2], height: v[3])) }
+            if let v = d.numbers(s, 4) {
+                let r = d.bounds(CGRect(x: v[0], y: v[1], width: v[2], height: v[3]))
+                d.rectangle = r
+                if !r.isNull { d.pathBounds = d.pathBounds.isNull ? r : d.pathBounds.union(r) }
+            }
         }
-        for op in ["m", "l", "c", "v", "y"] {
-            CGPDFOperatorTableSetCallback(table, op) { _, p in PDFDrawings.owner(p).complex = true }
+        CGPDFOperatorTableSetCallback(table, "m") { s, p in
+            let d = PDFDrawings.owner(p)
+            d.complex = true
+            d.pathSubpaths += 1
+            if let v = d.numbers(s, 2) {
+                let pt = CGPoint(x: v[0], y: v[1])
+                d.recordPoint(pt)
+                d.currentPoint = pt
+            }
+        }
+        CGPDFOperatorTableSetCallback(table, "l") { s, p in
+            let d = PDFDrawings.owner(p)
+            d.complex = true
+            d.pathLineSegments += 1
+            if let v = d.numbers(s, 2) {
+                let next = CGPoint(x: v[0], y: v[1])
+                d.recordPoint(next)
+                if let prev = d.currentPoint, abs(next.x - prev.x) > 0.01 && abs(next.y - prev.y) > 0.01 {
+                    d.pathHasDiagonal = true
+                }
+                d.currentPoint = next
+            }
+        }
+        CGPDFOperatorTableSetCallback(table, "c") { s, p in
+            let d = PDFDrawings.owner(p)
+            d.complex = true
+            d.pathHasCurve = true
+            d.pathCurveCount += 1
+            if let v = d.numbers(s, 6) {
+                d.recordPoint(CGPoint(x: v[0], y: v[1]))
+                d.recordPoint(CGPoint(x: v[2], y: v[3]))
+                let next = CGPoint(x: v[4], y: v[5])
+                d.recordPoint(next)
+                d.currentPoint = next
+            }
+        }
+        for op in ["v", "y"] {
+            CGPDFOperatorTableSetCallback(table, op) { s, p in
+                let d = PDFDrawings.owner(p)
+                d.complex = true
+                d.pathHasCurve = true
+                d.pathCurveCount += 1
+                if let v = d.numbers(s, 4) {
+                    d.recordPoint(CGPoint(x: v[0], y: v[1]))
+                    let next = CGPoint(x: v[2], y: v[3])
+                    d.recordPoint(next)
+                    d.currentPoint = next
+                }
+            }
         }
         for op in ["W", "W*"] {
             CGPDFOperatorTableSetCallback(table, op) { _, p in PDFDrawings.owner(p).clipping = true }
         }
-        for op in ["n", "S", "s", "f", "F", "f*", "B", "B*", "b", "b*"] {
-            CGPDFOperatorTableSetCallback(table, op) { _, p in PDFDrawings.owner(p).endPath() }
+        CGPDFOperatorTableSetCallback(table, "n") { _, p in
+            PDFDrawings.owner(p).endPath(painted: false, filled: false)
+        }
+        for op in ["S", "s"] {
+            CGPDFOperatorTableSetCallback(table, op) { _, p in
+                PDFDrawings.owner(p).endPath(painted: true, filled: false)
+            }
+        }
+        for op in ["f", "F", "f*", "B", "B*", "b", "b*"] {
+            CGPDFOperatorTableSetCallback(table, op) { _, p in
+                PDFDrawings.owner(p).endPath(painted: true, filled: true)
+            }
         }
         CGPDFOperatorTableSetCallback(table, "BI") { _, p in PDFDrawings.owner(p).unknown = true }
         CGPDFOperatorTableSetCallback(table, "Do") { s, p in
@@ -600,11 +769,11 @@ private func pdfLines(
         let count = points.filter { p in candidates.contains { $0.contains(p) } }.count
         return count * 2 >= points.count
     }
-    // 首轮保持原长边和整页上下文；原始区域丢失或仍缺笔画时只追加一次不同尺度的整页。
+    // 首轮保持原长边和整页上下文；仅在首轮失败、空结果或仍有未覆盖墨迹缺口时追加一次不同尺度整页重试。
     let primary = full(image)
     var lines = primary ?? []
     var gaps = targets.filter { !covered($0, by: lines) }
-    if !gaps.isEmpty || unknown || primary == nil {
+    if !gaps.isEmpty || primary == nil || (unknown && lines.isEmpty) {
         let w = max(1, image.width * 3 / 4)
         let h = max(1, image.height * 3 / 4)
         guard
@@ -827,30 +996,303 @@ func inputBuffer(_ image: CGImage) -> CVPixelBuffer? {
     return pixels
 }
 
+// 极速全分辨率原像素对比度检测（绝不做 96x96 降采样，防止大白底角落浅灰细字被平均抹平）。
+// 仅当原分辨率全图各通道最大差值均 < 8（真正纯白/纯色底）才快返 false；存在任意局部对比度即刻早退返回 true。
+private func hasVisibleInk(_ image: CGImage) -> Bool {
+    let w = image.width, h = image.height
+    guard w > 0, h > 0 else { return false }
+    let alphaInfo = image.alphaInfo
+    let opaque = alphaInfo == .none || alphaInfo == .noneSkipLast || alphaInfo == .noneSkipFirst
+    let bpc = image.bitsPerComponent
+    let bpp = image.bitsPerPixel
+    if opaque, bpc == 8, (bpp == 8 || bpp == 24 || bpp == 32),
+       let cfData = image.dataProvider?.data,
+       let ptr = CFDataGetBytePtr(cfData) {
+        let totalBytes = CFDataGetLength(cfData)
+        let rowStride = image.bytesPerRow
+        let bytesPerPixel = bpp / 8
+        if rowStride >= w * bytesPerPixel && totalBytes >= (h - 1) * rowStride + w * bytesPerPixel {
+            if bytesPerPixel == 1 {
+                var minV = Int(ptr[0]), maxV = minV
+                for y in 0..<h {
+                    let base = y * rowStride
+                    for x in 0..<w {
+                        let v = Int(ptr[base + x])
+                        if v < minV { minV = v } else if v > maxV { maxV = v }
+                        if maxV - minV >= 8 { return true }
+                    }
+                }
+                return false
+            } else {
+                let chOffset = (alphaInfo == .noneSkipFirst && bytesPerPixel == 4) ? 1 : 0
+                var min0 = Int(ptr[chOffset]), max0 = min0
+                var min1 = Int(ptr[chOffset + 1]), max1 = min1
+                var min2 = Int(ptr[chOffset + 2]), max2 = min2
+                for y in 0..<h {
+                    let rowBase = y * rowStride + chOffset
+                    var idx = rowBase
+                    let end = rowBase + w * bytesPerPixel
+                    while idx < end {
+                        let c0 = Int(ptr[idx])
+                        let c1 = Int(ptr[idx + 1])
+                        let c2 = Int(ptr[idx + 2])
+                        if c0 < min0 { min0 = c0 } else if c0 > max0 { max0 = c0 }
+                        if c1 < min1 { min1 = c1 } else if c1 > max1 { max1 = c1 }
+                        if c2 < min2 { min2 = c2 } else if c2 > max2 { max2 = c2 }
+                        if max0 - min0 >= 8 || max1 - min1 >= 8 || max2 - min2 >= 8 { return true }
+                        idx += bytesPerPixel
+                    }
+                }
+                return false
+            }
+        }
+    }
+    // 含透明通道或非 8-bit 像素格式：1:1 原分辨率白底合成后逐像素检测（不做降采样）。
+    guard let ctx = CGContext(
+        data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+          let data = ctx.data?.assumingMemoryBound(to: UInt8.self)
+    else { return true }
+    defer { withExtendedLifetime(ctx) {} }
+    ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    var min0 = Int(data[0]), max0 = min0
+    var min1 = Int(data[1]), max1 = min1
+    var min2 = Int(data[2]), max2 = min2
+    let end = w * h * 4
+    var idx = 0
+    while idx < end {
+        let c0 = Int(data[idx])
+        let c1 = Int(data[idx + 1])
+        let c2 = Int(data[idx + 2])
+        if c0 < min0 { min0 = c0 } else if c0 > max0 { max0 = c0 }
+        if c1 < min1 { min1 = c1 } else if c1 > max1 { max1 = c1 }
+        if c2 < min2 { min2 = c2 } else if c2 > max2 { max2 = c2 }
+        if max0 - min0 >= 8 || max1 - min1 >= 8 || max2 - min2 >= 8 { return true }
+        idx += 4
+    }
+    return false
+}
+
+// 核对电子文字层是否疑似自定义编码乱码/私用区字符，若疑似不可读则回退整页 OCR 兜底。
+private func hasSuspiciousElectronicText(_ lines: [Line]) -> Bool {
+    var total = 0, bad = 0
+    for line in lines {
+        for u in line.text.unicodeScalars {
+            if u.properties.isWhitespace { continue }
+            total += 1
+            let v = u.value
+            if v == 0xFFFD || (v >= 0xE000 && v <= 0xF8FF) || (v >= 0xF0000 && v <= 0xFFFFD) {
+                bad += 1
+            }
+        }
+    }
+    return total == 0 || (bad > 0 && bad * 5 >= total)
+}
+
+private struct CandidateRegion {
+    let rect: CGRect
+    let sourceScale: CGFloat
+    let maxPixelDim: Int
+    let isVector: Bool
+    let isGlyphCluster: Bool
+    let glyphCount: Int
+}
+
+// 按基线对齐与按字高比例的字距将零散小填充轮廓（含紧邻窄竖条如 I/l/1）聚合成整词/整行候选区域。
+private func clusterGlyphBoxes(_ glyphs: [CGRect], narrowRects: [CGRect]) -> [(rect: CGRect, count: Int)] {
+    guard !glyphs.isEmpty else { return [] }
+    var items: [(rect: CGRect, count: Int)] = glyphs.map { ($0, 1) }
+    // 仅吸纳与真实字形同行且紧邻的窄矩形笔画（如无衬线字母 I），避免普通表格边框触发 OCR。
+    for nr in narrowRects {
+        let nearGlyph = glyphs.contains { g in
+            let maxH = max(g.height, nr.height)
+            let minH = max(1.0, min(g.height, nr.height))
+            let yAligned = abs(g.midY - nr.midY) <= maxH * 0.75
+                || (min(g.maxY, nr.maxY) - max(g.minY, nr.minY)) >= -minH * 0.25
+            let hGap = max(0, max(g.minX, nr.minX) - min(g.maxX, nr.maxX))
+            return yAligned && maxH <= max(minH * 3.5, 16.0) && hGap <= max(maxH * 1.6, 10.0)
+        }
+        if nearGlyph {
+            items.append((nr, 1))
+        }
+    }
+    var changed = true
+    while changed {
+        changed = false
+        var i = 0
+        while i < items.count {
+            var j = i + 1
+            while j < items.count {
+                let a = items[i].rect
+                let b = items[j].rect
+                let maxH = max(a.height, b.height)
+                let minH = max(1.0, min(a.height, b.height))
+                let vOverlap = min(a.maxY, b.maxY) - max(a.minY, b.minY)
+                let sameLine = vOverlap >= -minH * 0.35 || abs(a.midY - b.midY) <= maxH * 0.75
+                let heightCompatible = maxH <= max(minH * 4.5, 18.0)
+                let hGap = max(0, max(a.minX, b.minX) - min(a.maxX, b.maxX))
+                let maxGap = max(maxH * 1.8, 10.0)
+                if sameLine && heightCompatible && hGap <= maxGap {
+                    items[i] = (a.union(b), items[i].count + items[j].count)
+                    items.remove(at: j)
+                    changed = true
+                } else {
+                    j += 1
+                }
+            }
+            i += 1
+        }
+    }
+    return items
+}
+
+// 仅在必要时对 PDF 单个嵌入图像或矢量文字区域裁剪渲染；对小字号与窄条按短边下限高倍放大，确保 Vision 清晰可辨。
+private func renderCropRegion(_ ref: CGPDFPage, subRect: CGRect, maxDim: CGFloat, preferredScale: CGFloat = 4.0) -> CGImage? {
+    guard subRect.width > 0.5, subRect.height > 0.5 else { return nil }
+    let minSide = min(subRect.width, subRect.height)
+    let shortEdgeBoost: CGFloat = minSide < 24 ? (120.0 / max(1.0, minSide)) : 4.0
+    let wantedScale = max(4.0, min(24.0, max(preferredScale, shortEdgeBoost)))
+    let scale = max(1.0, min(wantedScale, maxDim / max(subRect.width, subRect.height)))
+    let cw = max(16, min(Int(maxDim), Int((subRect.width * scale).rounded())))
+    let ch = max(16, min(Int(maxDim), Int((subRect.height * scale).rounded())))
+    guard cw > 0, ch > 0,
+          let ctx = CGContext(
+              data: nil, width: cw, height: ch, bitsPerComponent: 8, bytesPerRow: 0,
+              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    else { return nil }
+    ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: cw, height: ch))
+    ctx.interpolationQuality = .high
+    ctx.scaleBy(x: CGFloat(cw) / subRect.width, y: CGFloat(ch) / subRect.height)
+    ctx.translateBy(x: -subRect.minX, y: -subRect.minY)
+    ctx.drawPDFPage(ref)
+    return ctx.makeImage()
+}
+
+// 合并高度重叠或紧邻的嵌入图与矢量区域，保留最高源图清晰度与转曲文字标记，避免切片拼接图重复局部 OCR。
+private func mergeCandidateRegions(_ items: [CandidateRegion]) -> [CandidateRegion] {
+    var merged = [CandidateRegion]()
+    for item in items {
+        var curRect = item.rect
+        var curScale = item.sourceScale
+        var curMaxPx = item.maxPixelDim
+        var curIsVector = item.isVector
+        var curIsGlyph = item.isGlyphCluster
+        var curGlyphCount = item.glyphCount
+        var changed = true
+        while changed {
+            changed = false
+            for idx in merged.indices {
+                let other = merged[idx]
+                let pad: CGFloat = (curIsGlyph || other.isGlyphCluster) ? 4.0 : 2.0
+                if curRect.insetBy(dx: -pad, dy: -pad).intersects(other.rect) {
+                    let u = curRect.union(other.rect)
+                    let areaU = u.width * u.height
+                    let areaSum = curRect.width * curRect.height + other.rect.width * other.rect.height
+                    if areaU <= areaSum * 1.65 {
+                        curRect = u
+                        curScale = max(curScale, other.sourceScale)
+                        curMaxPx = max(curMaxPx, other.maxPixelDim)
+                        curIsVector = curIsVector && other.isVector
+                        curIsGlyph = curIsGlyph || other.isGlyphCluster
+                        curGlyphCount += other.glyphCount
+                        merged.remove(at: idx)
+                        changed = true
+                        break
+                    }
+                }
+            }
+        }
+        merged.append(CandidateRegion(
+            rect: curRect,
+            sourceScale: curScale,
+            maxPixelDim: curMaxPx,
+            isVector: curIsVector,
+            isGlyphCluster: curIsGlyph,
+            glyphCount: curGlyphCount
+        ))
+    }
+    return merged
+}
+
+private func boxesOverlap(_ a: [CGFloat], _ b: [CGFloat]) -> CGFloat {
+    let ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    let iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    let inter = ix * iy
+    guard inter > 0 else { return 0 }
+    let aa = (a[2] - a[0]) * (a[3] - a[1])
+    let ab = (b[2] - b[0]) * (b[3] - b[1])
+    let denom = aa + ab - inter
+    return denom > 0 ? inter / denom : 0
+}
+
+private func normText(_ s: String) -> String {
+    s.precomposedStringWithCanonicalMapping.lowercased().components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }.joined(separator: " ")
+}
+
+// 使用 256 位完整像素 SHA-256（宽高 + 全量 RGBA 像素）作为局部裁剪缓存键，彻底杜绝 64 位碰撞风险。
+private func sha256ImagePixels(_ image: CGImage) -> Data? {
+    let w = image.width, h = image.height
+    guard w > 0, h > 0, w * h <= 1024 * 1024,
+          let ctx = CGContext(
+              data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+          let data = ctx.data
+    else { return nil }
+    defer { withExtendedLifetime(ctx) {} }
+    ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+    ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    var hasher = SHA256()
+    var dims = [UInt32(w).littleEndian, UInt32(h).littleEndian]
+    withUnsafeBytes(of: &dims[0]) { hasher.update(bufferPointer: $0) }
+    withUnsafeBytes(of: &dims[1]) { hasher.update(bufferPointer: $0) }
+    hasher.update(bufferPointer: UnsafeRawBufferPointer(start: data, count: w * h * 4))
+    return Data(hasher.finalize())
+}
+
 func recognize(_ image: CGImage, pdf: Bool = false) -> [Line]? {
+    if !hasVisibleInk(image) { return [] }
     let request = VNRecognizeTextRequest()
     request.revision = VNRecognizeTextRequestRevision3
     request.recognitionLevel = .accurate
     request.recognitionLanguages = ["zh-Hans", "en-US"]
     request.usesLanguageCorrection = true
-    // 中文优先时易漏读细窄的英文字母，仅对重叠的纯英文行采用英文结果。
-    let english = VNRecognizeTextRequest()
-    english.revision = VNRecognizeTextRequestRevision3
-    english.recognitionLanguages = ["en-US"]
-    english.recognitionLevel = .accurate
+    let handler: VNImageRequestHandler
+    if pdf {
+        guard let pixels = inputBuffer(image) else { return nil }
+        handler = VNImageRequestHandler(cvPixelBuffer: pixels)
+    } else {
+        handler = VNImageRequestHandler(cgImage: image)
+    }
     do {
-        // 两种语言串行进入 Vision，避免两个请求同时初始化本机词典。
-        let handler: VNImageRequestHandler
-        if pdf {
-            guard let pixels = inputBuffer(image) else { return nil }
-            handler = VNImageRequestHandler(cvPixelBuffer: pixels)
-        } else {
-            handler = VNImageRequestHandler(cgImage: image)
-        }
         try handler.perform([request])
-        try handler.perform([english])
     } catch { return nil }
     let observations = request.results ?? []
+    // 按需第二遍英文精修：仅首遍为空、存在低置信度拉丁/英文行（Vision 置信度 < 0.5）或存在极短易混淆纯英文词时才补跑 en-US。
+    let needEnglish = observations.isEmpty || observations.contains { obs in
+        guard let top = obs.topCandidates(1).first else { return false }
+        let s = top.string
+        let hasAsciiLetter = s.unicodeScalars.contains {
+            ($0.value >= 65 && $0.value <= 90) || ($0.value >= 97 && $0.value <= 122)
+        }
+        guard hasAsciiLetter else { return false }
+        let allAscii = s.unicodeScalars.allSatisfy { $0.isASCII }
+        return (allAscii && top.confidence < 0.5) || top.confidence < 0.35
+    }
+    var englishResults: [VNRecognizedTextObservation]? = nil
+    if needEnglish {
+        let english = VNRecognizeTextRequest()
+        english.revision = VNRecognizeTextRequestRevision3
+        english.recognitionLanguages = ["en-US"]
+        english.recognitionLevel = .accurate
+        do {
+            try handler.perform([english])
+            englishResults = english.results
+        } catch { return nil }
+    }
     // 行框可能包含页外留白，直接截断会伪造位置。仅在独立检测的字形范围完整且唯一时采用它。
     lazy var glyphs: [CGRect] = {
         let detector = VNDetectTextRectanglesRequest()
@@ -874,7 +1316,7 @@ func recognize(_ image: CGImage, pdf: Bool = false) -> [Line]? {
         line -> Line? in
         guard let value = line.topCandidates(1).first?.string else { return nil }
         if value.unicodeScalars.allSatisfy({ $0.isASCII }), value.rangeOfCharacter(from: .letters) != nil,
-           let match = english.results?.first(where: {
+           let match = englishResults?.first(where: {
                let overlap = line.boundingBox.intersection($0.boundingBox)
                return !overlap.isNull && overlap.width * overlap.height > 0.7 * line.boundingBox.width * line.boundingBox.height
            }) {
@@ -882,8 +1324,14 @@ func recognize(_ image: CGImage, pdf: Bool = false) -> [Line]? {
         }
         return Line(text: value, box: verifiedBox(line.boundingBox))
     }
+    if observations.isEmpty, let enObs = englishResults, !enObs.isEmpty {
+        for line in enObs {
+            guard let value = line.topCandidates(1).first?.string else { continue }
+            lines.append(Line(text: value, box: verifiedBox(line.boundingBox)))
+        }
+    }
     // 仅在无文字或所有已有行都呈竖排时补识别，横排不增加请求，也不替换已有结果。
-    if observations.allSatisfy({
+    if lines.isEmpty || observations.allSatisfy({
         $0.boundingBox.height * CGFloat(image.height) > 3 * $0.boundingBox.width * CGFloat(image.width)
     }) {
         for text in verticalText(image) where !lines.contains(where: { $0.text == text }) {
@@ -916,6 +1364,83 @@ if url.pathExtension.lowercased() == "pdf" {
     guard let doc = PDFDocument(url: url) else { fail(2) }
     if doc.isLocked || !doc.allowsCopying { fail(3) }
     if doc.pageCount > 100 { fail(7) }
+    // 文档级局部小图识别缓存：使用 256 位 SHA-256 像素指纹，同时记录识别行与墨迹计数，
+    // 命中缓存时免去重复 Vision 调用，但每页仍独立执行电子层覆盖与 partial 缺区记账。
+    struct CachedCropResult {
+        let lines: [Line]
+        let inkCount: Int
+    }
+    var cropCache = [Data: CachedCropResult]()
+
+    struct PendingScan {
+        let index: Int
+        let loc: String
+        let crop: CGRect
+        let rotation: Int
+        let bitmap: CGImage
+        let regions: [CGRect]
+        let unknown: Bool
+        let textLimit: Bool
+        let electronic: [Line]
+        let text: [Line]
+    }
+    var scanBatch = [PendingScan]()
+    func flushScanBatch() {
+        guard !scanBatch.isEmpty else { return }
+        let items = scanBatch
+        scanBatch.removeAll(keepingCapacity: true)
+        var results = [([Line], Bool)](repeating: ([], false), count: items.count)
+        if items.count == 1 {
+            let item = items[0]
+            results[0] = autoreleasepool {
+                pdfLines(item.bitmap, drawings: item.regions, unknown: item.unknown,
+                         text: item.text, evidence: scanInk, full: { recognize($0, pdf: true) })
+            }
+        } else {
+            // 最多 2 路并发仅对已脱离 PDFKit 的独立 CGImage 执行 Vision OCR，主线程按严格页序写回。
+            results.withUnsafeMutableBufferPointer { buf in
+                DispatchQueue.concurrentPerform(iterations: items.count) { k in
+                    let item = items[k]
+                    buf[k] = autoreleasepool {
+                        pdfLines(item.bitmap, drawings: item.regions, unknown: item.unknown,
+                                 text: item.text, evidence: scanInk, full: { recognize($0, pdf: true) })
+                    }
+                }
+            }
+        }
+        for (k, item) in items.enumerated() {
+            func missing() { add(item.loc + " · 缺区", "", "ocr", item.index + 1, nil, true) }
+            for line in item.electronic {
+                add(item.loc, line.text, "text", item.index + 1, inkBox(line.box, image: item.bitmap, rotation: item.rotation), line.box == nil)
+            }
+            var (observed, partial) = results[k]
+            // 若 2048px 首轮未能识别到任何文字（或仍存在未覆盖缺区）且画面有墨迹，在主线程回退 3200px 高清兜底重试一次。
+            if (observed.isEmpty || partial) && hasVisibleInk(item.bitmap) && (!item.regions.isEmpty || item.unknown || item.electronic.isEmpty) {
+                autoreleasepool {
+                    if let page = doc.page(at: item.index) {
+                        let savedRot = page.rotation
+                        page.rotation = 0
+                        defer { page.rotation = savedRot }
+                        let hiScale = 3200 / max(item.crop.width, item.crop.height)
+                        if hiScale.isFinite,
+                           let hiBitmap = page.thumbnail(of: CGSize(width: item.crop.width * hiScale, height: item.crop.height * hiScale), for: .cropBox).cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                            let (hiObserved, hiPartial) = pdfLines(hiBitmap, drawings: item.regions, unknown: item.unknown,
+                                                                   text: item.text, evidence: scanInk, full: { recognize($0, pdf: true) })
+                            if !hiObserved.isEmpty && (observed.isEmpty || (!hiPartial && partial) || hiObserved.count > observed.count) {
+                                observed = hiObserved
+                                partial = hiPartial
+                            }
+                        }
+                    }
+                }
+            }
+            if partial || item.textLimit { missing() }
+            for line in observed {
+                add(item.loc + " · OCR", line.text, "ocr", item.index + 1, rotatedBox(inkBox(line.box, image: item.bitmap, rotation: 0), item.rotation), line.box == nil)
+            }
+        }
+    }
+
     for index in 0..<doc.pageCount {
         // 每页释放渲染缓存，避免扫描件随页数累积位图。
         autoreleasepool {
@@ -923,13 +1448,17 @@ if url.pathExtension.lowercased() == "pdf" {
             let loc = "第 \(index + 1) 页"
             // 空标记不入全文表，仅让调用方知道本页缺区，避免丢掉其他已核页。
             func missing() { add(loc + " · 缺区", "", "ocr", index+1, nil, true) }
-            guard let page = doc.page(at: index), let ref = page.pageRef else { missing(); return }
+            guard let page = doc.page(at: index), let ref = page.pageRef else { flushScanBatch(); missing(); return }
             let crop = ref.getBoxRect(.cropBox)
-            guard crop.width > 0, crop.height > 0 else { missing(); return }
+            guard crop.width > 0, crop.height > 0 else { flushScanBatch(); missing(); return }
             let rotated = page.rotation % 180 != 0
             let size = rotated ? CGSize(width: crop.height, height: crop.width) : crop.size
             let transform = ref.getDrawingTransform(.cropBox, rect: CGRect(origin: .zero, size: size), rotate: 0, preserveAspectRatio: true)
-            let drawings = PDFDrawings(crop)
+            var pageResources: CGPDFDictionaryRef?
+            if let pageDict = ref.dictionary {
+                _ = CGPDFDictionaryGetDictionary(pageDict, "Resources", &pageResources)
+            }
+            let drawings = PDFDrawings(crop, resources: pageResources)
             let stream = CGPDFContentStreamCreateWithPage(ref)
             drawings.scan(stream)
             CGPDFContentStreamRelease(stream)
@@ -945,34 +1474,260 @@ if url.pathExtension.lowercased() == "pdf" {
                     }
                 }
             }
-            // 文字层可能仅有页码或水印，整页补识别才能覆盖内联图像与嵌套表单。
+            // A1 智能分流：
+            // 1) 纯电子文本页（无嵌入图像、无未知图形、电子文字层健康）：0 光栅化、0 Vision OCR 直接输出。
+            // 2) 图文混排办公页（健康电子文字层 + 局部嵌入图像且总占比 <= 45%）：仅对可能含字的嵌入区域局部裁剪识别并与电子层合并去重。
+            // 3) 纯扫描页 / 大图占比页 / 未知图形 / 无或异常电子文字层：按合理分辨率（2048px，必要时回退 3200px）受控最多 2 路并发识别，100% 保留页序与缺区语义。
             let rotation = page.rotation
+            let electronicHealthy = !electronic.isEmpty && !hasSuspiciousElectronicText(electronic)
+            let cropArea = crop.width * crop.height
+            let imageDraws = drawings.imageDraws
+
+            if electronicHealthy && imageDraws.isEmpty && !drawings.unknown && !drawings.hasComplexVectorPath
+                && drawings.vectorRegions.isEmpty && drawings.glyphBoxes.isEmpty {
+                flushScanBatch()
+                for line in electronic {
+                    add(loc, line.text, "text", index+1, line.box, line.box == nil)
+                }
+                if drawings.textLimit { missing() }
+                return
+            }
+
+            var rawCandidates: [CandidateRegion] = imageDraws.compactMap { draw in
+                let r = draw.rect.intersection(crop)
+                guard !r.isEmpty, r.width > 1.0, r.height > 1.0 else { return nil }
+                // 仅在页面尺寸与源像素尺寸同时极小无法承载可读文字时跳过，严禁仅凭短边 <10pt 丢弃高分窄条图。
+                if draw.pixelWidth <= 4 && draw.pixelHeight <= 4 { return nil }
+                if r.width < 4.0 && r.height < 4.0 && draw.pixelWidth < 16 && draw.pixelHeight < 16 { return nil }
+                let srcScale = max(
+                    CGFloat(draw.pixelWidth) / max(1.0, draw.rect.width),
+                    CGFloat(draw.pixelHeight) / max(1.0, draw.rect.height)
+                )
+                return CandidateRegion(
+                    rect: r,
+                    sourceScale: srcScale,
+                    maxPixelDim: max(draw.pixelWidth, draw.pixelHeight),
+                    isVector: false,
+                    isGlyphCluster: false,
+                    glyphCount: 0
+                )
+            }
+            for vr in drawings.vectorRegions {
+                let r = vr.intersection(crop)
+                guard !r.isEmpty, r.width >= 6.0, r.height >= 6.0 else { continue }
+                rawCandidates.append(CandidateRegion(
+                    rect: r,
+                    sourceScale: 4.0,
+                    maxPixelDim: 200,
+                    isVector: true,
+                    isGlyphCluster: false,
+                    glyphCount: 0
+                ))
+            }
+            let glyphClusters = clusterGlyphBoxes(drawings.glyphBoxes, narrowRects: drawings.smallFilledRects)
+            for cluster in glyphClusters {
+                let r = cluster.rect.intersection(crop)
+                guard !r.isEmpty, r.width >= 1.0, r.height >= 1.0 else { continue }
+                if cluster.count >= 2 {
+                    let neededScale = max(6.0, min(20.0, 128.0 / max(4.0, r.height)))
+                    rawCandidates.append(CandidateRegion(
+                        rect: r,
+                        sourceScale: neededScale,
+                        maxPixelDim: 320,
+                        isVector: true,
+                        isGlyphCluster: true,
+                        glyphCount: cluster.count
+                    ))
+                } else if r.width >= 4.0 && r.height >= 4.0 {
+                    rawCandidates.append(CandidateRegion(
+                        rect: r,
+                        sourceScale: max(4.0, min(16.0, 96.0 / max(4.0, r.height))),
+                        maxPixelDim: 200,
+                        isVector: true,
+                        isGlyphCluster: false,
+                        glyphCount: 1
+                    ))
+                }
+            }
+            let candidateRegions = mergeCandidateRegions(rawCandidates)
+            let regionAreaSum = candidateRegions.reduce(CGFloat(0)) { $0 + $1.rect.width * $1.rect.height }
+            let useLocalCrop = electronicHealthy && !drawings.unknown && !drawings.hasComplexVectorPath
+                && regionAreaSum <= cropArea * 0.45 && candidateRegions.count <= 24
+
+            if useLocalCrop {
+                let normalize = CGAffineTransform(a: 1/crop.width, b: 0, c: 0, d: -1/crop.height,
+                                                  tx: -crop.minX/crop.width, ty: crop.maxY/crop.height)
+                let electronicNorm: [(norm: String, box: [CGFloat]?)] = electronic.map { (normText($0.text), $0.box) }
+                var cropMissing = false
+                var fallbackFullPage = false
+                var localOcrAdds = [(String, String, String, Int, [CGFloat]?, Bool)]()
+                page.rotation = 0
+                for cand in candidateRegions {
+                    let rect = cand.rect
+                    let minSide = min(rect.width, rect.height)
+                    let padX = cand.isGlyphCluster
+                        ? (minSide < 32 ? max(8.0, min(24.0, rect.height * 1.1)) : max(4.0, min(12.0, rect.width * 0.08)))
+                        : min(4.0, max(1.5, rect.width * 0.08))
+                    let padY = cand.isGlyphCluster
+                        ? (minSide < 32 ? max(6.0, min(20.0, rect.height * 0.85)) : max(4.0, min(12.0, rect.height * 0.08)))
+                        : min(4.0, max(1.5, rect.height * 0.25))
+                    let padded = rect.insetBy(dx: -padX, dy: -padY).intersection(crop)
+                    let isHighResNarrow = (cand.isGlyphCluster && minSide < 32) || cand.sourceScale > 4.5 || minSide < 20.0
+                    let primaryMaxDim: CGFloat = isHighResNarrow ? 2048 : 1600
+                    let retryMaxDim: CGFloat = isHighResNarrow ? 3200 : 2400
+                    let effectiveScale: CGFloat = (cand.isGlyphCluster && minSide >= 32) ? 4.0 : cand.sourceScale
+                    guard let cropImg = renderCropRegion(ref, subRect: padded, maxDim: primaryMaxDim, preferredScale: effectiveScale) else {
+                        if cand.isGlyphCluster { fallbackFullPage = true; break }
+                        cropMissing = true
+                        continue
+                    }
+                    if !hasVisibleInk(cropImg) { continue }
+                    // 仅对非转曲文字集群的简单页眉小徽标或普通矢量装饰豁免无字缺区；短转曲文字集群绝不静默丢弃。
+                    let smallDecorCandidate = !cand.isGlyphCluster && (cand.isVector || (rect.width <= 48 && rect.height <= 48 && cand.maxPixelDim <= 160))
+                    let cacheKey = sha256ImagePixels(cropImg)
+                    var cropLines: [Line]?
+                    var inkCount = 0
+                    if let key = cacheKey, let cached = cropCache[key] {
+                        cropLines = cached.lines
+                        inkCount = cached.inkCount
+                    } else {
+                        let ink = scanInk(CGRect(x: 0, y: 0, width: 1, height: 1), cropImg)
+                        inkCount = ink?.count ?? -1
+                        if inkCount == 0 {
+                            cropLines = []
+                            if let key = cacheKey, cropCache.count < 64 {
+                                cropCache[key] = CachedCropResult(lines: [], inkCount: 0)
+                            }
+                        } else {
+                            cropLines = recognize(cropImg, pdf: true)
+                            if (cropLines == nil || cropLines!.isEmpty) && !smallDecorCandidate {
+                                if let hi = renderCropRegion(ref, subRect: padded, maxDim: retryMaxDim, preferredScale: max(cand.sourceScale, 12.0)) {
+                                    cropLines = recognize(hi, pdf: true)
+                                }
+                            }
+                            if let valid = cropLines, let key = cacheKey, cropCache.count < 64 {
+                                cropCache[key] = CachedCropResult(lines: valid, inkCount: inkCount)
+                            }
+                        }
+                    }
+                    guard let observedCrop = cropLines else {
+                        if cand.isGlyphCluster { fallbackFullPage = true; break }
+                        if !smallDecorCandidate { cropMissing = true }
+                        continue
+                    }
+                    if observedCrop.isEmpty {
+                        // 短转曲文字集群局部裁剪未检出任何文字且含墨迹时，宁可回退整页 OCR 也不静默返回 partial=false。
+                        if cand.isGlyphCluster && (inkCount < 0 || inkCount >= 12) {
+                            let normR = padded.applying(normalize)
+                            let rBox = rotatedBox([normR.minX, normR.minY, normR.maxX, normR.maxY], rotation)
+                            let coveredByElec = rBox.map { rb in
+                                electronic.contains { e in
+                                    guard let eb = e.box else { return false }
+                                    return boxesOverlap(rb, eb) >= 0.3
+                                }
+                            } ?? false
+                            if !coveredByElec {
+                                fallbackFullPage = true
+                                break
+                            }
+                        }
+                        // 无论是否命中缓存，均对当前页独立执行电子层覆盖与 partial 缺区评估。
+                        if !smallDecorCandidate && (inkCount < 0 || inkCount >= 24) {
+                            let normR = padded.applying(normalize)
+                            let rBox = rotatedBox([normR.minX, normR.minY, normR.maxX, normR.maxY], rotation)
+                            let coveredByElec = rBox.map { rb in
+                                electronic.contains { e in
+                                    guard let eb = e.box else { return false }
+                                    return boxesOverlap(rb, eb) >= 0.3
+                                }
+                            } ?? false
+                            if !coveredByElec {
+                                cropMissing = true
+                            }
+                        }
+                        continue
+                    }
+                    if cand.isGlyphCluster && cand.glyphCount >= 3 {
+                        let visibleChars = observedCrop.reduce(0) { acc, row in
+                            acc + row.text.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0.value >= 0x4E00 }.count
+                        }
+                        if visibleChars < 2 {
+                            // 疑似多字形短词裁剪截断，回退整页 OCR 保障整词召回。
+                            fallbackFullPage = true
+                            break
+                        }
+                    }
+                    let normSub = padded.applying(normalize)
+                    for row in observedCrop {
+                        let mappedBox: [CGFloat]?
+                        if let b = row.box, b.count == 4 {
+                            let px0 = max(0, min(1, normSub.minX + b[0] * normSub.width))
+                            let py0 = max(0, min(1, normSub.minY + b[1] * normSub.height))
+                            let px1 = max(0, min(1, normSub.minX + b[2] * normSub.width))
+                            let py1 = max(0, min(1, normSub.minY + b[3] * normSub.height))
+                            mappedBox = (px1 > px0 && py1 > py0) ? rotatedBox([px0, py0, px1, py1], rotation) : nil
+                        } else {
+                            mappedBox = nil
+                        }
+                        // 与电子文字层完全重合的同文回声去重，保留嵌入图内独有文字（如印章、截图正文）。
+                        let rn = normText(row.text)
+                        if let mb = mappedBox, electronicNorm.contains(where: { e in
+                            e.norm == rn && e.box != nil && boxesOverlap(mb, e.box!) >= 0.65
+                        }) {
+                            continue
+                        }
+                        localOcrAdds.append((loc + " · OCR", row.text, "ocr", index+1, mappedBox, mappedBox == nil))
+                    }
+                }
+                page.rotation = rotation
+                if !fallbackFullPage {
+                    flushScanBatch()
+                    for line in electronic {
+                        add(loc, line.text, "text", index+1, line.box, line.box == nil)
+                    }
+                    for item in localOcrAdds {
+                        add(item.0, item.1, item.2, item.3, item.4, item.5)
+                    }
+                    if cropMissing || drawings.textLimit { missing() }
+                    return
+                }
+            }
+
+            // 整页光栅化与完整覆盖核验路径（扫描件、unknown 内容流、无电子文字层或大图占比页）。
             page.rotation = 0
             defer { page.rotation = rotation }
-            let scale = 3200 / max(crop.width, crop.height)
+            let targetMaxPx: CGFloat = 2048
+            let scale = targetMaxPx / max(crop.width, crop.height)
             guard scale.isFinite, size.width > 0, size.height > 0,
                   let bitmap = page.thumbnail(of: CGSize(width: crop.width * scale, height: crop.height * scale), for: .cropBox).cgImage(forProposedRect: nil, context: nil, hints: nil)
             else {
+                flushScanBatch()
                 for line in electronic { add(loc, line.text, "text", index+1, line.box, true) }
                 missing()
                 return
             }
-            for line in electronic {
-                add(loc, line.text, "text", index+1, inkBox(line.box, image: bitmap, rotation: rotation), line.box == nil)
+            // 空白页且无未知标记与电子文字层时直接快返，跳过整页 OCR。
+            if electronic.isEmpty && !drawings.unknown && !hasVisibleInk(bitmap) {
+                flushScanBatch()
+                if drawings.textLimit { missing() }
+                return
             }
             // 位图已临时归零旋转。先按原裁剪原点计覆盖，只有发布行框时才旋转回显示页。
             let normalize = CGAffineTransform(a: 1/crop.width, b: 0, c: 0, d: -1/crop.height,
                                               tx: -crop.minX/crop.width, ty: crop.maxY/crop.height)
             let regions = drawings.regions.map { $0.applying(normalize) }
             let text = electronic.map { Line(text: $0.text, box: rotatedBox($0.box, -rotation)) }
-            let (observed, partial) = pdfLines(bitmap, drawings: regions, unknown: drawings.unknown,
-                                               text: text, evidence: scanInk, full: { recognize($0, pdf: true) })
-            if partial || drawings.textLimit { missing() }
-            for line in observed {
-                add(loc + " · OCR", line.text, "ocr", index+1, rotatedBox(inkBox(line.box, image: bitmap, rotation: 0), rotation), line.box == nil)
+            scanBatch.append(PendingScan(
+                index: index, loc: loc, crop: crop, rotation: rotation, bitmap: bitmap,
+                regions: regions, unknown: drawings.unknown, textLimit: drawings.textLimit,
+                electronic: electronic, text: text
+            ))
+            if scanBatch.count >= 2 {
+                flushScanBatch()
             }
         }
     }
+    flushScanBatch()
 } else {
     var longEdge = false
     // ImageIO 可能在返回尺寸前拒绝超长边，先在固定预算内检查 PNG 头和 JPEG 帧头。
@@ -1012,9 +1767,17 @@ if url.pathExtension.lowercased() == "pdf" {
           let h = meta[kCGImagePropertyPixelHeight] as? Double else { fail(longEdge ? 9 : 2) }
     if w * h > 60000000 { fail(8) }
     let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
-        kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 3200]
+        kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 2400]
     guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { fail(longEdge ? 9 : 2) }
-    guard let observed = recognize(image) else { fail(5) }
+    guard var observed = recognize(image) else { fail(5) }
+    if observed.isEmpty && hasVisibleInk(image) && max(w, h) > 2400 {
+        let hiOpts: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 3200]
+        if let hiImage = CGImageSourceCreateThumbnailAtIndex(source, 0, hiOpts as CFDictionary),
+           let hiObserved = recognize(hiImage) {
+            observed = hiObserved
+        }
+    }
     for line in observed { add("图片 · OCR", line.text, "ocr", nil, line.box) }
 }
 FileHandle.standardOutput.write(try JSONEncoder().encode(parts))

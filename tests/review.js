@@ -151,7 +151,7 @@ async function seed(root) {
   };
   async function launch(lib) {
     await fs.mkdir(profile, { recursive: true });
-    if (lib) await require("../protection").bind(profile, lib);
+    if (lib) await require("./registry-helper.cjs").bindRegistry(profile, lib);
     app = await _electron.launch({
       executablePath: process.env.SHIYE_EXECUTABLE,
       args: [

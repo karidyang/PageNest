@@ -73,7 +73,7 @@ const { Library, atomic } = require("../library");
       ];
     });
     await fs.mkdir(profile);
-    await require("../protection").bind(profile, lib);
+    await require("./registry-helper.cjs").bindRegistry(profile, lib);
     await launch();
     await click("go:settings");
     await click("models");
